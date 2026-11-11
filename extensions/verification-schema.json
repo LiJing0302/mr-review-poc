@@ -1,0 +1,219 @@
+{
+  "type": "object",
+  "properties": {
+    "verdicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "classification": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "needs_validation",
+              "preexisting",
+              "rejected"
+            ]
+          },
+          "corrected_title": {
+            "type": "string"
+          },
+          "trigger": {
+            "type": "string"
+          },
+          "change_origin": {
+            "type": "string",
+            "enum": [
+              "introduced",
+              "exacerbated",
+              "preexisting",
+              "unknown"
+            ]
+          },
+          "reasoning": {
+            "type": "string"
+          },
+          "counterevidence": {
+            "type": "string"
+          },
+          "candidate_consistent": {
+            "type": "boolean"
+          },
+          "recommended_validation": {
+            "type": "string"
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "version": {
+                      "type": "string",
+                      "enum": [
+                        "base",
+                        "head",
+                        "target",
+                        "merge"
+                      ]
+                    },
+                    "file": {
+                      "type": "string"
+                    },
+                    "line": {
+                      "type": "integer"
+                    },
+                    "quote": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "file",
+                    "line",
+                    "quote"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "absence"
+                      ]
+                    },
+                    "version": {
+                      "type": "string",
+                      "enum": [
+                        "base",
+                        "head",
+                        "target",
+                        "merge"
+                      ]
+                    },
+                    "file": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "version",
+                    "file"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "claim_schema": {
+            "type": "string",
+            "enum": [
+              "1"
+            ]
+          },
+          "validation_scope": {
+            "type": "string",
+            "enum": [
+              "static",
+              "runtime_required",
+              "unknown"
+            ]
+          },
+          "claims": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "change",
+                    "trigger",
+                    "relationship",
+                    "impact",
+                    "origin"
+                  ]
+                },
+                "statement": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "supported",
+                    "refuted",
+                    "unresolved"
+                  ]
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "evidence": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "citation_index": {
+                        "type": "integer"
+                      },
+                      "relation": {
+                        "type": "string",
+                        "enum": [
+                          "supports",
+                          "refutes"
+                        ]
+                      },
+                      "explanation": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "citation_index",
+                      "relation",
+                      "explanation"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "role",
+                "statement",
+                "status",
+                "reason",
+                "evidence"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "id",
+          "classification",
+          "corrected_title",
+          "trigger",
+          "change_origin",
+          "reasoning",
+          "counterevidence",
+          "candidate_consistent",
+          "recommended_validation",
+          "citations",
+          "claim_schema",
+          "validation_scope",
+          "claims"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "verdicts"
+  ],
+  "additionalProperties": false
+}

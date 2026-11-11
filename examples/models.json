@@ -1,0 +1,78 @@
+{
+  "providers": {
+    "suoxie": {
+      "baseUrl": "https://suoxie.codes/v1",
+      "api": "openai-responses",
+      "apiKey": "$SUOXIE_API_KEY",
+      "verificationStructuredOutput": true,
+      "models": [
+        {
+          "id": "gpt-6.1-terra",
+          "contextWindow": 128000,
+          "maxTokens": 8192
+        }
+      ]
+    },
+    "haier-internal": {
+      "baseUrl": "https://modelapi-test.haier.net/model/v1",
+      "api": "openai-completions",
+      "apiKey": "$HAIER_MODEL_API_KEY",
+      "models": [
+        {
+          "id": "Qwen3.8-27B",
+          "maxTokens": 8192,
+          "samplingParams": {
+            "top_p": 0.95,
+            "temperature": 1
+          },
+          "compat": {
+            "maxTokensField": "max_tokens"
+          },
+          "contextWindow": 200000
+        },
+        {
+          "id": "DeepSeek-V4-Flash",
+          "contextWindow": 300000,
+          "maxTokens": 32768,
+          "samplingParams": {
+            "chat_template_kwargs": {
+              "enable_thinking": true,
+              "reasoning_effort": "high"
+            }
+          }
+        }
+      ]
+    },
+    "dashscope": {
+      "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "api": "openai-completions",
+      "apiKey": "$DASHSCOPE_API_KEY",
+      "models": [
+        {
+          "id": "qwen3.6-plus",
+          "contextWindow": 128000,
+          "maxTokens": 8192,
+          "compat": {
+            "maxTokensField": "max_tokens"
+          }
+        },
+        {
+          "id": "qwen3.7-plus",
+          "contextWindow": 128000,
+          "maxTokens": 8192,
+          "compat": {
+            "maxTokensField": "max_tokens"
+          }
+        },
+        {
+          "id": "qwen3.8-flash",
+          "contextWindow": 128000,
+          "maxTokens": 8192,
+          "compat": {
+            "maxTokensField": "max_tokens"
+          }
+        }
+      ]
+    }
+  }
+}

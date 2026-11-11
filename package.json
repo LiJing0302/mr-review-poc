@@ -1,0 +1,9 @@
+{
+  "dependencies": {
+    "@ast-grep/cli": "^0.51.1",
+    "@colbymchenry/codegraph": "^1.6.2",
+    "@earendil-works/pi-coding-agent": "^1.5.0",
+    "@henryqw/pi-codegraph": "^0.9.0",
+    "node": "^22.21.1"
+  }
+}

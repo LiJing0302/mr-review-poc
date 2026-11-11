@@ -1,0 +1,237 @@
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+import threading
+import time
+
+import exploration_protocol
+import review
+from task_evidence import EvidenceStore
+
+
+class TaskEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)/'repo'; self.root.mkdir()
+        self.out = Path(self.tmp.name)/'out'; self.out.mkdir()
+        def git(*args):
+            return subprocess.run(['git','-C',str(self.root),*args],check=True,capture_output=True,text=True).stdout.strip()
+        self.git = git
+        git('init','-q');git('config','user.name','Test');git('config','user.email','test@example.test')
+        (self.root/'a.ts').write_text("import { consumer } from './b';\nexport function change(){ return consumer(1); }\n")
+        (self.root/'b.ts').write_text('export function consumer(value){ return value; }\n')
+        (self.root/'unrelated.ts').write_text('export const unused=1;\n')
+        git('add','.');git('commit','-qm','base');base=git('rev-parse','HEAD')
+        (self.root/'a.ts').write_text("import { consumer } from './b';\nexport function change(){ return consumer(2); }\n")
+        git('commit','-qam','head');head=git('rev-parse','HEAD')
+        self.store=EvidenceStore(self.root,head,git('diff',base,head),self.out)
+        for i in ('T1','T2'):
+            self.store.register({'id':i,'change_file':'a.ts','question':'consumer return impact',
+                                 'stop_condition':'confirm consumer','direction_id':'call_chain','evidence':'a.ts:2'})
+        self.packet=self.store.packet('T1')
+        self.anchor=next(e['id'] for e in self.packet['evidence'] if e['kind']=='source')
+
+    def report(self,status='ruled_out'):
+        return {'summary':'已排除风险','findings':[],'expansion_trace':['检查调用和消费者'],
+                'questions':[],'unconfirmed_risks':[],
+                'resolution':{'status':status,'conclusion':'消费者兼容变更','evidence_ids':[self.anchor],'unmet_conditions':[]}}
+
+    def test_dispatch_rejects_unread_or_wrong_page_refs(self):
+        import agent_catalog, multi_exploration, planner_input
+        packet=planner_input.prepare(self.store.diff_text, page_chars=40)
+        task={'id':'T3','direction_id':'call_chain','change_file':'a.ts','change_location':'a.ts:2',
+              'change_fact':'changed','potential_impact':'consumer fails','question':'impact','evidence':'diff',
+              'stop_condition':'done','clues':[{'id':'C1','known_fact':'changed','hypothesis':'consumer fails',
+              'question':'impact','potential_impact':'failure','stop_condition':'done'}],
+              'diff_refs':[{'file':'a.ts','page':1}]}
+        self.assertTrue(multi_exploration.task_errors([task],agent_catalog.BUILTINS,{'a.ts'},packet,set(),self.store))
+        self.assertFalse(multi_exploration.task_errors([task],agent_catalog.BUILTINS,{'a.ts'},packet,{1},self.store))
+        task['diff_refs']=[{'file':'a.ts','page':packet['page_count']+1}]
+        self.assertTrue(multi_exploration.task_errors([task],agent_catalog.BUILTINS,{'a.ts'},packet,{packet['page_count']+1},self.store))
+
+    def test_related_changed_diff_is_readable_and_non_changes_rejected(self):
+        base=self.git('rev-parse','HEAD')
+        (self.root/'a.ts').write_text('export const changed = 2;\n')
+        (self.root/'b.ts').write_text('export const related = 3;\n'+''.join(f'// related {i}\n' for i in range(1600)))
+        self.git('commit','-qam','two changes');head=self.git('rev-parse','HEAD')
+        diff=self.git('diff',base,head)
+        store=EvidenceStore(self.root,head,diff,self.out)
+        store.register({'id':'T3','change_file':'a.ts','direction_id':'call_chain','question':'impact',
+                        'diff_refs':[{'file':'a.ts','page':1},{'file':'b.ts','page':1}]})
+        packet=store.packet('T3')
+        self.assertTrue(any(x.get('kind')=='planner_diff_reference' and x.get('file')=='b.ts' for x in packet['evidence']))
+        self.assertTrue(any(x.get('truncated') for x in packet['evidence'] if x.get('file')=='b.ts'))
+        first=store.action('T3',{'action':'diff','file':'b.ts','page':1})
+        second=store.action('T3',{'action':'diff','file':'b.ts','page':2})
+        self.assertGreater(first['page_count'],1);self.assertEqual(second['page'],2)
+        with self.assertRaises(ValueError):store.action('T3',{'action':'diff','file':'unrelated.ts','page':1})
+
+    def test_inline_packet_and_shared_cache_keep_provenance(self):
+        self.assertIn('consumer(2)',str(self.packet))
+        reads=self.store.metrics['source_reads']; packet2=self.store.packet('T2')
+        self.assertEqual(self.store.metrics['source_reads'],reads)
+        self.assertTrue(all(e['shared_cache_hit'] for e in packet2['evidence']))
+        self.assertEqual(packet2['other_tasks'][0]['id'],'T1')
+        repeated=self.store.action('T1',{'action':'read','file':'a.ts','start_line':1,'line_count':15})
+        again=self.store.action('T1',{'action':'read','file':'a.ts','start_line':1,'line_count':15})
+        self.assertEqual(repeated['id'],again['id']);self.assertTrue(again['already_delivered']);self.assertNotIn('text',again)
+
+    def test_direct_results_are_saved_and_can_be_cited(self):
+        result=self.store.action('T1',{'action':'direct_store','tool':'bash',
+            'args':{'command':'rg consumer b.ts'},'result':{'content':[{'type':'text','text':'b.ts:1 consumer'}]}})
+        self.assertIn(result['id'],self.store.tasks['T1']['delivered'])
+        self.assertTrue((self.out/result['artifact']).exists())
+        report=self.report();report['resolution']['evidence_ids']=[result['id']]
+        self.assertTrue(self.store.action('T1',{'action':'finish','report':report},review)['accepted'])
+
+    def test_imported_source_allowed_unrelated_and_parent_paths_rejected(self):
+        result=self.store.action('T1',{'action':'read','file':'b.ts'})
+        self.assertIn('consumer',result['text'])
+        for file in ('../outside','unrelated.ts','/etc/passwd','node_modules/missing.ts'):
+            with self.assertRaises(ValueError):self.store.action('T1',{'action':'read','file':file})
+
+    def test_search_requires_observed_evidence_and_is_cached(self):
+        req={'action':'search','symbol':'consumer','scope':'repository','evidence_id':self.anchor,'reason':'确认已观察到的调用者'}
+        result=self.store.action('T1',req); self.assertEqual(self.store.metrics['search_executions'],1)
+        self.store.packet('T2');again=self.store.action('T2',req)
+        self.assertEqual(result['id'],again['id']);self.assertTrue(again['shared_cache_hit'])
+        self.assertEqual(self.store.metrics['search_executions'],1)
+        for patch in ({'evidence_id':'fake'},{'symbol':'unrelated'},{'symbol':'.*'},{'reason':''}):
+            with self.assertRaises(ValueError):self.store.action('T1',{**req,**patch})
+
+    def test_graph_results_and_errors_reused_without_losing_full_output(self):
+        req={'action':'graph_lookup','tool':'codegraph_explore','args':{'query':'consumer','maxFiles':5},
+             'evidence_id':self.anchor,'reason':'核查调用关系'}
+        self.assertFalse(self.store.action('T1',req)['cached'])
+        saved=self.store.action('T1',{**req,'action':'graph_store','result':{
+            'content':[{'type':'text','text':'b.ts\n'+'x'*8000}],'isError':True}})
+        self.assertTrue(saved['truncated']);self.assertLessEqual(len(saved['text']),6000)
+        self.assertTrue((self.out/saved['artifact']).exists())
+        cached=self.store.action('T1',req)
+        self.assertTrue(cached['cached']);self.assertTrue(cached['evidence']['is_error'])
+        self.assertTrue(cached['evidence']['already_delivered'])
+        self.assertEqual(self.store.metrics['graph_executions'],1)
+
+    def test_concurrent_graph_lookup_waits_for_shared_result(self):
+        req={'action':'graph_lookup','tool':'codegraph_explore','args':{'query':'consumer'},
+             'evidence_id':self.anchor,'reason':'核查具体调用'}
+        self.store.packet('T2')
+        self.assertFalse(self.store.action('T1',req)['cached'])
+        found=[];started=threading.Event()
+        def lookup():
+            started.set();found.append(self.store.action('T2',req))
+        thread=threading.Thread(target=lookup);thread.start();started.wait(1)
+        self.assertFalse(found)
+        self.store.action('T1',{**req,'action':'graph_store','result':{'content':[{'type':'text','text':'b.ts:1 consumer'}]}})
+        thread.join(2);self.assertFalse(thread.is_alive());self.assertTrue(found[0]['cached'])
+        self.assertEqual(self.store.metrics['graph_executions'],1)
+
+    def test_nested_pi_graph_outcome_delivers_text_and_scoped_paths(self):
+        req={'action':'graph_lookup','tool':'codegraph_explore','args':{'query':'consumer'},
+             'evidence_id':self.anchor,'reason':'定位导入的函数实现'}
+        self.store.action('T1',req)
+        outcome={'toolCall':{'name':'codegraph_explore'},'result':{
+            'content':[{'type':'text','text':'consumer b.ts 1-1'}]},'isError':False,'durationMs':2}
+        saved=self.store.action('T1',{**req,'action':'graph_store','result':outcome})
+        self.assertEqual(saved['text'],'consumer b.ts 1-1');self.assertIn('b.ts',saved['files'])
+        self.assertEqual(json.loads((self.out/saved['artifact']).read_text()),outcome)
+        shared=self.store.action('T1',{'action':'shared','evidence_ids':[saved['id']]})
+        self.assertTrue(shared['evidence'][0]['already_delivered'])
+        empty=self.store.action('T1',{**req,'action':'graph_store','result':{'result':{'content':[]}}})
+        self.assertTrue(empty['is_error']);self.assertIn('不能据此',empty['text'])
+
+    def test_search_imports_grant_observed_source_and_own_results_are_shareable(self):
+        req={'action':'search','symbol':'consumer','evidence_id':self.anchor,'reason':'核对导入来源'}
+        result=self.store.action('T1',req)
+        # A search may be the first delivery of an import outside initial hunks.
+        self.store.tasks['T1']['allowed'].discard('b.ts')
+        self.store._deliver('T1',self.store.entries[result['id']])
+        self.assertIn('b.ts',self.store.tasks['T1']['allowed'])
+        shared=self.store.action('T1',{'action':'shared','evidence_ids':[result['id']]})
+        self.assertTrue(shared['evidence'][0]['already_delivered'])
+
+    def test_finish_stops_future_queries_and_preserves_resolution(self):
+        result=self.store.action('T1',{'action':'finish','report':self.report()},review)
+        self.assertTrue(result['accepted'])
+        with self.assertRaisesRegex(ValueError,'closed'):self.store.action('T1',{'action':'read','file':'a.ts'})
+        manifest=json.loads((self.out/'shared-evidence.json').read_text())
+        self.assertEqual(manifest['tasks']['T1']['status'],'ruled_out')
+
+    def test_missing_proof_and_unknown_evidence_cannot_close(self):
+        report=self.report('limited')
+        self.assertFalse(self.store.action('T1',{'action':'finish','report':report},review)['accepted'])
+        report['resolution'].update(unmet_conditions=['无法渲染'],evidence_ids=['fake'])
+        report['questions']=[{'id':'Q1','question':'渲染是否正确','files':['a.ts'],'status':'open','evidence':'依赖不可用'}]
+        self.assertFalse(self.store.action('T1',{'action':'finish','report':report},review)['accepted'])
+        report['resolution']['evidence_ids']=[self.anchor]
+        self.assertTrue(self.store.action('T1',{'action':'finish','report':report},review)['accepted'])
+
+    def test_preexisting_candidates_and_empty_impact_not_defects(self):
+        r=self.report('confirmed')
+        candidate={'file':'a.ts','line':2,'version':'head','severity':'low','title':'既有空值问题',
+            'what_changed':'读取参数','what_is_affected':'消费者','evidence':'a.ts:2',
+            'expansion_trace':['读源代码'],'trigger':'参数为空','adverse_impact':'抛错',
+            'change_origin':'pre_existing','evidence_ids':[self.anchor]}
+        r['findings']=[candidate]
+        self.assertFalse(self.store.action('T1',{'action':'finish','report':r},review)['accepted'])
+        candidate.update(change_origin='introduced',adverse_impact='')
+        self.assertFalse(self.store.action('T1',{'action':'finish','report':r},review)['accepted'])
+        candidate['adverse_impact']='消费者丢失结果'
+        self.assertTrue(self.store.action('T1',{'action':'finish','report':r},review)['accepted'])
+
+    def test_historical_trace_arrays_validate_without_ai_conversion(self):
+        root=Path(__file__).resolve().parents[1]
+        source=root/'runs/dashboard/runs/2b9dcc6dff9c4331/agent-task-0001.response.txt'
+        if not source.exists():self.skipTest('historical fixture not available')
+        r=review.lossless_duplicate_object(source.read_text())
+        self.assertFalse(review.validate_report(r))
+        expanded=exploration_protocol.preserve_extensions(exploration_protocol.schema(),r)
+        self.assertFalse(review.schema_errors(r,expanded))
+        # Format correctness does not promote the old positive/pre-existing findings to new defects.
+        self.assertTrue(exploration_protocol.worker_errors(r,[],review))
+
+    def test_formatter_schema_preserves_unknown_nested_fields(self):
+        base=exploration_protocol.schema()
+        r=self.report();r['unconfirmed_risks']=[{'file':'a.ts','question':'need product',
+            'what_would_close_it':'ask owner','line':2,'origin':'requirement_unknown','future':{'values':[1,2]}}]
+        schema=exploration_protocol.preserve_extensions(base,r)
+        self.assertFalse(review.schema_errors(r,schema));self.assertFalse(review.compare_preserved(r,{**r,'unconfirmed_risks':[]})[0])
+
+    def test_git_quoted_paths_rename_and_delete_keep_real_diff(self):
+        chinese='含空格 中文.ts'
+        (self.root/chinese).write_text('export const before=1;\n')
+        self.git('add','.');self.git('commit','-qm','add unicode');base=self.git('rev-parse','HEAD')
+        (self.root/chinese).write_text('export const before=2;\n')
+        self.git('commit','-qam','change unicode');head=self.git('rev-parse','HEAD')
+        out=Path(self.tmp.name)/'unicode';out.mkdir()
+        store=EvidenceStore(self.root,head,self.git('diff',base,head),out)
+        task={**self.packet['task'],'change_file':chinese};store.register(task)
+        packet=store.packet('T1')
+        self.assertIn('before=2',str(packet));self.assertEqual(packet['head_path'],chinese)
+        old=head;self.git('mv',chinese,'renamed.ts');self.git('commit','-qm','rename');head=self.git('rev-parse','HEAD')
+        out=Path(self.tmp.name)/'renamed';out.mkdir()
+        store=EvidenceStore(self.root,head,self.git('diff',old,head),out);store.register(task)
+        self.assertEqual(store.packet('T1')['head_path'],'renamed.ts')
+        old=head;self.git('rm','renamed.ts');self.git('commit','-qm','delete');head=self.git('rev-parse','HEAD')
+        out=Path(self.tmp.name)/'deleted';out.mkdir()
+        store=EvidenceStore(self.root,head,self.git('diff',old,head),out)
+        store.register({**task,'change_file':'renamed.ts'});packet=store.packet('T1')
+        self.assertIsNone(packet['head_path']);self.assertIn('-export const before=2;',packet['evidence'][0]['text'])
+
+    def test_missing_diff_is_not_silently_an_empty_change(self):
+        store=EvidenceStore(self.root,self.store.head,'',self.out)
+        store.register(self.packet['task'])
+        with self.assertRaisesRegex(ValueError,'unavailable'):store.packet('T1')
+
+    def test_graph_cannot_bypass_field_search_scope(self):
+        source=self.store._entry({'kind':'source','file':'a.ts','start_line':2,'end_line':2,
+                                  'text':'2: return orderMember.consignee;'})
+        self.store._deliver('T1',source)
+        with self.assertRaisesRegex(ValueError,'declaration'):
+            self.store.action('T1',{'action':'graph_lookup','tool':'codegraph_explore',
+                'args':{'query':'consignee'},'evidence_id':source['id'],'reason':'search other pages'})
+
+
+if __name__=='__main__':unittest.main()

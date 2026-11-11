@@ -1,0 +1,5 @@
+name: mr-review
+title: MR 评审
+description: 在大型 React Native / TypeScript 代码库中评审 GitLab 合并请求，从 diff 出发向外扩展，找出 diff 之外的受影响代码。当需要评审一个 MR、一个分支的 diff 或一组改动文件时使用。AI 自己驱动评审，调用 CodeGraph、Pi 搜索、ripgrep、ast-grep 和 tsc 作为工具；快照与索引由运行器准备；模型根据变化和证据驱动扩展，信号仅为示例。
+category: Work and knowledge
+include_in_prompt: false

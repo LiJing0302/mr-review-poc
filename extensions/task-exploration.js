@@ -1,0 +1,110 @@
+import { Type } from '@sinclair/typebox';
+import { readFileSync, appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+
+// Only these model-facing tools are active. Graph implementations remain callable
+// behind review_graph, where task provenance and result reuse are enforced.
+export default function taskExploration(pi) {
+  const endpoint = process.env.MR_TASK_ENDPOINT;
+  const token = process.env.MR_TASK_TOKEN;
+  let closed = false;
+  const timing = type => appendFileSync(process.env.MR_TASK_TIMING,
+    JSON.stringify({type, at:Date.now()})+'\n', {mode:0o600});
+  pi.on('before_provider_request', () => timing('request_start'));
+  pi.on('after_provider_response', () => timing('response_headers'));
+  pi.on('turn_end', () => timing('turn_end'));
+  async function request(data, signal) {
+    if (closed) throw new Error('任务已闭合，不能继续探索');
+    const response = await fetch(endpoint, {method:'POST', signal,
+      headers:{'content-type':'application/json','authorization':`Bearer ${token}`},
+      body:JSON.stringify(data)});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || '证据请求失败');
+    return result;
+  }
+  const result = data => ({content:[{type:'text',text:JSON.stringify(data)}],details:{evidence:data}});
+  pi.registerTool({name:'read_review_source', label:'读取任务源码',
+    description:'读取固定快照中已建立关系的源码（每次最多100行/6000字符）；初始片段已提供，重复读取只返回证据引用。',
+    parameters:Type.Object({file:Type.String(),start_line:Type.Optional(Type.Integer({minimum:1})),
+      line_count:Type.Optional(Type.Integer({minimum:1,maximum:100}))},{additionalProperties:false}),
+    async execute(_id, params, signal) { return result(await request({action:'read',...params},signal)); }});
+  pi.registerTool({name:'read_task_diff',label:'读取本任务差异分页',
+    description:'按需读取固定 MR 中指定变更文件的 diff 分页；不传 file 时读取任务主文件。内容是固定快照资料，不代表父 Agent 已审查。',
+    parameters:Type.Object({page:Type.Integer({minimum:1}),file:Type.Optional(Type.String())},{additionalProperties:false}),
+    async execute(_id,params,signal){return result(await request({action:'diff',...params},signal));}});
+  pi.registerTool({name:'search_review_references',label:'查找已观察到的引用',
+    description:'仅搜索已提供证据中的确切符号或导入字符串。默认限定已建立关系的文件；全仓搜索必须有实际声明/导入/JSX引用，不能以相同字段名广搜。最多20项，截断不能证明完整覆盖。',
+    parameters:Type.Object({symbol:Type.String({minLength:3,maxLength:120}),evidence_id:Type.String(),
+      scope:Type.Optional(Type.Union([Type.Literal('known_paths'),Type.Literal('repository')])),reason:Type.String({minLength:1})},{additionalProperties:false}),
+    async execute(_id,params,signal){return result(await request({action:'search',...params},signal));}});
+  pi.registerTool({name:'shared_review_evidence',label:'查看共享证据与其他任务',
+    description:'先检查其他任务负责范围和已保存的相关源码证据。按证据ID获取原文，避免重新读取和重复核查；其他任务结论仍须核对证据。',
+    parameters:Type.Object({evidence_ids:Type.Optional(Type.Array(Type.String(),{maxItems:6}))},{additionalProperties:false}),
+    async execute(_id,params,signal){return result(await request({action:'shared',...params},signal));}});
+  pi.registerTool({name:'review_graph',label:'按任务查询固定索引',
+    description:'沿已观察到的具体符号查询所选CodeGraph或Codebase Memory；可定位符号、调用者/被调用者、读取符号片段。先用已有证据；JSX/动态引用缺边时改用一次精确文本查询，不能反复探测图覆盖。',
+    parameters:Type.Object({operation:Type.Union(['symbol','callers','callees','snippet'].map(v=>Type.Literal(v))),
+      query:Type.String({minLength:3,maxLength:160}),evidence_id:Type.String(),reason:Type.String({minLength:1})},{additionalProperties:false}),
+    reachesTools:()=>'all',
+    prepareLoadout(loadout){return {hiddenDeclarations:loadout.declared
+      .filter(t=>t.name==='codegraph_explore').map(t=>t.name)};},
+    async execute(_id,params,signal,_update,ctx){
+      if(process.env.MR_TASK_GRAPH_AVAILABLE!=='1')return {content:[{type:'text',text:'本次固定索引不可用；使用现有源码和精确引用检索，无法确认部分记为limited，不重复探测索引。'}],details:{unavailable:true},isError:true};
+      const cbm=!!process.env.MR_CBM_PROJECT;
+      const tool=cbm ? 'mcp__mr_cbm__'+({symbol:'search_graph',callers:'trace_path',callees:'trace_path',snippet:'get_code_snippet'}[params.operation]) : 'codegraph_explore';
+      const args=cbm ? {project:process.env.MR_CBM_PROJECT,...(params.operation==='symbol'?{query:params.query,limit:12,max_output_tokens:1400}:
+        params.operation==='snippet'?{qualified_name:params.query,max_lines:60,max_output_tokens:1800}:
+        {function_name:params.query,direction:params.operation==='callers'?'inbound':'outbound',depth:2,limit:20,max_output_tokens:1600})}:
+        {query:params.query,maxFiles:5,projectPath:process.env.MR_TASK_ROOT};
+      const base={tool,args,evidence_id:params.evidence_id,reason:params.reason};
+      const cached=await request({action:'graph_lookup',...base},signal);
+      if(cached.cached)return {...result(cached.evidence),isError:!!cached.evidence.is_error};
+      let evidence;
+      try {
+        evidence=await ctx.executeTool(tool,args,{signal});
+      } catch (error) {
+        if(signal?.aborted)throw error;
+        // Thrown failures must close the shared in-flight query too. Otherwise
+        // another task waits for a result that will never be stored.
+        evidence={content:[{type:'text',text:'图查询执行失败：'+String(error?.message ?? error)}],isError:true};
+      }
+      const saved=await request({action:'graph_store',...base,result:evidence},signal);
+      return {...result(saved),isError:!!saved.is_error};
+    }});
+  const schema=JSON.parse(readFileSync(process.env.MR_TASK_SCHEMA,'utf8'));
+  pi.registerTool({name:'finish_exploration',label:'提交任务闭合结果',
+    description:'证据足够、风险排除或无法继续时立即提交完整结果并结束会话。正常结论写resolution/closed questions；仅本次缺陷写findings。无需再生成报告。',
+    parameters:schema,
+    async execute(_id,report,signal){
+      const data=await request({action:'finish',report},signal);
+      if(data.accepted){closed=true;timing('task_closed');return {...result(data),terminate:true};}
+      return {content:[{type:'text',text:JSON.stringify(data)}],details:data,isError:true};
+    }});
+  // Archive model-issued graph and source queries as delivered task evidence.
+  pi.on('tool_result', async (event, ctx) => {
+    if (event.parentToolCallId || !(event.toolName.startsWith('mcp__mr_cbm__') || ['read','bash','grep','find','ls'].includes(event.toolName))) return;
+    try {
+      const dir=process.env.MR_REVIEW_TOOL_ARCHIVE;
+      let content=event.content || [], archive=null;
+      const raw=JSON.stringify(content);
+      if (Buffer.byteLength(raw,'utf8') > 100000) {
+        if (!dir) throw new Error('大型结果未配置原文存档目录');
+        mkdirSync(dir,{recursive:true,mode:0o700});
+        archive=join(dir,'direct-'+randomUUID()+'.json');
+        writeFileSync(archive,raw,{encoding:'utf8',mode:0o600,flag:'wx'});
+        content=[{type:'text',text:'大型原始结果已存档，以下仅为前 20000 字符：\n'+raw.slice(0,20000)}];
+      }
+      const saved = await request({action:'direct_store',tool:event.toolName,args:event.input || {},
+        result:{content,isError:!!event.isError,large_result_archive:archive}},ctx.signal);
+      return {content:[{type:'text',text:JSON.stringify(saved)}]};
+    } catch (error) {
+      return {content:[...(event.content || []),{type:'text',text:'证据保存失败，不能作为已交付证据引用：'+String(error?.message || error)}],isError:true};
+    }
+  });
+  pi.on('tool_call',event=>{
+    if(closed)return {block:true,reason:'任务已闭合',terminate:true};
+    if(!event.parentToolCallId && event.toolName==='codegraph_explore')
+      return {block:true,reason:'CodeGraph 查询通过 review_graph 调用。'};
+  });
+}
