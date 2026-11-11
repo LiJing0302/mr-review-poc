@@ -1,0 +1,18 @@
+# Local credentials and per-machine configuration
+/config/
+.env
+.env.*
+!.env.example
+
+# Run artifacts, indexes and downloaded dependencies
+/runs/
+/node_modules/
+/.tools/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Local MR snapshots and operational history
+/examples/mr*.json
+/examples/adjudication.json
+/优化与验证记录.md
