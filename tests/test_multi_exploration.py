@@ -349,6 +349,12 @@ class MultiTest(unittest.TestCase):
      self.assertFalse((out/'agent-task-0001.format.events.jsonl').exists())
      self.assertTrue(server.planner_saw_worker, 'worker must start before planner finishes')
      worker_prompt=(out/'agent-task-0001.prompt.txt').read_text();self.assertIn('无需寻找反例或反复证明',worker_prompt);self.assertIn(agent_catalog.ROLE_DEFAULTS['call_chain'],worker_prompt)
+     saved=json.loads((out/'metadata.json').read_text())['agent_catalog']['agent_documents']['call_chain']
+     planner_prompt=(out/'agent-1.prompt.txt').read_text()
+     self.assertIn(saved['dispatch']['dispatch_when'],planner_prompt)
+     self.assertIn(saved['dispatch']['do_not_dispatch'],planner_prompt)
+     self.assertIn(saved['markdown'],worker_prompt)
+     self.assertNotIn(saved['markdown'],planner_prompt)
      if backend=='codebase_memory':self.assertIn('Codebase Memory project=',worker_prompt)
     progress=json.loads((out/'exploration-progress.json').read_text());self.assertEqual(len(progress['tasks']),task_count);self.assertEqual(sum(x['status']=='failed' for x in progress['tasks']),int(fail_one));self.assertLessEqual(server.maximum,min(concurrency,task_count))
     if task_count:self.assertGreaterEqual(server.maximum,1)

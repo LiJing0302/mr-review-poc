@@ -27,6 +27,10 @@ python3 dashboard/server.py
 - !4992 已使用 DeepSeek-V4-Flash 真实试跑；比较基准已修复，但仍未调用图查询且最终 JSON 被截断，见 `runs/mr-4992/试跑记录.md`。
 - 临时 Git 仓库与本地模拟模型完成端到端测试：新建 worktree、构建索引、加载 Pi 扩展、成功调用 `codegraph_explore`、保存结构化 JSON。模拟测试不能证明真实模型或真实评审效果。
 
+## 子 Agent Markdown 配置
+
+平台默认子 Agent 定义位于 `agent_definitions/`，每个文件包含职责、派发条件、不派发条件、探索方法和停止条件五个二级标题。运行器启动时校验并固化有效 Markdown 与摘要：Agent 1 只获得前三项派发目录，子 Agent 获得同一快照中的完整指令。工作台的 Agent 配置支持按仓库编辑 Markdown 覆盖、恢复默认（清空覆盖），以及启停内置方向；仓库专属 Agent 可使用自动生成的模板或覆盖它。补充指令和 Markdown 均受平台固定约束限制，不能改变工具权限。旧运行继续展示其原有记录。
+
 ## 配置并运行
 
 DashScope 模型 `qwen3.6-plus`、`qwen3.7-plus` 和 `qwen3.8-flash` 已配置为 `dashscope` provider，使用环境变量 `DASHSCOPE_API_KEY`，也可以在工作台运行时输入 API Key。服务地址为 `https://dashscope.aliyuncs.com/compatible-mode/v1`；具体模型可用性和权限以对应账号和服务端为准。当前上下文窗口暂按 128000、最大输出暂按 8192 配置，使用前请依据服务端实际限制调整。

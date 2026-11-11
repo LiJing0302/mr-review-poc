@@ -369,7 +369,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/runs':self.send(200,{'runs':list_runs()});return
             if path=='/api/repository-agents':
                 repo=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('repo',[''])[0]
-                root,agents,supplements=agent_catalog.read_settings(repo);self.send(200,{'repo':root,'agents':agents,'builtins':agent_catalog.BUILTINS,'supplements':supplements,'role_defaults':agent_catalog.ROLE_DEFAULTS,'policy':agent_catalog.COMMON_POLICY});return
+                root,agents,supplements=agent_catalog.read_settings(repo);self.send(200,{'repo':root,'agents':agents,'builtins':agent_catalog.BUILTINS,'supplements':supplements,'role_defaults':agent_catalog.ROLE_DEFAULTS,'policy':agent_catalog.COMMON_POLICY,'document_defaults':agent_catalog.default_documents(agents),'documents':agent_catalog.read_document_settings(root,agents),'disabled_builtins':agent_catalog.read_disabled_builtins(root)});return
             if path.startswith('/api/runs/'):
                 self.send(200,details(urllib.parse.unquote(path[len('/api/runs/'):])));return
             self.send(404,{'error':'不存在'})
@@ -383,7 +383,7 @@ class Handler(BaseHTTPRequestHandler):
             path=urllib.parse.urlsplit(self.path).path
             if path=='/api/mr':self.send(200,load_mr(data.get('repo',''),data.get('url',''),data.get('gitlab_token','')));return
             if path=='/api/repository-agents':
-                root,agents=agent_catalog.save_repo(data.get('repo',''),data.get('agents'),data.get('supplements'));_,_,supplements=agent_catalog.read_settings(root);self.send(200,{'repo':root,'agents':agents,'builtins':agent_catalog.BUILTINS,'supplements':supplements,'role_defaults':agent_catalog.ROLE_DEFAULTS,'policy':agent_catalog.COMMON_POLICY});return
+                root,agents=agent_catalog.save_repo(data.get('repo',''),data.get('agents'),data.get('supplements'),data.get('documents'),data.get('disabled_builtins'));_,_,supplements=agent_catalog.read_settings(root);self.send(200,{'repo':root,'agents':agents,'builtins':agent_catalog.BUILTINS,'supplements':supplements,'role_defaults':agent_catalog.ROLE_DEFAULTS,'policy':agent_catalog.COMMON_POLICY,'document_defaults':agent_catalog.default_documents(agents),'documents':agent_catalog.read_document_settings(root,agents),'disabled_builtins':agent_catalog.read_disabled_builtins(root)});return
             if path=='/api/runs':self.send(202,{'id':'d-'+start_job(data)});return
             m=re.fullmatch(r'/api/runs/d-([0-9a-f]{16})/stop',path)
             if m:stop_job(m.group(1));self.send(202,{'status':'stopping'});return

@@ -639,7 +639,8 @@ def pipeline(args):
     if catalog.get('repo')!=str(repo): raise ValueError('仓库 Agent 配置与仓库不匹配')
     custom=[{k:v for k,v in x.items() if k!='builtin'} for x in catalog.get('directions',[]) if not x.get('builtin')]
     agent_catalog.validate_agents(custom)
-    if [x for x in catalog.get('directions',[]) if x.get('builtin')] != [dict(x,builtin=True) for x in agent_catalog.BUILTINS]: raise ValueError('内置 Agent 配置无效')
+    builtin_directions=[x for x in catalog.get('directions',[]) if x.get('builtin')]
+    if builtin_directions != [dict(x,builtin=True) for x in agent_catalog.BUILTINS if x['id'] in {d.get('id') for d in builtin_directions}]: raise ValueError('内置 Agent 配置无效')
     if any(x.get('enabled') is not True for x in custom): raise ValueError('运行配置只能包含已启用的仓库 Agent')
     roles=catalog.get('role_instructions')
     if roles is None: roles=agent_catalog.role_snapshot(custom,{})
@@ -648,6 +649,7 @@ def pipeline(args):
     supplements=agent_catalog.validate_supplements(supplements,custom)
     if roles!=agent_catalog.role_snapshot(custom,supplements): raise ValueError('Agent 指令快照无效')
     catalog['role_instructions']=roles
+    if 'agent_documents' in catalog: agent_catalog.validate_document_snapshot(catalog['agent_documents'],catalog['directions'])
     thinking_supported=supports_thinking_switch(args.provider,args.model)
     if args.thinking_mode == 'on' and not thinking_supported: raise ValueError('当前模型不支持已验证的思考模式开关')
     thinking_mode=args.thinking_mode if thinking_supported else 'provider_default'
