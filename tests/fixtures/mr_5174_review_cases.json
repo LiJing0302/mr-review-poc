@@ -1,0 +1,14 @@
+{
+  "name": "MR 5174 fixed snapshot review cases",
+  "base": "64962070c47fa3e90aa65d9b2a3a31dc4d34f3e2",
+  "head": "42c389c846742f8e66e8d672c387373bfda12f3f",
+  "diff_sha256": "d14f7ba6efbd638f4db5358862dfcdf3e63b38f62c260240169e30670e7b50b0",
+  "historical_baselines": {"gpt": "a6d9a469c24e4e5f", "qwen": "34a950b2fb764e93"},
+  "cases": [
+    {"id":"conversation_lifecycle", "expected":"记录可核查的状态创建、页面生命周期与历史消费链；恢复要求未知，不能直接确认缺陷"},
+    {"id":"message_test", "expected":"测试断言与组件实现不一致可作为候选；未执行测试时注明静态证据"},
+    {"id":"mock_delivery", "expected":"记录 Mock 代码事实；需求和生产入口未知，不能断言生产故障"},
+    {"id":"chat_api", "expected":"GET、SSE 及后端方法依赖实际调用与契约；不能推测并确认为故障"},
+    {"id":"metro_hash", "expected":"记录时间哈希及补丁事实；未确认消费方式或构建时不声称每次全量重建"}
+  ]
+}

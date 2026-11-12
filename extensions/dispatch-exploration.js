@@ -62,9 +62,9 @@ export default function dispatchExploration(pi) {
     label: '派发探索任务',
     description: '发现需要跨出 MR diff 核查的具体线索时，立即提交一个探索任务；返回后继续审查 diff。',
     parameters: Type.Object({
-      id: Type.String(), direction_id: Type.String(), change_file: Type.String(),
+      id: Type.String(), direction_id: Type.String(), change_file: Type.String(), parent_task_id:Type.Optional(Type.String()),
       change_location: Type.String(), change_fact: Type.String(), potential_impact: Type.String(),
-      question: Type.String(), evidence: Type.String(), stop_condition: Type.String(),
+      question: Type.String(), evidence: Type.String(), scope:Type.String(), stop_condition: Type.String(),
       clues: Type.Array(Type.Object({id:Type.String(), known_fact:Type.String(), hypothesis:Type.String(),
         question:Type.String(), potential_impact:Type.String(), stop_condition:Type.String()}, {additionalProperties:false}),{minItems:1}),
       diff_refs: Type.Array(Type.Object({file:Type.String(),page:Type.Integer({minimum:1})},{additionalProperties:false}),{minItems:1,maxItems:8}),
@@ -79,8 +79,24 @@ export default function dispatchExploration(pi) {
         if (response.ok) await timing('dispatch_accepted');
         return { content: [{type:'text', text: result}], details: {accepted: response.ok} };
       } catch (error) {
+        if (process.env.MR_DISPATCH_FAILURES) {
+          await appendFile(process.env.MR_DISPATCH_FAILURES, JSON.stringify({id:task.id, direction_id:task.direction_id,
+            question:task.question, error:'派发请求未到达运行器或未收到响应', at:Date.now()/1000})+'\n', {mode:0o600});
+        }
         return {content: [{type:'text', text: `任务提交失败：${String(error)}；请记录未完成范围。`}], details:{accepted:false}};
       }
     },
   });
+  pi.registerTool({
+    name:'append_exploration_clues', label:'追加影响链线索',
+    description:'发现已派发任务的同一影响链新线索时追加；若任务已关闭，另派关联补充任务。',
+    parameters:Type.Object({task_id:Type.String(), clues:Type.Array(Type.Object({id:Type.String(), known_fact:Type.String(), hypothesis:Type.String(), question:Type.String(), potential_impact:Type.String(), stop_condition:Type.String()}, {additionalProperties:false}),{minItems:1}), diff_refs:Type.Array(Type.Object({file:Type.String(),page:Type.Integer({minimum:1})},{additionalProperties:false}),{minItems:1,maxItems:8})},{additionalProperties:false}),
+    async execute(_id, params, signal) {
+      const endpoint=new URL(process.env.MR_DISPATCH_ENDPOINT); endpoint.pathname='/append';
+      try {const response=await fetch(endpoint,{method:'POST',signal,headers:{'content-type':'application/json','authorization':`Bearer ${process.env.MR_DISPATCH_TOKEN}`},body:JSON.stringify(params)});
+        return {content:[{type:'text',text:await response.text()}],details:{accepted:response.ok}};
+      } catch(error){return {content:[{type:'text',text:`追加失败：${String(error)}`}],details:{accepted:false}};}
+    },
+  });
+
 }

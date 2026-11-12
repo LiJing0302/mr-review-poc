@@ -28,6 +28,26 @@ def outcome(i,status='needs_validation'):
 
 
 class ClueAggregationTest(unittest.TestCase):
+    def test_needs_validation_candidate_conflict_is_not_promoted_or_lost(self):
+        t=task(1); finding={'clue_ids':['C1'],'title':'bug','what_changed':'code',
+                            'trigger':'condition','adverse_impact':'effect','task_id':'T1','sources':[]}
+        reports=[('worker',t,report(outcomes=[outcome(1)],findings=[finding]))]
+        risks,_,manual,clues=clue_aggregation.aggregate(reports,[t],{}, {'T1':['E1']})
+        self.assertEqual(clues[0]['status'],'uncompleted')
+        out=clue_aggregation.reconcile_findings([finding],clues,manual)
+        self.assertEqual(out[0]['evidence_status'],'needs_human_review')
+        self.assertTrue(any(x.get('raw')==finding for x in manual))
+        self.assertEqual(len(risks),1)
+
+    def test_dedup_requires_same_clue_and_exact_observed_impact(self):
+        one={'clue_ids':['C1'],'what_changed':'code','trigger':'condition','adverse_impact':'effect',
+             'task_id':'T1','sources':[{'agent':'one'}]}
+        same={**copy.deepcopy(one),'sources':[{'agent':'two'}]}
+        distinct={**copy.deepcopy(one),'adverse_impact':'different effect'}
+        manual=[];out=clue_aggregation.reconcile_findings([one,same,distinct],[{'id':'C1','status':'found_candidate'}],manual)
+        self.assertEqual(len(out),2);self.assertEqual(len(out[0]['sources']),2)
+        self.assertFalse(manual)
+
     def test_5251_linked_excluded_and_two_limited_are_not_duplicated(self):
         tasks=[task(1),task(2),task(3)]
         planner={'findings':[],'questions':[],'unconfirmed_risks':[risk(1),risk(2),risk(3)]}

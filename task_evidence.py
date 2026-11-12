@@ -62,7 +62,7 @@ class EvidenceStore:
     def _persist(self):
         write_json(self.out/'shared-evidence.json', {
             'snapshot': self.head, 'metrics': dict(self.metrics),
-            'tasks': {k: {x: v[x] for x in ('task', 'status', 'resolution', 'delivered')}
+            'tasks': {k: {x: v[x] for x in ('task', 'status', 'resolution', 'delivered', 'pending_clues', 'appended_ids')}
                       for k, v in self.tasks.items()},
             'evidence': [{k: v.get(k) for k in ('id', 'kind', 'file', 'start_line', 'end_line', 'query')}
                          for v in self.entries.values()]})
@@ -70,7 +70,7 @@ class EvidenceStore:
     def register(self, task):
         with self.lock:
             self.tasks[task['id']] = {'task': task, 'status': 'active', 'resolution': None,
-                'allowed': {task['change_file']}, 'delivered': [], 'report': None}
+                'allowed': {task['change_file']}, 'delivered': [], 'report': None, 'pending_clues': [], 'appended_ids': []}
             self._persist()
 
     def _path(self, name):
@@ -144,6 +144,34 @@ class EvidenceStore:
             else: candidates=[]
             self.tasks[task_id]['allowed'].update(p for p in candidates if p in self.tracked)
 
+    def _observed_imported_member(self, task, query):
+        """Recognize an exact member access rooted in an imported binding.
+
+        This grants a bounded lookup, not proof that a matching result is related.
+        Evidence must already have been delivered to this task.
+        """
+        identifier=r'[A-Za-z_$][\w$]*'
+        if not re.fullmatch(identifier+r'(?:\.'+identifier+r')*',query): return False
+        for ident in task['delivered']:
+            text=self.entries[ident].get('text','')
+            for access in re.finditer(r'(?<![\w$.])('+identifier+r')\.('+identifier+r'(?:\.'+identifier+r')*)(?![\w$])',text):
+                root, member=access.groups()
+                if query not in (root+'.'+member, member): continue
+                # Named imports, namespace imports, and default imports. A
+                # random object property alone never grants repository scope.
+                imports=re.findall(r'\bimport\s+([^;\n]+?)\s+from\s*[\'"][^\'"]+[\'"]',text)
+                for clause in imports:
+                    bindings=[]
+                    named=re.search(r'\{([^}]*)\}',clause)
+                    if named:
+                        bindings.extend(part.strip().split()[-1] for part in named[1].split(',') if part.strip())
+                    namespace=re.search(r'\*\s+as\s+('+identifier+r')',clause)
+                    if namespace: bindings.append(namespace[1])
+                    default=re.match(r'(?:type\s+)?('+identifier+r')\s*(?:,|$)',clause.strip())
+                    if default: bindings.append(default[1])
+                    if root in bindings: return True
+        return False
+
     def packet(self, task_id):
         with self.lock:
             task = self.tasks[task_id]['task']; file = task['change_file']
@@ -199,6 +227,10 @@ class EvidenceStore:
     def action(self, task_id, request, validator=None):
         with self.lock:
             self.active(task_id); task = self.tasks[task_id]; action = request.get('action')
+            if action == 'updates':
+                pending=list(task['pending_clues']);task['pending_clues'].clear()
+                self._persist()
+                return {'clues':pending,'notice':'新增线索必须逐条给出 clue_results；不重置任务预算。'}
             if action == 'read':
                 file = request.get('file')
                 if file not in task['allowed']:
@@ -252,6 +284,11 @@ class EvidenceStore:
             if action == 'finish':
                 from exploration_protocol import worker_errors
                 report = request.get('report'); errors = worker_errors(report, task['delivered'], validator)
+                if task['pending_clues']:
+                    return {'accepted':False,'errors':['存在尚未领取的新线索，请先调用 check_task_updates'], 'pending_clues':len(task['pending_clues'])}
+                outcomes=report.get('clue_results',[]) if isinstance(report,dict) else []
+                ids=[x.get('clue_id') for x in outcomes if isinstance(x,dict)] if isinstance(outcomes,list) else []
+                if any(ids.count(cid)!=1 for cid in task['appended_ids']): errors.append('追加的每条线索必须恰好有一条独立 clue_results')
                 if errors: return {'accepted': False, 'errors': errors}
                 task.update(status=report['resolution']['status'], resolution=report['resolution'], report=report)
                 self._persist(); return {'accepted': True, 'resolution': task['resolution']}
@@ -271,8 +308,8 @@ class EvidenceStore:
                     declaration=re.search(r'(?:\b(?:function|class|interface|type|enum)\s+|<)'+q+r'\b',text)
                     imported=any(query in line and re.search(r'\b(?:import|export)\b',line) for line in text.splitlines())
                     defined=re.search(r'\b(?:const|let|var)\s+'+q+r'\s*(?:[:=(])',text)
-                    if not (declaration or imported or defined):
-                        raise ValueError('repository search needs an observed declaration/import/JSX reference; field-name matches must stay in known paths')
+                    if not (declaration or imported or defined or self._observed_imported_member(task,query)):
+                        raise ValueError('repository search needs an observed declaration/import/JSX reference or member access on an imported binding; field-name matches must stay in known paths')
                 paths=sorted(task['allowed']) if scope=='known_paths' else []
                 key = ('search', query, tuple(paths))
                 if key in self.cache: e = self.entries[self.cache[key]]
@@ -305,8 +342,8 @@ class EvidenceStore:
                 imported=any(query in line and re.search(r'\b(?:import|export)\b',line) for line in text.splitlines())
                 defined=re.search(r'\b(?:const|let|var)\s+'+q+r'\s*(?:[:=(])',text)
                 module=bool(source.get('file')) and query==pathlib.PurePosixPath(source['file']).stem
-                if source['kind'] not in ('graph','search') and not (declared or imported or defined or module):
-                    raise ValueError('graph lookup requires an observed declaration/import/module/JSX reference; inspect fields within known source paths')
+                if source['kind'] not in ('graph','search') and not (declared or imported or defined or module or self._observed_imported_member(task,query)):
+                    raise ValueError('graph lookup requires an observed declaration/import/module/JSX reference or member access on an imported binding; inspect fields within known source paths')
                 key = digest({'head':self.head,'tool':tool,'args':args})
                 if action == 'graph_lookup':
                     deadline=time.monotonic()+30

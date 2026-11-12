@@ -22,7 +22,7 @@ def digest(value):
 
 def supports_thinking_switch(provider, model):
     # Enable only for DashScope models configured to use this request parameter.
-    return provider == 'dashscope' and model in ('qwen3.8-flash', 'qwen3.7-plus')
+    return provider == 'dashscope' and model in ('qwen3.8-flash', 'qwen3.7-plus', 'qwen3.6-plus')
 
 
 def model_signature(agent_dir, provider, model):

@@ -81,6 +81,7 @@ def aggregate(reports, tasks, results, delivered=None):
             worker_findings=[x for x in linked[cid] if x['field']=='findings' and x['agent']!='agent-1']
             if status=='found_candidate' and not worker_findings:errors.append('发现候选但没有明确关联该线索的候选')
             if status=='ruled_out' and worker_findings:errors.append('排除结论与同线索候选矛盾')
+            if status=='needs_validation' and worker_findings:errors.append('待确认线索与同线索候选需要人工核对')
             if errors:
                 clue['status']='uncompleted';clue['reason']='；'.join(errors)
                 manual.append({'task_id':tid,'reason':clue['reason'],'raw':copy.deepcopy(result)})
@@ -127,3 +128,35 @@ def aggregate(reports, tasks, results, delivered=None):
                             source_agent=preferred[0]['agent'] if preferred else 'agent-1',sources=copy.deepcopy(linked[cid]))
                 risks.append(base)
     return risks,excluded,manual,list(clues.values())
+
+
+def reconcile_findings(findings, clues, manual):
+    """Never silently promote an unlinked or contradictory worker finding."""
+    statuses = {c['id']: c['status'] for c in clues}
+    merged, exact = [], {}
+    for original in findings:
+        item = copy.deepcopy(original)
+        ids = item.get('clue_ids') or []
+        if item.get('task_id') != 'agent-1':
+            invalid = not ids or any(statuses.get(cid) != 'found_candidate' for cid in ids)
+            if invalid:
+                item['evidence_status'] = 'needs_human_review'
+                item['evidence_status_reason'] = '线索缺失、无效或未达到发现候选状态'
+                manual.append({'task_id':item.get('task_id'), 'reason':item['evidence_status_reason'], 'raw':copy.deepcopy(original)})
+        if (item.get('unmet_conditions') or item.get('requirement_status') == 'unknown') and item.get('evidence_status') != 'needs_human_review':
+            item['evidence_status'] = 'needs_validation'
+        # Identity requires the same explicit clue, code fact, trigger and impact;
+        # text similarity, filename alone and task identity are never enough.
+        fields = ('what_changed','trigger','adverse_impact')
+        key = (tuple(sorted(ids)), *(item.get(f) for f in fields))
+        if ids and all(isinstance(item.get(f), str) and item[f].strip() for f in fields) and key in exact:
+            target = exact[key]
+            target['sources'].extend(item.get('sources', []))
+            target.setdefault('merged_originals', []).append(copy.deepcopy(original))
+            if item.get('evidence_status') == 'needs_human_review' or (item.get('evidence_status') == 'needs_validation' and target.get('evidence_status') != 'needs_human_review'):
+                target['evidence_status'] = item['evidence_status']
+                if item.get('evidence_status_reason'): target['evidence_status_reason'] = item['evidence_status_reason']
+        else:
+            merged.append(item)
+            if ids and all(isinstance(item.get(f), str) and item[f].strip() for f in fields): exact[key] = item
+    return merged

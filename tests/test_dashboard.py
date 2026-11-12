@@ -25,7 +25,7 @@ class DashboardTests(unittest.TestCase):
         self.git('remote','add','origin','ssh://git@example.test:2222/g/p.git')
         self.app=self.root/'app';self.app.mkdir();(self.app/'config').mkdir()
         (self.app/'config/models.json').write_text(json.dumps({'providers':{'mock':{'baseUrl':'http://localhost','models':[{'id':'fake'}]}}}))
-        (self.app/'review.py').write_text('''import argparse,json,pathlib,time,os\nprint('suoxie key available:',bool(os.getenv('SUOXIE_API_KEY')),flush=True)\np=argparse.ArgumentParser()\nfor n in ("repo","input","provider","model","agent-dir","output-dir","agent-catalog-file","exploration-concurrency"):p.add_argument("--"+n)\np.add_argument("--thinking-mode",default="off");p.add_argument("--resume",action="store_true");p.add_argument("--require-codegraph",action="store_true");p.add_argument("--skip-verification",action="store_true");p.add_argument("--graph-backend",default="codegraph");a=p.parse_args()\no=pathlib.Path(a.output_dir);o.mkdir(parents=True,exist_ok=True)\n(o/"metadata.json").write_text(json.dumps(json.loads(pathlib.Path(a.input).read_text())))\n(o/"state.json").write_text(json.dumps({"status":"running","stages":{"snapshots":{"status":"running"}}}))\nprint("fake runner started",flush=True);time.sleep(.5)\n(o/"state.json").write_text(json.dumps({"status":"completed","stages":{"snapshots":{"status":"completed"}}}))\n''')
+        (self.app/'review.py').write_text('''import argparse,json,pathlib,time,os\nprint('suoxie key available:',bool(os.getenv('SUOXIE_API_KEY')),flush=True)\np=argparse.ArgumentParser()\nfor n in ("repo","input","provider","model","agent-dir","output-dir","agent-catalog-file","exploration-concurrency","exploration-timeout","aggregate-exploration-timeout","exploration-warning-ratio"):p.add_argument("--"+n)\np.add_argument("--thinking-mode",default="off");p.add_argument("--resume",action="store_true");p.add_argument("--require-codegraph",action="store_true");p.add_argument("--skip-verification",action="store_true");p.add_argument("--graph-backend",default="codegraph");a=p.parse_args()\no=pathlib.Path(a.output_dir);o.mkdir(parents=True,exist_ok=True)\n(o/"metadata.json").write_text(json.dumps(json.loads(pathlib.Path(a.input).read_text())))\n(o/"state.json").write_text(json.dumps({"status":"running","stages":{"snapshots":{"status":"running"}}}))\nprint("fake runner started",flush=True);time.sleep(.5)\n(o/"state.json").write_text(json.dumps({"status":"completed","stages":{"snapshots":{"status":"completed"}}}))\n''')
         self.catalog_patch=mock.patch.object(s.agent_catalog,'CATALOG',self.root/'agents.json');self.catalog_patch.start()
         self.old=(s.ROOT,s.RUNS,s.DASH_HOME,s.JOBS,s.MANAGED)
         s.ROOT=self.app;s.RUNS=self.app/'runs';s.DASH_HOME=s.RUNS/'dashboard';s.JOBS=s.DASH_HOME/'jobs';s.MANAGED=s.DASH_HOME/'runs'
@@ -118,7 +118,7 @@ class DashboardTests(unittest.TestCase):
     def test_dashscope_thinking_model_support(self):
         self.assertTrue(s.supports_thinking_switch('dashscope', 'qwen3.7-plus'))
         self.assertTrue(s.supports_thinking_switch('dashscope', 'qwen3.8-flash'))
-        self.assertFalse(s.supports_thinking_switch('dashscope', 'qwen3.6-plus'))
+        self.assertTrue(s.supports_thinking_switch('dashscope', 'qwen3.6-plus'))
         self.assertFalse(s.supports_thinking_switch('other', 'qwen3.7-plus'))
 
     def test_thinking_defaults_off_and_validates_support(self):

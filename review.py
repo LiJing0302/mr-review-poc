@@ -271,6 +271,7 @@ def format_exploration(source,out,stem,cwd,args,env,registry=None,planner=False,
     if dispatched_tasks is not None:
         prompt+='\n<actual_dispatched_task_ids>\n'+json.dumps(dispatched_tasks,ensure_ascii=False)+'\n</actual_dispatched_task_ids>\n'
         prompt+='这是运行器确认的实际派发记录。仅当原文缺少tasks字段时，允许据此补齐tasks；原文已有tasks不得修改或补派任务。不得新增审查事实；未知证据明确写为未确认，不伪造证据。'
+    validation_schema=json.loads(json.dumps(schema))
     if output_schema is not None:
         # The formatter preserves observed extensions while satisfying strict
         # provider requirements at every object level.
@@ -294,12 +295,21 @@ def format_exploration(source,out,stem,cwd,args,env,registry=None,planner=False,
     formatted=None; preservation='unverified'
     try:
         formatted=parse_exploration(text)
-        errors.extend(schema_errors(formatted,schema))
+        errors.extend(schema_errors(formatted,validation_schema))
         errors.extend(validate_report({**formatted, 'unconfirmed_risks': []} if output_schema is not None and isinstance(formatted,dict) else formatted))
         try: original=lossless_duplicate_object(source)
         except (AmbiguousJSON,AmbiguousJSONSource) as exc: errors.append(str(exc)); original=None
         except (ValueError,TypeError): original=None
         if original is not None:
+            # Strict provider schemas may force optional fields into the output.
+            # Never treat a formatter-generated ledger or evidence assessment as
+            # something the reviewer observed.
+            if isinstance(original,dict) and isinstance(formatted,dict):
+                if 'change_responsibilities' not in original: formatted.pop('change_responsibilities',None)
+                for old, new in zip(original.get('findings',[]), formatted.get('findings',[])):
+                    if isinstance(old,dict) and isinstance(new,dict):
+                        for key in ('unmet_conditions','requirement_status'):
+                            if key not in old:new.pop(key,None)
             preserved,added=compare_preserved(original,formatted)
             if planner and (('tasks' in original and original['tasks'] != formatted.get('tasks')) or
                             ('tasks' not in original and dispatched_tasks is None)):
@@ -658,7 +668,7 @@ def pipeline(args):
     request_hash=digest({'mr':data,'repo':str(repo),'provider':args.provider,'model':args.model,
                          'model_configuration':config_hash,'implementation':code_hash,
                          'require_codegraph':args.require_codegraph,'verification_mode':'disabled','thinking_mode':thinking_mode,
-                         'graph_backend':args.graph_backend,'graph_backend_binary_sha256':backend_hash,'agent_catalog':catalog,'exploration_concurrency':args.exploration_concurrency})
+                         'graph_backend':args.graph_backend,'graph_backend_binary_sha256':backend_hash,'agent_catalog':catalog,'exploration_concurrency':args.exploration_concurrency,'exploration_timeout':args.exploration_timeout,'aggregate_exploration_timeout':args.aggregate_exploration_timeout,'exploration_warning_ratio':args.exploration_warning_ratio})
     if args.resume:
         meta=verify_review.read_json(out/'metadata.json')
         if meta.get('request_fingerprint')!=request_hash: raise ValueError('resume inputs, model configuration or implementation changed; start a new run')
@@ -675,7 +685,7 @@ def pipeline(args):
               'model_limits':{k:model_config.get(k) for k in ('contextWindow','maxTokens')},'worktree':str(wt),
               'merge_worktree':str(merge_wt) if merge_wt else None,'graph_backend':args.graph_backend,'graph_backend_binary_sha256':backend_hash,'graph_policy':'required' if args.require_codegraph else 'optional',
               'verification_mode':'disabled','thinking_mode':thinking_mode,
-              'agent_catalog':catalog,'exploration_concurrency':args.exploration_concurrency}
+              'agent_catalog':catalog,'exploration_concurrency':args.exploration_concurrency,'exploration_timeout':args.exploration_timeout,'aggregate_exploration_timeout':args.aggregate_exploration_timeout,'exploration_warning_ratio':args.exploration_warning_ratio}
         write(out/'metadata.json',meta)
     with (out/'.run.lock').open('a') as lease:
         try: fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -716,10 +726,13 @@ def main():
     ap.add_argument('--thinking-mode',choices=('on','off'),default='off');ap.add_argument('--agent-catalog-file');ap.add_argument('--exploration-concurrency',type=int,default=3)
     ap.add_argument('--resume',action='store_true',help='Reuse successful exploration stages and retry failed verification from the same inputs')
     ap.add_argument('--index-timeout',type=float,default=300);ap.add_argument('--exploration-timeout',type=float,default=900)
+    ap.add_argument('--aggregate-exploration-timeout',type=float,default=900)
+    ap.add_argument('--exploration-warning-ratio',type=float,default=0.8)
     ap.add_argument('--verification-timeout',type=float,default=1800)
     args=ap.parse_args()
+    if not 0.1<=args.exploration_warning_ratio<1: raise ValueError('warning ratio must be at least 0.1 and less than 1')
     if not 1<=args.exploration_concurrency<=3: raise ValueError('exploration concurrency must be between 1 and 3')
-    if any(not math.isfinite(x) or x<=0 for x in (args.index_timeout,args.exploration_timeout,args.verification_timeout)): raise ValueError('timeouts must be finite and positive')
+    if any(not math.isfinite(x) or x<=0 for x in (args.index_timeout,args.exploration_timeout,args.aggregate_exploration_timeout,args.verification_timeout)): raise ValueError('timeouts must be finite and positive')
     pipeline(args)
 
 if __name__=='__main__':

@@ -52,7 +52,9 @@ class Handler(BaseHTTPRequestHandler):
    response=('data: '+json.dumps(chunk)+'\n\ndata: [DONE]\n\n').encode();self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Content-Length',str(len(response)));self.end_headers();self.wfile.write(response);return
   correcting='派发协议校验失败' in text
   if is_planner and server.task_count:
-   tasks=[{'id':f'T{i}','direction_id':'call_chain','change_file':'sample.ts','change_location':'sample.ts:1','change_fact':'返回值变化','potential_impact':'调用者可能不兼容','question':f'检查调用者 {i}','evidence':'返回值变化','stop_condition':'确认或记录限制','clues':[{'id':f'C{i}','known_fact':'返回值变化','hypothesis':'调用方可能不兼容','question':'调用方是否兼容','potential_impact':'结果错误','stop_condition':'确认或记录限制'}],'diff_refs':[{'file':'sample.ts','page':1}]} for i in range(server.task_count)]
+   tasks=[{'id':f'T{i}','direction_id':'call_chain','change_file':'sample.ts','change_location':'sample.ts:1','change_fact':'返回值变化','potential_impact':'调用者可能不兼容','question':f'检查调用者 {i}','evidence':'返回值变化','scope':'直接调用方','stop_condition':'确认或记录限制','clues':[{'id':f'C{i}','known_fact':'返回值变化','hypothesis':'调用方可能不兼容','question':'调用方是否兼容','potential_impact':'结果错误','stop_condition':'确认或记录限制'}],'diff_refs':[{'file':'sample.ts','page':1}]} for i in range(server.task_count)]
+   if server.planner_violation=='empty_parent': tasks[0]['parent_task_id']=''
+   if server.planner_violation=='rejected_dispatch': tasks[0]['direction_id']='unknown_direction'
    sent={json.loads(call['function']['arguments'])['id'] for m in messages for call in m.get('tool_calls',[]) if call.get('function',{}).get('name')=='dispatch_exploration'}
    forced=isinstance(data.get('tool_choice'),dict) and data['tool_choice'].get('function',{}).get('name')=='dispatch_exploration'
    if server.skip_dispatch in (True,'drop') or (server.skip_dispatch=='recover' and not correcting) or (server.skip_dispatch=='enforced' and not (forced or had_dispatch)):todo=[]
@@ -116,6 +118,11 @@ class Handler(BaseHTTPRequestHandler):
     report={'verdicts':[{'id':item['id'],'classification':'needs_validation','corrected_title':'检查调用方','trigger':'调用时','change_origin':'unknown','reasoning':'需要确认','counterevidence':'尚未确认','candidate_consistent':True,'recommended_validation':'进一步检查','citations':[{'version':'head','file':'sample.ts','line':1,'quote':'export const x = 2;'}], 'claim_schema':'1','validation_scope':'unknown','claims':[{'role':role,'statement':role,'status':'unresolved','reason':'needs evidence','evidence':[]} for role in ('change','trigger','relationship','impact','origin')]} for item in manifest['candidates']]}
    elif not is_task and not getattr(server,'missing_tasks',False):
     report['tasks']=[f'T{i}' for i in range(server.task_count)]
+    if is_planner:
+     report['change_responsibilities']=[{'subject':'状态生命周期','observed':'sample.ts 中状态创建',
+        'unknown':'消费方与销毁边界','diff_refs':[{'file':'sample.ts','page':1}],
+        'task_ids':[]}]
+    if is_planner and server.planner_violation=='rejected_dispatch': report['tasks']=[]
     if is_planner and server.skip_dispatch=='drop' and correcting:report['tasks']=[]
     if is_planner and server.skip_dispatch=='omit' and not correcting:report['tasks']=[]
    if is_planner and server.skip_dispatch in ('recover','partial','enforced') and not correcting:
@@ -148,7 +155,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class MultiTest(unittest.TestCase):
  def test_validation_duplicate_and_catalog_isolation(self):
-  t={'id':'T1','direction_id':'call_chain','change_file':'a.ts','change_location':'a.ts:1','change_fact':'返回值变化','potential_impact':'影响调用方','question':'q','evidence':'e','stop_condition':'done','clues':[{'id':'C1','known_fact':'变化','hypothesis':'假设','question':'问题','potential_impact':'影响','stop_condition':'停止'}],'diff_refs':[{'file':'a.ts','page':1}]}
+  t={'id':'T1','direction_id':'call_chain','change_file':'a.ts','change_location':'a.ts:1','change_fact':'返回值变化','potential_impact':'影响调用方','question':'q','evidence':'e','scope':'直接调用方','stop_condition':'done','clues':[{'id':'C1','known_fact':'变化','hypothesis':'假设','question':'问题','potential_impact':'影响','stop_condition':'停止'}],'diff_refs':[{'file':'a.ts','page':1}]}
   self.assertFalse(multi_exploration.task_errors([t],agent_catalog.BUILTINS))
   self.assertTrue(multi_exploration.task_errors([t,dict(t,id='T2')],agent_catalog.BUILTINS))
   with tempfile.TemporaryDirectory() as tmp:
@@ -157,8 +164,8 @@ class MultiTest(unittest.TestCase):
    old=agent_catalog.CATALOG;agent_catalog.CATALOG=pathlib.Path(tmp)/'agents.json'
    try:
     custom={'id':'hybrid','name':'混合路由','responsibility':'检查路由','signals':'','focus':'','methods':'','stop_conditions':'','enabled':True}
-    agent_catalog.save_repo(str(a),[custom]);self.assertEqual(len(agent_catalog.snapshot(str(a))['directions']),5);self.assertEqual(len(agent_catalog.snapshot(str(b))['directions']),4)
-    custom['enabled']=False;agent_catalog.save_repo(str(a),[custom]);self.assertEqual(len(agent_catalog.snapshot(str(a))['directions']),4)
+    agent_catalog.save_repo(str(a),[custom]);self.assertEqual(len(agent_catalog.snapshot(str(a))['directions']),6);self.assertEqual(len(agent_catalog.snapshot(str(b))['directions']),5)
+    custom['enabled']=False;agent_catalog.save_repo(str(a),[custom]);self.assertEqual(len(agent_catalog.snapshot(str(a))['directions']),5)
     with self.assertRaises(ValueError):agent_catalog.save_repo(str(a),[dict(custom,id='data_flow')])
    finally:agent_catalog.CATALOG=old
  def test_risk_attribution_with_codegraph(self):
@@ -173,6 +180,10 @@ class MultiTest(unittest.TestCase):
   self.run_case(1,False,planner_violation='missing_field',thinking='off')
  def test_thinking_enabled_reaches_planner_worker_and_formatter(self):
   self.run_case(1,False,planner_violation='missing_field',thinking='on')
+ def test_empty_parent_dispatches(self):
+  self.run_case(1,False,planner_violation='empty_parent')
+ def test_rejected_dispatch_is_visible_as_incomplete(self):
+  self.run_case(1,False,planner_violation='rejected_dispatch')
  def test_no_exploration_tasks(self):
   self.run_case(0,False)
  def test_prose_and_json_fence_are_extracted_without_formatter(self):
@@ -275,6 +286,15 @@ class MultiTest(unittest.TestCase):
      if planner_violation=='formatter_loss':self.assertIn('changed or omitted',result.stdout+result.stderr)
      else:self.assertIn('formatter rejected',json.dumps(json.loads((out/'agent-1.phase.json').read_text())))
      return
+    if planner_violation=='rejected_dispatch':
+     self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+     progress=json.loads((out/'exploration-progress.json').read_text())
+     self.assertEqual(progress['dispatch_attempts'][0]['status'],'rejected')
+     self.assertIn('unknown direction',progress['dispatch_attempts'][0]['error'])
+     report=json.loads((out/'review.json').read_text())
+     self.assertTrue(any('探索派发未成功' in x for x in report['limitations']))
+     self.assertEqual(json.loads((out/'run.json').read_text())['scope']['head_exploration'],'completed_with_limits')
+     return
     if fail_all:
      self.assertNotEqual(result.returncode,0);self.assertIn('所有探索任务失败',result.stdout+result.stderr);self.assertFalse((out/'run.json').exists());return
     self.assertEqual(result.returncode,0,result.stdout+'\n'+result.stderr)
@@ -289,7 +309,7 @@ class MultiTest(unittest.TestCase):
     self.assertEqual(len(server.planner_requests),expected_rounds)
     schema=json.loads((out/'agent-1.output.schema.json').read_text())
     for request in server.planner_requests:
-     self.assertEqual({t['function']['name'] for t in request.get('tools',[])},{'read_review_diff','dispatch_exploration'})
+     self.assertEqual({t['function']['name'] for t in request.get('tools',[])},{'read_review_diff','dispatch_exploration','append_exploration_clues'})
      self.assertNotIn('response_format',request)
      self.assertTrue(request['stream'])
     planner_phase=json.loads((out/'agent-1.phase.json').read_text())
@@ -355,7 +375,10 @@ class MultiTest(unittest.TestCase):
      self.assertIn(saved['dispatch']['do_not_dispatch'],planner_prompt)
      self.assertIn(saved['markdown'],worker_prompt)
      self.assertNotIn(saved['markdown'],planner_prompt)
-     if backend=='codebase_memory':self.assertIn('Codebase Memory project=',worker_prompt)
+     if backend=='codebase_memory':
+      self.assertIn('Codebase Memory project=',worker_prompt)
+      self.assertIn('query 与 semantic_query 互斥',worker_prompt)
+      self.assertIn('即使值是空字符串或空数组也不得同时传入',worker_prompt)
     progress=json.loads((out/'exploration-progress.json').read_text());self.assertEqual(len(progress['tasks']),task_count);self.assertEqual(sum(x['status']=='failed' for x in progress['tasks']),int(fail_one));self.assertLessEqual(server.maximum,min(concurrency,task_count))
     if task_count:self.assertGreaterEqual(server.maximum,1)
     if concurrency==3 and task_count>=3:self.assertEqual(server.maximum,3)

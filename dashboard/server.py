@@ -21,6 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from runtime import write_json, supports_thinking_switch
 import agent_catalog
+import planner_input
 
 RUNS = ROOT / 'runs'
 DASH_HOME = RUNS / 'dashboard'
@@ -179,6 +180,7 @@ def run_worker(ident, key, resume=False, restart_verification=False):
              '--provider',request['provider'],'--model',request['model'],'--agent-dir',str(ROOT/'config'),'--output-dir',str(out)]
         if request.get('graph_backend','codegraph')!='codegraph':cmd.extend(['--graph-backend',request['graph_backend']])
         if (folder/'agent-catalog.json').exists():cmd.extend(['--agent-catalog-file',str(folder/'agent-catalog.json'),'--exploration-concurrency',str(request.get('exploration_concurrency',3))])
+        cmd.extend(['--exploration-timeout',str(request.get('exploration_timeout',900)),'--aggregate-exploration-timeout',str(request.get('aggregate_exploration_timeout',900)),'--exploration-warning-ratio',str(request.get('exploration_warning_ratio',0.8))])
         if request.get('thinking_enabled'):cmd.extend(['--thinking-mode','on'])
         if request['require_codegraph']:cmd.append('--require-codegraph')
         if request['skip_verification']:cmd.append('--skip-verification')
@@ -234,11 +236,17 @@ def start_job(data, resume_id=None, restart_verification=False):
         if graph_backend=='codebase_memory' and data.get('require_codegraph'):raise ValueError('Codebase Memory 不能与要求 CodeGraph 同时使用')
         concurrency=data.get('exploration_concurrency',3)
         if isinstance(concurrency,bool) or not isinstance(concurrency,int) or not 1<=concurrency<=3:raise ValueError('探索并发数必须为 1 到 3')
+        timeout=data.get('exploration_timeout',900)
+        if isinstance(timeout,bool) or not isinstance(timeout,(int,float)) or not 60<=timeout<=7200:raise ValueError('探索任务时间上限须为 60 到 7200 秒')
+        aggregate_timeout=data.get('aggregate_exploration_timeout',900)
+        if isinstance(aggregate_timeout,bool) or not isinstance(aggregate_timeout,(int,float)) or not 60<=aggregate_timeout<=7200:raise ValueError('聚合探索任务时间上限须为 60 到 7200 秒')
+        warning=data.get('exploration_warning_ratio',0.8)
+        if isinstance(warning,bool) or not isinstance(warning,(int,float)) or not 0.1<=warning<1:raise ValueError('提醒比例必须在 10% 至 99% 之间')
         catalog=agent_catalog.snapshot(repo)
         ident=uuid.uuid4().hex[:16];folder=JOBS/ident;folder.mkdir(mode=0o700,parents=True)
         request={'mr':mr,'repo':repo,'iid':iid,'provider':provider,'model':model,'protocol_version':'review-3-multi-agent',
                  'graph_backend':graph_backend,'fetch_missing':bool(data.get('fetch_missing')),'require_codegraph':bool(data.get('require_codegraph')),
-                 'skip_verification':True,'thinking_enabled':thinking_enabled,'exploration_concurrency':concurrency,'created_at':now()}
+                 'skip_verification':True,'thinking_enabled':thinking_enabled,'exploration_concurrency':concurrency,'exploration_timeout':timeout,'aggregate_exploration_timeout':aggregate_timeout,'exploration_warning_ratio':warning,'created_at':now()}
         write_json(folder/'request.json',request);write_json(folder/'input.json',mr);write_json(folder/'agent-catalog.json',catalog)
     with LOCK:
         if ident in ACTIVE: raise ValueError('任务正在运行')
@@ -291,12 +299,33 @@ def agent_detail(run, name):
         except ValueError:continue
         if isinstance(event,dict) and event.get('type')=='tool_execution_start':
             recent.append(str(event.get('toolName') or '工具调用'))
+    usage=phase.get('usage')
+    totals={}
+    if isinstance(usage,list):
+        for key in ('input','output','reasoning','cacheRead','cacheWrite','totalTokens'):
+            values=[x[key] for x in usage if isinstance(x,dict) and isinstance(x.get(key),(int,float)) and not isinstance(x.get(key),bool)]
+            if values: totals[key]=sum(values)
+    tool_calls=0;tool_output_bytes=0
+    try:
+        with (run/(name+'.events.jsonl')).open() as events:
+            for line in events:
+                try: event=json.loads(line)
+                except ValueError: continue
+                if isinstance(event,dict) and event.get('type')=='tool_execution_start': tool_calls+=1
+                if isinstance(event,dict) and event.get('type')=='tool_execution_end':
+                    result=event.get('result')
+                    if isinstance(result,dict):
+                        for content in result.get('content',[]):
+                            if isinstance(content,dict) and isinstance(content.get('text'),str):
+                                tool_output_bytes+=len(content['text'].encode('utf-8'))
+    except OSError: tool_calls=None;tool_output_bytes=None
     return {'prompt':tail(run/(name+'.prompt.txt'),16000),
             'response':tail(run/(name+'.response.txt'),16000),
             'report':phase.get('report'), 'errors':phase.get('errors',[]),
             'elapsed_seconds':phase.get('elapsed_seconds'), 'recent_tools':recent[-8:],
-            'resolution':phase.get('resolution'), 'timing':phase.get('timing'),
-            'input':phase.get('input')}
+            'resolution':phase.get('resolution'), 'timing':phase.get('timing') or planner_input.timing_summary(run/(name+'.timing.jsonl')),
+            'input':phase.get('input'), 'usage':totals or None, 'observed_tool_calls':tool_calls,
+            'observed_tool_output_bytes':tool_output_bytes}
 
 
 def details(ident):
@@ -330,6 +359,17 @@ def details(ident):
             if isinstance(progress,dict):
                 tasks=progress.get('tasks',[])
                 if not isinstance(tasks,list):tasks=[]
+                # Transport failures can occur before the dispatcher can write progress.
+                # Surface the local journal even while Agent 1 is still running.
+                if not read(run/'agent-1.phase.json'):
+                    attempts=list(progress.get('dispatch_attempts',[]))
+                    for line in tail(run/'dispatch-transport-failures.jsonl',64000).splitlines():
+                        try: attempt=json.loads(line)
+                        except ValueError: continue
+                        if isinstance(attempt,dict):
+                            attempt['status']='retried_successfully' if any(attempt.get('id') and all(t.get(k)==attempt.get(k) for k in ('id','direction_id','question')) for t in tasks) else 'rejected'
+                            attempts.append(attempt)
+                    progress['dispatch_attempts']=attempts
                 entry['agents']={'planner':agent_detail(run,'agent-1'),
                                  'tasks':[agent_detail(run,f'agent-task-{i+1:04d}') for i in range(len(tasks))]}
         if name in ('head-exploration','scope-audit','verification'):

@@ -9,11 +9,23 @@ export default function taskExploration(pi) {
   const endpoint = process.env.MR_TASK_ENDPOINT;
   const token = process.env.MR_TASK_TOKEN;
   let closed = false;
-  const timing = type => appendFileSync(process.env.MR_TASK_TIMING,
-    JSON.stringify({type, at:Date.now()})+'\n', {mode:0o600});
+  const timing = (type, extra = {}) => appendFileSync(process.env.MR_TASK_TIMING,
+    JSON.stringify({type, at:Date.now(), ...extra})+'\n', {mode:0o600});
   pi.on('before_provider_request', () => timing('request_start'));
   pi.on('after_provider_response', () => timing('response_headers'));
   pi.on('turn_end', () => timing('turn_end'));
+  pi.on('tool_execution_end', event => {
+    if (!event.parentToolCallId) timing('tool_end', {output_bytes:Buffer.byteLength(JSON.stringify(event.result || {}),'utf8')});
+  });
+  const warningMs = Number(process.env.MR_TASK_TIMEOUT || 900) * Number(process.env.MR_TASK_WARNING_RATIO || 0.8) * 1000;
+  const warning = setTimeout(() => {
+    if (!closed) {
+      timing('budget_warning');
+      pi.sendUserMessage('任务时间即将达到上限：停止扩大搜索，检查追加线索，并根据已有证据调用 finish_exploration；无法确认的内容列入未完成范围。', {deliverAs:'steer'});
+    }
+  }, warningMs);
+  warning.unref();
+
   async function request(data, signal) {
     if (closed) throw new Error('任务已闭合，不能继续探索');
     const response = await fetch(endpoint, {method:'POST', signal,
@@ -24,6 +36,10 @@ export default function taskExploration(pi) {
     return result;
   }
   const result = data => ({content:[{type:'text',text:JSON.stringify(data)}],details:{evidence:data}});
+  pi.registerTool({name:'check_task_updates',label:'领取追加线索',
+    description:'领取 Agent 1 追加到本任务的同一影响链线索；须逐条处理并提交结论。',
+    parameters:Type.Object({}, {additionalProperties:false}),
+    async execute(_id,_params,signal){return result(await request({action:'updates'},signal));}});
   pi.registerTool({name:'read_review_source', label:'读取任务源码',
     description:'读取固定快照中已建立关系的源码（每次最多100行/6000字符）；初始片段已提供，重复读取只返回证据引用。',
     parameters:Type.Object({file:Type.String(),start_line:Type.Optional(Type.Integer({minimum:1})),
@@ -34,7 +50,7 @@ export default function taskExploration(pi) {
     parameters:Type.Object({page:Type.Integer({minimum:1}),file:Type.Optional(Type.String())},{additionalProperties:false}),
     async execute(_id,params,signal){return result(await request({action:'diff',...params},signal));}});
   pi.registerTool({name:'search_review_references',label:'查找已观察到的引用',
-    description:'仅搜索已提供证据中的确切符号或导入字符串。默认限定已建立关系的文件；全仓搜索必须有实际声明/导入/JSX引用，不能以相同字段名广搜。最多20项，截断不能证明完整覆盖。',
+    description:'仅搜索所引用证据中出现的确切符号。默认限定已建立关系的文件；全仓搜索须有实际声明、导入、JSX引用或已导入符号上的成员访问依据；普通同名字段不能广搜。结果只用于定位，须核实关系；最多20项，截断不能证明完整覆盖。',
     parameters:Type.Object({symbol:Type.String({minLength:3,maxLength:120}),evidence_id:Type.String(),
       scope:Type.Optional(Type.Union([Type.Literal('known_paths'),Type.Literal('repository')])),reason:Type.String({minLength:1})},{additionalProperties:false}),
     async execute(_id,params,signal){return result(await request({action:'search',...params},signal));}});
@@ -43,7 +59,7 @@ export default function taskExploration(pi) {
     parameters:Type.Object({evidence_ids:Type.Optional(Type.Array(Type.String(),{maxItems:6}))},{additionalProperties:false}),
     async execute(_id,params,signal){return result(await request({action:'shared',...params},signal));}});
   pi.registerTool({name:'review_graph',label:'按任务查询固定索引',
-    description:'沿已观察到的具体符号查询所选CodeGraph或Codebase Memory；可定位符号、调用者/被调用者、读取符号片段。先用已有证据；JSX/动态引用缺边时改用一次精确文本查询，不能反复探测图覆盖。',
+    description:'沿所引用证据中观察到的具体符号查询所选代码图；已导入符号上的成员访问可作为定向查询依据。图结果只用于定位，须核实实际关系。先用已有证据；JSX/动态引用缺边时改用一次精确文本查询，不能反复探测图覆盖。',
     parameters:Type.Object({operation:Type.Union(['symbol','callers','callees','snippet'].map(v=>Type.Literal(v))),
       query:Type.String({minLength:3,maxLength:160}),evidence_id:Type.String(),reason:Type.String({minLength:1})},{additionalProperties:false}),
     reachesTools:()=>'all',
@@ -78,7 +94,7 @@ export default function taskExploration(pi) {
     parameters:schema,
     async execute(_id,report,signal){
       const data=await request({action:'finish',report},signal);
-      if(data.accepted){closed=true;timing('task_closed');return {...result(data),terminate:true};}
+      if(data.accepted){closed=true;clearTimeout(warning);timing('task_closed');return {...result(data),terminate:true};}
       return {content:[{type:'text',text:JSON.stringify(data)}],details:data,isError:true};
     }});
   // Archive model-issued graph and source queries as delivered task evidence.

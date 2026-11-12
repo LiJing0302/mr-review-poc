@@ -42,7 +42,7 @@ class TaskEvidenceTests(unittest.TestCase):
         import agent_catalog, multi_exploration, planner_input
         packet=planner_input.prepare(self.store.diff_text, page_chars=40)
         task={'id':'T3','direction_id':'call_chain','change_file':'a.ts','change_location':'a.ts:2',
-              'change_fact':'changed','potential_impact':'consumer fails','question':'impact','evidence':'diff',
+              'change_fact':'changed','potential_impact':'consumer fails','question':'impact','evidence':'diff','scope':'直接调用方',
               'stop_condition':'done','clues':[{'id':'C1','known_fact':'changed','hypothesis':'consumer fails',
               'question':'impact','potential_impact':'failure','stop_condition':'done'}],
               'diff_refs':[{'file':'a.ts','page':1}]}
@@ -85,6 +85,41 @@ class TaskEvidenceTests(unittest.TestCase):
         self.assertTrue((self.out/result['artifact']).exists())
         report=self.report();report['resolution']['evidence_ids']=[result['id']]
         self.assertTrue(self.store.action('T1',{'action':'finish','report':report},review)['accepted'])
+
+    def test_append_validates_and_retains_new_clue(self):
+        import agent_catalog, multi_exploration, planner_input
+        clue={'id':'C1','known_fact':'changed','hypothesis':'fails','question':'impact',
+              'potential_impact':'failure','stop_condition':'done'}
+        task={'id':'T3','direction_id':'impact_chain','change_file':'a.ts','change_location':'a.ts:2',
+              'change_fact':'changed','potential_impact':'consumer fails','question':'impact',
+              'evidence':'diff','scope':'直接调用方','stop_condition':'done','clues':[clue],
+              'diff_refs':[{'file':'a.ts','page':1}]}
+        self.store.register(task)
+        progress={'tasks':[{'id':'T3'}]};packet=planner_input.prepare(self.store.diff_text)
+        request={'task_id':'T3','clues':[dict(clue,id='C2')],'diff_refs':[{'file':'a.ts','page':1}]}
+        with self.store.lock:
+            self.assertEqual(multi_exploration.append_clues(request,[task],self.store,progress,
+                agent_catalog.BUILTINS,{'a.ts'},packet,{1}),'T3')
+            with self.assertRaisesRegex(ValueError,'duplicate clue'):
+                multi_exploration.append_clues(request,[task],self.store,progress,
+                    agent_catalog.BUILTINS,{'a.ts'},packet,{1})
+        self.assertEqual([c['id'] for c in task['clues']],['C1','C2'])
+        self.assertEqual(self.store.action('T3',{'action':'updates'})['clues'][0]['id'],'C2')
+        self.store.tasks['T3']['status']='ruled_out'
+        with self.assertRaisesRegex(ValueError,'已关闭'):
+            multi_exploration.append_clues(request,[task],self.store,progress,
+                agent_catalog.BUILTINS,{'a.ts'},packet,{1})
+
+    def test_appended_clue_must_be_received_and_have_own_result(self):
+        record=self.store.tasks['T1']
+        clue={'id':'C-new','question':'new condition'}
+        record['pending_clues'].append(clue);record['appended_ids'].append('C-new')
+        rejected=self.store.action('T1',{'action':'finish','report':self.report()},review)
+        self.assertFalse(rejected['accepted']);self.assertEqual(rejected['pending_clues'],1)
+        self.assertEqual(self.store.action('T1',{'action':'updates'})['clues'],[clue])
+        rejected=self.store.action('T1',{'action':'finish','report':self.report()},review)
+        self.assertFalse(rejected['accepted'])
+        self.assertEqual(record['status'],'active')
 
     def test_imported_source_allowed_unrelated_and_parent_paths_rejected(self):
         result=self.store.action('T1',{'action':'read','file':'b.ts'})
@@ -232,6 +267,40 @@ class TaskEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'declaration'):
             self.store.action('T1',{'action':'graph_lookup','tool':'codegraph_explore',
                 'args':{'query':'consignee'},'evidence_id':source['id'],'reason':'search other pages'})
+
+    def test_imported_member_allows_targeted_search_and_graph_with_delivered_evidence(self):
+        source=self.store._entry({'kind':'source','file':'a.ts','start_line':1,'end_line':2,
+            'text':"1: import { RouterConstant } from './routes';\n2: navigate(RouterConstant.ProductDetail);"})
+        self.store._deliver('T1',source)
+        req={'action':'search','symbol':'RouterConstant.ProductDetail','scope':'repository',
+             'evidence_id':source['id'],'reason':'定位该路由的注册和消费方'}
+        result=self.store.action('T1',req)
+        self.assertEqual(result['query'],'RouterConstant.ProductDetail')
+        graph={'action':'graph_lookup','tool':'codegraph_explore','args':{'query':'ProductDetail'},
+               'evidence_id':source['id'],'reason':'定位已观察到的路由成员'}
+        self.assertFalse(self.store.action('T1',graph)['cached'])
+        enum=self.store._entry({'kind':'source','file':'b.ts','start_line':10,'end_line':10,
+            'text':"10: ProductDetail = 'ProductDetail',"})
+        self.store._deliver('T1',enum)
+        result=self.store.action('T1',{'action':'search','symbol':'ProductDetail','scope':'repository',
+            'evidence_id':enum['id'],'reason':'定位已观察到的枚举成员'})
+        self.assertEqual(result['query'],'ProductDetail')
+        # A different task cannot use evidence that was never delivered to it.
+        self.store._deliver('T2',enum)
+        with self.assertRaisesRegex(ValueError,'field-name'):
+            self.store.action('T2',{'action':'search','symbol':'ProductDetail','scope':'repository',
+                'evidence_id':enum['id'],'reason':'缺少导入引用'})
+        with self.assertRaisesRegex(ValueError,'exact symbol'):
+            self.store.action('T1',{**req,'evidence_id':enum['id']})
+
+    def test_unimported_members_remain_scoped(self):
+        source=self.store._entry({'kind':'source','file':'a.ts','start_line':1,'end_line':2,
+            'text':"1: import { RouterConstant } from './routes';\n2: orderMember.consignee;"})
+        self.store._deliver('T1',source)
+        for query in ('orderMember.consignee','consignee'):
+            with self.assertRaisesRegex(ValueError,'field-name'):
+                self.store.action('T1',{'action':'search','symbol':query,'scope':'repository',
+                    'evidence_id':source['id'],'reason':'没有导入关联'})
 
 
 if __name__=='__main__':unittest.main()

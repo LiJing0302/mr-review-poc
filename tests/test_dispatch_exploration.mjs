@@ -6,7 +6,7 @@ import {join} from 'node:path';
 // Pi supplies TypeBox through its extension loader; this isolated hook test
 // needs only a schema stub. Integration tests load the unmodified extension.
 const source=readFileSync(new URL('../extensions/dispatch-exploration.js',import.meta.url),'utf8')
-  .replace("import { Type } from '@sinclair/typebox';",'const Type={Object:()=>({}),Integer:()=>({}),String:()=>({})};');
+  .replace("import { Type } from '@sinclair/typebox';",'const Type={Object:()=>({}),Integer:()=>({}),String:()=>({}),Optional:()=>({}),Array:()=>({})};');
 const {default:dispatch}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
 
 test('correction forces dispatch only on first request for both API shapes', async () => {

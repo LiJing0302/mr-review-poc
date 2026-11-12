@@ -10,7 +10,8 @@ class PlannerSchemaTest(unittest.TestCase):
     def test_all_object_properties_are_required_and_closed(self):
         def check(node):
             if node.get('type') == 'object':
-                self.assertEqual(set(node['required']), set(node['properties'])-({'clue_ids'} if 'clue_ids' in node['properties'] else set()))
+                optional={'clue_ids','change_responsibilities','unmet_conditions','requirement_status'}
+                self.assertEqual(set(node['required']), set(node['properties'])-optional)
                 self.assertIs(node['additionalProperties'], False)
                 for child in node['properties'].values(): check(child)
             if 'items' in node: check(node['items'])

@@ -37,6 +37,22 @@ class PlannerInputTests(unittest.TestCase):
     def test_empty_diff_is_explicit(self):
         self.assertEqual(planner_input.prepare('')['pages'][0]['diff'], '')
 
+    def test_index_cross_page_and_responsibility_refs(self):
+        text = ('diff --git a/state.ts b/state.ts\nnew file mode 100644\n'
+                '--- /dev/null\n+++ b/state.ts\n@@ -0,0 +1,2 @@\n+create\n+update\n'
+                'diff --git a/view.ts b/view.ts\n--- a/view.ts\n+++ b/view.ts\n'
+                '@@ -1 +1 @@\n-old\n+consume\n')
+        packet=planner_input.prepare(text, 70)
+        self.assertEqual([f['change_type'] for f in packet['file_index']], ['added','modified'])
+        state=packet['file_index'][0];view=packet['file_index'][1]
+        self.assertGreater(len(state['pages']),1)
+        record={'subject':'state','observed':'created and consumed','unknown':'lifecycle',
+                'diff_refs':[{'file':'state.ts','page':state['pages'][0]},{'file':'view.ts','page':view['pages'][0]}], 'task_ids':['T1']}
+        self.assertFalse(planner_input.responsibility_errors([record],packet,set(state['pages']+view['pages']),{'T1'}))
+        self.assertTrue(planner_input.responsibility_errors([record],packet,{state['pages'][0]},{'T1'}))
+        record['task_ids']=['unknown']
+        self.assertTrue(planner_input.responsibility_errors([record],packet,set(range(1,packet['page_count']+1)),{'T1'}))
+
     def test_task_references_cannot_invent_bodies_or_duplicate_ids(self):
         self.assertEqual(planner_input.reference_errors(['T1', 'T2']), [])
         self.assertEqual(planner_input.reference_errors([]), [])
@@ -57,13 +73,13 @@ class PlannerInputTests(unittest.TestCase):
             path = Path(directory) / 'timing.jsonl'
             path.write_text('\n'.join(json.dumps(e) for e in events))
             self.assertEqual(planner_input.timing_summary(path), {
-                'model_requests': 2, 'first_dispatch_seconds': 1.5,
+                'model_requests': 2, 'tool_calls': 0, 'tool_output_bytes': 0, 'first_dispatch_seconds': 1.5,
                 'request_start_to_turn_end_seconds': [1.6, 1.0]})
 
     def test_timing_handles_missing_and_interrupted_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'timing.jsonl'
-            empty = {'model_requests': 0, 'first_dispatch_seconds': None,
+            empty = {'model_requests': 0, 'tool_calls': 0, 'tool_output_bytes': 0, 'first_dispatch_seconds': None,
                      'request_start_to_turn_end_seconds': []}
             self.assertEqual(planner_input.timing_summary(path), empty)
             path.write_text('broken\nnull\n{"type":"request_start","at":"bad"}\n'

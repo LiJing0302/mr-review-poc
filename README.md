@@ -35,7 +35,7 @@ python3 dashboard/server.py
 
 DashScope 模型 `qwen3.6-plus`、`qwen3.7-plus` 和 `qwen3.8-flash` 已配置为 `dashscope` provider，使用环境变量 `DASHSCOPE_API_KEY`，也可以在工作台运行时输入 API Key。服务地址为 `https://dashscope.aliyuncs.com/compatible-mode/v1`；具体模型可用性和权限以对应账号和服务端为准。当前上下文窗口暂按 128000、最大输出暂按 8192 配置，使用前请依据服务端实际限制调整。
 
-新建评审可控制 DashScope 的 `qwen3.8-flash` 和 `qwen3.7-plus` 思考模式，默认关闭：各 Agent 及必要的格式转换请求均发送顶层 `enable_thinking: false`；开启时发送 `true`。设置在启动时固化到运行信息和运行身份。`qwen3.7-plus` 依据用户提供的兼容信息启用开关，尚未进行真实模型验证；其他模型开关不可用，其思考行为由供应商决定。命令行可加 `--thinking-mode on`；上述两个模型不填时默认关闭。
+新建评审可控制 DashScope 的 `qwen3.8-flash`、`qwen3.7-plus` 和 `qwen3.6-plus` 思考模式，默认关闭：各 Agent 及必要的格式转换请求均发送顶层 `enable_thinking: false`；开启时发送 `true`。设置在启动时固化到运行信息和运行身份。`qwen3.7-plus` 和 `qwen3.6-plus` 的开关尚未进行真实模型验证；其他模型开关不可用，其思考行为由供应商决定。命令行可加 `--thinking-mode on`；上述模型不填时默认关闭。
 
 工作台的“代码分析方案”可选择既有 CodeGraph 或 Codebase Memory。后者使用本项目 `.tools/codebase-memory-mcp-0.12.1/` 的本地二进制（macOS Apple Silicon），从 Git 固定 worktree 构建独立的 head、merge 索引，使用 `fast` 索引模式；该模式及图查询可能遗漏文件和动态关系，状态和限制须人工核查。索引放在 `.tools/codebase-memory-cache/`，评审结束后会保留供检查。模型只获得本阶段索引的只读查询工具，不能通过 MCP 删除或重建索引；`detect_changes` 的默认基准不替代固定 SHA 的 Git diff。Codebase Memory 构建失败时任务直接失败，不会伪装成 CodeGraph 或悄悄降级。切换方案或升级二进制会改变运行身份，旧运行不能直接恢复。
 
@@ -152,6 +152,10 @@ python3 score.py /path/to/adjudication-result-1.json /path/to/adjudication-resul
 
 每个子任务启动时，运行器直接提供该文件的固定 diff 第一页和变更块附近的局部源码（最多三个片段），标明未展示页/范围。模型不用读取任务 JSON、列目录、运行 Git 或确认环境。平台角色指令使用专属 system prompt；所有探索子任务使用 `--no-context-files --no-skills`，不自动加载业务仓库 AGENTS.md 或通用编码助理提示。仓库领域知识仍通过启动时固化的角色补充配置生效。
 
+聚合影响链 Agent 处理同一风险目标下跨多个方向且相互依赖的线索；单方向问题仍由专项 Agent 执行。Agent 1 持续审查固定 diff 并即时派发，也可将新线索追加到活动任务。追加和任务闭合使用同一锁，未领取或未给出独立结论的追加线索不能被静默标为完成；任务闭合后应派发带 `parent_task_id` 的补充任务。
+
+探索 Agent 针对调用关系优先用选定索引定位符号和调用方向，只在图查询失败、覆盖不足、符号有歧义或有具体动态引用缺边依据时进行限定范围的文本补查。图查询结果及其空结果不证明完整覆盖，仍需读取相关源码核对。任务按启动时配置的时间上限运行，专项和聚合任务默认各为 900 秒，可在工作台分别调整；默认在达到上限的 80% 时提醒收敛，该比例也可调整。硬上限触发后任务标记未完成，保留已存储证据。运行指标含模型请求轮数、工具调用次数和工具返回字节数；这些指标不是覆盖率或结论正确性证明。
+
 子任务可使用任务证据工具、`read`、`bash`、`grep`、`find`、`ls`，以及 Codebase Memory 模式下绑定固定 head 项目的只读查询工具。模型根据分配问题自行选择工具；指令要求仅围绕任务和停止条件执行只读查询。bash 具有实际命令执行能力，提示词及现有检查不构成系统级沙箱。直接工具结果保存为任务证据并返回证据编号；较大结果存档并提供截断预览，不能将局部结果视为完整覆盖。
 
 CodeGraph 仍通过 `review_graph` 查询；Codebase Memory 只读查询工具可直接调用，也可通过 `review_graph` 使用。工具绑定本次 head project；索引建立、删除及运行轨迹写入等管理操作不会暴露给模型。`detect_changes` 仅供辅助，不能替代固定 SHA 的 Git diff。`review_graph` 保留共享缓存；直接查询不经过该缓存。工具轨迹和共享证据不证明评审覆盖或结论正确。
@@ -179,3 +183,7 @@ Agent 1 的工具探索请求通过 Prompt 明确 JSON 字段协议，不携带 
 新多 Agent 运行在派发时为每个问题提供唯一线索 ID，分别记录已知事实、假设、问题、潜在技术影响和停止条件。每个 diff 引用指定文件和 Agent 1 已读取的全局 diff 页；运行器校验引用的页和文件，子 Agent 收到有来源的片段和截断提示，可使用 `read_task_diff` 按需读取任一固定 MR 变更文件的分页。父 Agent 的描述不是已证明事实。
 
 子 Agent 逐线索返回 `clue_results`，包含线索 ID、状态、结论、证据 ID 和未完成条件。最终结果按明确 ID 关联和展示，缺失、未知、重复或冲突的结论保留原文并提示人工核对；失败或遗漏线索保持未完成。旧任务和历史报告不回写。
+
+### 固定快照评审回归
+
+`tests/fixtures/mr_5174_review_cases.json` 保存 !5174 的固定 SHA、历史基线 ID 和人工评估问题。对匹配快照的运行执行 `python3 review_eval.py runs/dashboard/runs/<运行ID>` 可输出 Agent 请求、供应商返回的 token、候选、线索与未完成范围；未人工判断的案例显示为 `unassessed`，不通过关键词自动评分。可用 `--annotations <文件>` 指定人工判断 JSON，如 `{"conversation_lifecycle":{"status":"unclear","note":"需要核对页面卸载行为"}}`。历史基线文件或真实模型凭据不存在时，保留模拟测试结果并明确真实模型对照尚未完成。

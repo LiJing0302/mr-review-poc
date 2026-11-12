@@ -26,7 +26,7 @@ test('all directions are visible and dispatched tasks appear under their directi
  let text=collect(e.agentMap).map(x=>x.textContent);for(const name of ['数据与状态流','调用与行为链','仓库专属'])assert.ok(text.includes(name));
  c.current.stages['head-exploration'].artifacts={'exploration-progress.json':{planner:{status:'running'},concurrency:3,tasks:[{id:'T1',direction_id:'call_chain',status:'running',question:'检查调用方'},{id:'T2',direction_id:'call_chain',status:'queued',question:'检查返回值'}]}};
  c.renderAgentFlow(true);let groups=collect(e.agentMap).filter(x=>x.className.includes('agent-group')&&!x.className.includes('agent-group-tasks'));
- assert.equal(groups.length,3);let group=groups.find(x=>collect(x).some(y=>y.textContent==='调用与行为链'));let groupText=collect(group).map(x=>x.textContent);
+ assert.equal(groups.length,4);let group=groups.find(x=>collect(x).some(y=>y.textContent==='调用与行为链'));let groupText=collect(group).map(x=>x.textContent);
  assert.ok(groupText.includes('T1'));assert.ok(groupText.includes('T2'));assert.ok(groupText.includes('排队中'));
  assert.ok(group.className.includes('new-dispatch'));
  let task=collect(group).find(x=>x.tag==='button'&&collect(x).some(y=>y.textContent==='T2'));task.onclick();assert.equal(c.agentSelected,'T2');assert.ok(collect(e.agentDetail).some(x=>x.textContent.includes('检查返回值')));
