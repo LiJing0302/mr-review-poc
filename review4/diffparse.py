@@ -153,5 +153,22 @@ def parse_diff(text: str, page_chars: int = _PAGE_CHARS) -> DiffPacket:
                       pages=packet["pages"], files=files)
 
 
+def hunk_summaries(packet: "DiffPacket") -> list[dict]:
+    """Per-hunk size summary (registry / gate display).
+
+    One entry per hunk: file, 1-based hunk index within the file, header,
+    added/removed line counts, and chars (the hunk's diff text size:
+    header line + one marker char + one newline per line).
+    """
+    out: list[dict] = []
+    for f in packet.files:
+        for i, h in enumerate(f.hunks, start=1):
+            chars = len(h.header) + 1 + sum(len(l.text) + 2 for l in h.lines)
+            out.append({"file": f.path, "hunk": i, "header": h.header,
+                        "added": len(h.added_lines()),
+                        "removed": len(h.removed_lines()), "chars": chars})
+    return out
+
+
 def read_diff_file(path: str | Path) -> str:
     return Path(path).read_text(encoding="utf-8")

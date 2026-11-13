@@ -74,6 +74,13 @@ def build_parser():
                           "<repo>/.review/rules when present)")
     run.add_argument("--output-dir", required=True,
                      help="directory for report.json, review.json, run.json")
+    run.add_argument("--require-approval", action="store_true",
+                     help="pause before the reviewer stage: write the prompt "
+                          "bundle to the run registry and wait for a human "
+                          "approve/reject in the dashboard "
+                          "(see review4.serve)")
+    run.add_argument("--runs-dir", default=None,
+                     help="run registry root (default: ~/.cache/review4/runs)")
     return parser
 
 
@@ -99,7 +106,8 @@ def load_mr_description(path):
 def run_review(*, repo, base, head, diff=None, mr_description=None,
                provider, model, output_dir,
                engine=None, reviewer=None, assembler=None, snapshot_fn=None,
-               models_config=None, rules_dir=None):
+               models_config=None, rules_dir=None,
+               require_approval=False, runs_dir=None):
     """Run one review. Returns (review_dict, run_record_dict).
 
     engine/reviewer/assembler are the pipeline components (interfaces in
@@ -108,6 +116,10 @@ def run_review(*, repo, base, head, diff=None, mr_description=None,
     tests may still inject fakes for all three, in which case no model
     config is needed and the runner's default snapshot is used unless
     snapshot_fn is given.
+
+    When require_approval is on, the runner pauses before the reviewer
+    stage for a human approve/reject; a rejection returns
+    (None, run_record_dict) with the registry status "rejected".
     """
     if engine is None or reviewer is None or assembler is None:
         real_engine, real_reviewer, real_assembler, real_snapshot = \
@@ -121,7 +133,8 @@ def run_review(*, repo, base, head, diff=None, mr_description=None,
         raise ValueError("provider and model must be non-empty strings")
     diff_text = resolve_diff(repo=repo, base=base, head=head, diff_file=diff)
     description = load_mr_description(mr_description)
-    runner = Runner(engine, reviewer, assembler, snapshot_fn=snapshot_fn)
+    runner = Runner(engine, reviewer, assembler, snapshot_fn=snapshot_fn,
+                    runs_dir=runs_dir, require_approval=require_approval)
     return runner.run(repo=repo, base=base, head=head, diff_text=diff_text,
                       mr_description=description, output_dir=output_dir,
                       model_info={"provider": provider, "model": model})
@@ -130,11 +143,15 @@ def run_review(*, repo, base, head, diff=None, mr_description=None,
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.command == "run":
-        run_review(repo=args.repo, base=args.base, head=args.head,
-                   diff=args.diff, mr_description=args.mr_description,
-                   provider=args.provider, model=args.model,
-                   models_config=args.models_config, rules_dir=args.rules_dir,
-                   output_dir=args.output_dir)
+        review, _record = run_review(
+            repo=args.repo, base=args.base, head=args.head,
+            diff=args.diff, mr_description=args.mr_description,
+            provider=args.provider, model=args.model,
+            models_config=args.models_config, rules_dir=args.rules_dir,
+            output_dir=args.output_dir,
+            require_approval=args.require_approval, runs_dir=args.runs_dir)
+        if review is None:
+            print("本次评审在人工审批关卡被拒绝，未调用模型。")
         return 0
     raise AssertionError(f"unknown command {args.command!r}")  # unreachable
 

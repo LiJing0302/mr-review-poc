@@ -43,6 +43,10 @@ review4/
   eval.py              # 两层评测：事实召回 + 判断准确率；图准确率；放行门
   trigger.py           # 触发器：CLI（--repo/--base/--head/--diff）；jihulab 拉 MR 是后续项
   runner.py            # 运行器：按顺序调各段、执行预算、写 run.json
+  registry.py          # 运行登记：每运行一个目录 + status.json（dashboard 数据源）
+  gate.py              # 人工审批关卡：prompt bundle + decision 轮询（评审单元模型）
+  serve.py             # 本地 dashboard 服务（stdlib http.server + JSON API）
+  dashboard_ui/        # dashboard 单页 UI（中文、浅色扁平、零外部依赖）
   run.py               # CLI 入口：review4 run ...
 tests/
   test_review4_*.py    # unittest，python3 -m unittest discover -s tests -p "test_review4_*.py"
@@ -150,3 +154,61 @@ tests/
 - **不改**：`benchmark/qodo/run_one_pr.py` 的仓库构建目录本就在
   `benchmark/qodo/runs/`（大盘），无需动；codegraph 索引位置不变（仍在
   快照内），只是快照本身换了地方。
+## 10. 管理平台：运行登记 + 人工审批关卡 + 本地 dashboard（2026-11-13）
+
+背景：大 MR 上评审员会失败（1450 hunk 提前交卷、121 hunk 全部 120 秒
+超时），事实引擎正常。用户要能看到正在运行的项目、流水线各节点，
+并在进 AI review 前人工确认 prompt 与上下文。Hunk 分批是另一个
+todo，本节不做分批。
+
+- **运行登记（`review4/registry.py`）**：每次运行在 runs 根目录
+  （默认 `~/.cache/review4/runs/<run_id>/`，环境变量
+  `REVIEW4_RUNS_DIR` 可覆盖）下建自己的目录；Runner 在每个阶段
+  开始/结束、diff 解析后更新 `status.json`（run_id、base/head、
+  当前阶段、各阶段状态与耗时、hunk 总数与文件数、每 hunk 的文件与
+  大小、评审单元）。`--output-dir` 的三个产物写法不变。登记是纯
+  观测：Runner 里所有登记调用都是 best-effort，写失败不影响评审。
+- **评审单元（unit）**：关卡的数据模型按评审单元设计。今天一个运
+  行只有一个单元（`unit-1`，kind `full` = 整个 MR）；Hunk 分批后每
+  个 batch 也是一个单元（kind `batch`），各自有自己的 hunk 清单与
+  审批目录，registry/gate/serve 不用改形状。
+- **人工审批关卡（`review4/gate.py`，`--require-approval`）**：开启
+  后，Runner 在评审员阶段前停下：用评审员自己的 `build_prompt`
+  生成要发给 AI 的完整 prompt bundle，写到
+  `<run_dir>/gate/<unit_id>/prompt_bundle.json`（内容：instructions
+  全文、diff、报告第 1 页条目、未知清单、hunk 清单与大小、各部分
+  字符数/token 估算、模型与 provider、工具定义），`status.json` =
+  waiting_approval，然后每 2 秒轮询 `decision.json`。approved 继续
+  跑评审员；rejected 干净结束（返回 `(None, run_record)`，写
+  report.json + run.json，不写 review.json、不调模型，登记状态为
+  rejected）；无限等待，Ctrl-C 可中断。写盘前 `scrub_bundle` 会把
+  适配器 key 等密钥材料从 bundle 副本里涂黑并记数（prompt 本来就
+  不含 key）。
+- **本地 dashboard（`review4/serve.py` + `review4/dashboard_ui/index.html`）**：
+  只用标准库 `http.server`，绑 `127.0.0.1`，默认端口 8766。
+  UI 是单页中文浅色扁平页面，零构建、零外部 CDN（离线可用），3 秒
+  自动刷新。运行列表（运行中/等待审批/已完成/失败/已拒绝）；单个
+  运行的流水线视图：快照 → diff → 事实引擎 → hunk 块（列出各 hunk
+  与大小）→ 审批关卡 → AI 评审 → 组装，各节点显示状态与耗时；审批
+  视图展示 prompt 全文与各部分 token 数/大小，附批准/拒绝按钮。
+  JSON API：`GET /api/runs`、`GET /api/runs/<id>`、
+  `GET /api/runs/<id>/gate`、`POST /api/runs/<id>/gate/approve|reject`。
+- **测试**：`tests/test_review4_registry.py`（10 个）、
+  `tests/test_review4_gate.py`（14 个，含关卡批准/拒绝的 Runner 端
+  到端）、`tests/test_review4_serve.py`（6 个，线程内起服务 +
+  http.client）。全量 203 个通过（基线 173 + 新增 30）。
+- **Mac 上跑**（python3.12）：
+  - 测试：`python3.12 -m pytest tests/test_review4_*.py -q`
+    （无 pytest 时用 `python3.12 -m unittest discover -s tests -p "test_review4_*.py"`，
+    测试本身是 stdlib unittest 风格，零新增依赖）
+  - dashboard：`python3.12 -m review4.serve --port 8766`，打开
+    http://127.0.0.1:8766
+  - 带关卡的评审：在评审命令上加 `--require-approval`，例如
+    `python3.12 -m review4.run run --repo /Users/lijing/haier/MallApp --base <base> --head <head> --provider suoxie --model gpt-6.1-terra --output-dir /Users/lijing/review4-out --require-approval`
+    （运行时 dashboard 里会出现等待审批的运行，点批准后继续）
+- **已知限制**：关卡只拦评审员阶段这一处；事实引擎跑完才到关卡，
+  引擎本身的耗时省不掉。`--require-approval` 下运行会一直等到有人
+  在 dashboard 点批准/拒绝（或 Ctrl-C）；不要对无人值守的批量任务
+  开这个选项。Dashboard 只绑本机回环地址，不做鉴权，不要把它暴露
+  到公网。
+

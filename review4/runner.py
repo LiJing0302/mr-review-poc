@@ -37,7 +37,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 import runtime  # noqa: E402
 
-from . import diffparse, schemas  # noqa: E402
+from . import diffparse, gate, schemas  # noqa: E402
+from .registry import RunRegistry  # noqa: E402
 from .schemas import RunRecord  # noqa: E402
 from .scratch import require_scratch_space, scratch_free_bytes, scratch_root  # noqa: E402
 
@@ -186,27 +187,100 @@ def run_spot_check(snapshot_dir, request) -> dict:
 
 
 class Runner:
-    def __init__(self, engine, reviewer, assembler, budget=None, snapshot_fn=None):
+    def __init__(self, engine, reviewer, assembler, budget=None, snapshot_fn=None,
+                 runs_dir=None, require_approval=False):
         self.engine = engine
         self.reviewer = reviewer
         self.assembler = assembler
         self.budget = budget or RunnerBudget()
         self.snapshot_fn = snapshot_fn or default_snapshot
+        # Run registry (observability only): one dir per run under
+        # runs_dir (default ~/.cache/review4/runs). Registry I/O is
+        # best-effort and never breaks a review (see _registry_call).
+        self.registry = RunRegistry(runs_dir)
+        self.require_approval = require_approval
+        self._model_info = None
+        self._registry_run_id = None
+
+    # ------------------------------------------------------------ registry
+
+    def _registry_call(self, fn):
+        """Best-effort registry update; registry failures never break a run."""
+        try:
+            registry = getattr(self, "registry", None)
+            run_id = getattr(self, "_registry_run_id", None)
+            if registry is None or run_id is None:
+                return None
+            return fn(registry, run_id)
+        except Exception:
+            return None
 
     # ------------------------------------------------------------ internals
 
     def _stage(self, record, name, fn):
         started = time.monotonic()
+        self._registry_call(lambda r, rid: r.set_stage(rid, name, "running"))
         try:
             result = fn()
         except BaseException as exc:
+            ms = int((time.monotonic() - started) * 1000)
             record.stages.append({"name": name, "status": "failed",
-                                  "ms": int((time.monotonic() - started) * 1000),
+                                  "ms": ms,
                                   "error": f"{type(exc).__name__}: {exc}"})
+            self._registry_call(
+                lambda r, rid: r.set_stage(rid, name, "failed", ms=ms,
+                                           error=f"{type(exc).__name__}: {exc}"))
             raise
-        record.stages.append({"name": name, "status": "completed",
-                              "ms": int((time.monotonic() - started) * 1000)})
+        ms = int((time.monotonic() - started) * 1000)
+        record.stages.append({"name": name, "status": "completed", "ms": ms})
+        self._registry_call(lambda r, rid: r.set_stage(rid, name, "completed", ms=ms))
         return result
+
+    def _approval_gate(self, record, packet, report_dict, diff_text, mr_description):
+        """Human approval gate before the reviewer stage.
+
+        Returns True when the human rejected (the caller ends the run
+        cleanly); False when approved. The gate stage is recorded in
+        both run.json (record.stages) and the registry.
+        """
+        started = time.monotonic()
+        status = self.registry.read_status(self._registry_run_id) or {}
+        units = status.get("units") or []
+        unit = units[0] if units else gate.make_unit(
+            "unit-1", "full", packet.hunk_refs())
+        bundle = gate.build_prompt_bundle(
+            reviewer=self.reviewer, diff_text=diff_text, report=report_dict,
+            mr_description=mr_description, model_info=self._model_info,
+            packet=packet, unit=unit)
+        run_dir = self.registry.run_dir(self._registry_run_id)
+        gate_dir = gate.write_gate_files(run_dir, unit, bundle)
+        self._registry_call(
+            lambda r, rid: r.set_unit_status(rid, unit["unit_id"], "waiting_approval"))
+        self._registry_call(lambda r, rid: r.set_stage(rid, "gate", "running"))
+        self._registry_call(lambda r, rid: r.set_status(rid, "waiting_approval"))
+        try:
+            gate.wait_for_decision(gate_dir)
+        except gate.GateRejected as exc:
+            ms = int((time.monotonic() - started) * 1000)
+            record.stages.append({"name": "gate", "status": "rejected", "ms": ms})
+            record.verification["gate"] = {
+                "unit_id": unit["unit_id"], "decision": "rejected",
+                "error": str(exc)}
+            self._registry_call(
+                lambda r, rid: r.set_unit_status(rid, unit["unit_id"], "rejected"))
+            self._registry_call(
+                lambda r, rid: r.set_stage(rid, "gate", "rejected", ms=ms))
+            return True
+        ms = int((time.monotonic() - started) * 1000)
+        record.stages.append({"name": "gate", "status": "completed", "ms": ms})
+        record.verification["gate"] = {"unit_id": unit["unit_id"],
+                                       "decision": "approved"}
+        self._registry_call(
+            lambda r, rid: r.set_unit_status(rid, unit["unit_id"], "approved"))
+        self._registry_call(
+            lambda r, rid: r.set_stage(rid, "gate", "completed", ms=ms))
+        self._registry_call(lambda r, rid: r.set_status(rid, "running"))
+        return False
 
     def _check_duration(self, started):
         elapsed = time.monotonic() - started
@@ -306,11 +380,27 @@ class Runner:
         Writes report.json, review.json and run.json into output_dir
         (atomically, via runtime.write_json). On stage failure, run.json is
         still written with the failed stage recorded, then the error is
-        re-raised; review.json is only written on success.
+        re-raised; review.json is only written on success. When
+        require_approval is on and the human rejects at the gate, the run
+        ends cleanly with (None, run_record_dict): report.json and run.json
+        are written, no model call is made, and the registry status is
+        "rejected".
+
+        Every run is also registered under the runs root
+        (``~/.cache/review4/runs/<run_id>/status.json`` unless runs_dir
+        was given): stage progress, hunk list with sizes, and gate units
+        are updated live for the dashboard.
         """
         output_dir = Path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         run_id = run_id or secrets.token_hex(8)
+        self._model_info = dict(model_info) if model_info else None
+        self._registry_run_id = run_id
+        self._registry_call(lambda r, rid: r.create_run(rid, meta={
+            "repo": str(repo), "base_sha": base, "head_sha": head,
+            "provider": (model_info or {}).get("provider"),
+            "model": (model_info or {}).get("model"),
+            "output_dir": str(output_dir)}))
         started = time.monotonic()
         record = RunRecord(run_id=run_id, started_at=runtime.now(), snapshot={})
         if model_info:
@@ -372,6 +462,7 @@ class Runner:
                 record.snapshot = snapshot_manifest(snapshot)
                 packet = self._stage(
                     record, "diff", lambda: diffparse.parse_diff(diff_text))
+                self._registry_call(lambda r, rid: r.set_diff(rid, packet))
                 report_dict = self._stage(
                     record, "engine",
                     lambda: self._run_engine(packet, snapshot))
@@ -390,6 +481,16 @@ class Runner:
                         lambda req, _d=snap_dir: run_spot_check(_d, req))
                 except (AttributeError, TypeError):
                     pass
+                if self.require_approval and self._approval_gate(
+                        record, packet, report_dict, diff_text, mr_description):
+                    # Human rejected at the gate: clean end, no model call.
+                    _cleanup_snapshot()
+                    record.ended_at = runtime.now()
+                    runtime.write_json(output_dir / "report.json", report_dict)
+                    runtime.write_json(output_dir / "run.json", record.to_dict())
+                    self._registry_call(
+                        lambda r, rid: r.set_status(rid, "rejected"))
+                    return None, record.to_dict()
                 review_dict = self._stage(
                     record, "reviewer",
                     lambda: self._run_reviewer(diff_text, report_dict, mr_description))
@@ -430,6 +531,9 @@ class Runner:
             _cleanup_snapshot()
             record.ended_at = runtime.now()
             record.verification["error"] = f"{type(exc).__name__}: {exc}"
+            self._registry_call(
+                lambda r, rid: r.set_status(
+                    rid, "failed", error=f"{type(exc).__name__}: {exc}"))
             try:
                 runtime.write_json(output_dir / "run.json", record.to_dict())
             except OSError:
@@ -439,4 +543,6 @@ class Runner:
         runtime.write_json(output_dir / "report.json", report_dict)
         runtime.write_json(output_dir / "review.json", assembled)
         runtime.write_json(output_dir / "run.json", record.to_dict())
+        self._registry_call(lambda r, rid: r.set_review_summary(rid, assembled))
+        self._registry_call(lambda r, rid: r.set_status(rid, "completed"))
         return assembled, record.to_dict()

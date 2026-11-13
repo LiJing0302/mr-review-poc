@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>review-4 评审管理</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f4f5f7; color: #1f2937;
+         font: 14px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { background: #fff; border-bottom: 1px solid #e3e5e8; padding: 14px 24px;
+           display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; }
+  header .sub { color: #6b7280; font-size: 13px; }
+  header .spacer { flex: 1; }
+  header label { color: #374151; font-size: 13px; }
+  button { background: #2563eb; color: #fff; border: 0; border-radius: 8px;
+           padding: 7px 14px; font-size: 13px; cursor: pointer; }
+  button:hover { background: #1d4ed8; }
+  button.secondary { background: #fff; color: #374151; border: 1px solid #d1d5db; }
+  button.secondary:hover { background: #f9fafb; }
+  button.danger { background: #dc2626; }
+  button.danger:hover { background: #b91c1c; }
+  button:disabled { opacity: .5; cursor: default; }
+  main { max-width: 1080px; margin: 0 auto; padding: 20px 24px 48px; }
+  .card { background: #fff; border: 1px solid #e3e5e8; border-radius: 10px;
+          padding: 16px 18px; margin-bottom: 16px; }
+  .card h2 { font-size: 15px; margin: 0 0 10px; }
+  .muted { color: #6b7280; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; }
+  .badge { display: inline-block; border-radius: 999px; padding: 1px 9px;
+           font-size: 12px; font-weight: 600; }
+  .b-running { background: #dbeafe; color: #1d4ed8; }
+  .b-waiting { background: #fef3c7; color: #92400e; }
+  .b-done { background: #dcfce7; color: #166534; }
+  .b-failed { background: #fee2e2; color: #991b1b; }
+  .b-rejected { background: #e5e7eb; color: #374151; }
+  .b-pending { background: #f3f4f6; color: #6b7280; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #eef0f2; }
+  th { color: #6b7280; font-weight: 600; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover td { background: #f9fafb; }
+  .pipeline { display: flex; gap: 0; flex-wrap: wrap; align-items: stretch; }
+  .node { flex: 1 1 120px; min-width: 120px; background: #fff;
+          border: 1px solid #e3e5e8; border-radius: 10px; padding: 10px 12px;
+          margin: 0 14px 10px 0; position: relative; }
+  .node:not(:last-child)::after { content: "→"; position: absolute; right: -14px;
+          top: 50%; transform: translateY(-50%); color: #9ca3af; }
+  .node .name { font-weight: 600; font-size: 13px; }
+  .node .meta { color: #6b7280; font-size: 12px; margin-top: 4px; }
+  details { margin-top: 8px; }
+  details summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+  pre { background: #f9fafb; border: 1px solid #eef0f2; border-radius: 8px;
+        padding: 12px; overflow: auto; max-height: 480px; font-size: 12.5px;
+        white-space: pre-wrap; word-break: break-word; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .kv { display: grid; grid-template-columns: 140px 1fr; gap: 4px 12px; font-size: 13px; }
+  .kv dt { color: #6b7280; }
+  .kv dd { margin: 0; }
+  .error { color: #991b1b; background: #fee2e2; border-radius: 8px; padding: 8px 12px; }
+  .notice { color: #92400e; background: #fef3c7; border-radius: 8px; padding: 8px 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>review-4 评审管理</h1>
+  <span class="sub">本地运行 · 流水线 · 人工审批关卡</span>
+  <span class="spacer"></span>
+  <label><input type="checkbox" id="autorefresh" checked> 自动刷新（3 秒）</label>
+  <button class="secondary" id="btn-refresh">刷新</button>
+</header>
+<main>
+  <div id="error" class="error" hidden></div>
+
+  <section id="view-list">
+    <div class="card">
+      <h2>运行列表</h2>
+      <table>
+        <thead><tr><th>运行</th><th>MR</th><th>状态</th><th>当前阶段</th><th>耗时</th><th>开始时间</th></tr></thead>
+        <tbody id="run-rows"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="view-detail" hidden>
+    <div class="row" style="margin-bottom:12px">
+      <button class="secondary" id="btn-back">← 返回列表</button>
+      <strong id="detail-title" class="mono"></strong>
+      <span id="detail-status"></span>
+    </div>
+    <div id="detail-body"></div>
+    <div id="gate-panel"></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const MAX_PREVIEW_CHARS = 500000;
+const HUNK_LIST_LIMIT = 100;
+
+const RUN_LABEL = { running: "运行中", waiting_approval: "等待审批", completed: "已完成", failed: "失败", rejected: "已拒绝" };
+const RUN_CLASS = { running: "b-running", waiting_approval: "b-waiting", completed: "b-done", failed: "b-failed", rejected: "b-rejected" };
+const STAGE_LABEL = { snapshot: "快照", diff: "diff", engine: "事实引擎", gate: "审批关卡", reviewer: "AI 评审", assembler: "组装" };
+const STAGE_STATUS_LABEL = { completed: "已完成", running: "进行中", failed: "失败", rejected: "已拒绝" };
+
+let currentRunId = null;
+let pollTimer = null;
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function shortSha(s) { return s ? String(s).slice(0, 9) : "—"; }
+function fmtMs(ms) {
+  if (ms == null) return "—";
+  if (ms < 1000) return ms + " ms";
+  return (ms / 1000).toFixed(1) + " s";
+}
+function fmtTime(iso) {
+  if (!iso) return "—";
+  try { return new Date(iso).toLocaleString(); } catch (e) { return iso; }
+}
+function durationOf(run) {
+  if (!run.started_at) return "—";
+  const end = run.ended_at ? new Date(run.ended_at) : new Date();
+  const ms = end - new Date(run.started_at);
+  if (ms < 0) return "—";
+  if (ms < 60000) return (ms / 1000).toFixed(0) + " s";
+  return (ms / 60000).toFixed(1) + " 分";
+}
+function badge(status) {
+  const label = RUN_LABEL[status] || status || "未知";
+  const cls = RUN_CLASS[status] || "b-pending";
+  return `<span class="badge ${cls}">${esc(label)}</span>`;
+}
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+function showError(msg) {
+  const el = $("error");
+  if (!msg) { el.hidden = true; el.textContent = ""; return; }
+  el.hidden = false; el.textContent = msg;
+}
+
+// ---- list ----
+async function loadList() {
+  try {
+    const data = await api("/api/runs");
+    showError("");
+    const rows = (data.runs || []).map((r) => {
+      const mr = r.base_sha || r.head_sha
+        ? shortSha(r.base_sha) + " → " + shortSha(r.head_sha) : "—";
+      const stage = r.current_stage ? (STAGE_LABEL[r.current_stage] || r.current_stage) : "—";
+      return `<tr class="clickable" data-run="${esc(r.run_id)}">
+        <td class="mono">${esc(String(r.run_id).slice(0, 12))}</td>
+        <td class="mono">${esc(mr)}</td>
+        <td>${badge(r.status)}</td>
+        <td>${esc(stage)}</td>
+        <td>${esc(durationOf(r))}</td>
+        <td>${esc(fmtTime(r.started_at))}</td></tr>`;
+    }).join("");
+    $("run-rows").innerHTML = rows || `<tr><td colspan="6" class="muted">暂无运行。先跑一次评审（可加 --require-approval），运行会出现在这里。</td></tr>`;
+    $("run-rows").querySelectorAll("tr[data-run]").forEach((tr) => {
+      tr.addEventListener("click", () => openDetail(tr.dataset.run));
+    });
+  } catch (e) { showError("加载运行列表失败：" + e.message); }
+}
+
+// ---- detail ----
+function stageEntry(stages, name) {
+  return (stages || []).find((s) => s.name === name) || null;
+}
+function pipelineHTML(d) {
+  const stages = d.stages || [];
+  const units = d.units || [];
+  const gates = d.gates || {};
+  const hunkCount = (d.hunks || []).length;
+
+  function node(name, status, meta) {
+    const cls = status === "completed" ? "b-done" : status === "running" ? "b-running"
+      : status === "failed" ? "b-failed" : status === "rejected" ? "b-rejected" : "b-pending";
+    const label = STAGE_STATUS_LABEL[status] || "未开始";
+    return `<div class="node"><div class="name">${esc(name)}</div>
+      <div><span class="badge ${cls}">${esc(label)}</span></div>
+      <div class="meta">${meta || ""}</div></div>`;
+  }
+  const snap = stageEntry(stages, "snapshot");
+  const diff = stageEntry(stages, "diff");
+  const eng = stageEntry(stages, "engine");
+  const rev = stageEntry(stages, "reviewer");
+  const asm = stageEntry(stages, "assembler");
+  const gateStage = stageEntry(stages, "gate");
+
+  let gateStatus = "pending", gateMeta = "未启用";
+  if (units.length) {
+    const u = units[0];
+    const g = gates[u.unit_id] || {};
+    const gs = g.status || u.status;
+    if (gs === "waiting_approval") { gateStatus = "running"; gateMeta = "等待审批"; }
+    else if (u.status === "approved") { gateStatus = "completed"; gateMeta = "已批准"; }
+    else if (u.status === "rejected") { gateStatus = "rejected"; gateMeta = "已拒绝"; }
+    else if (u.status === "done") { gateStatus = "completed"; gateMeta = "已完成"; }
+    else gateMeta = "待审批";
+    if (gateStage && gateStage.ms != null) gateMeta += " · " + fmtMs(gateStage.ms);
+  }
+  const hunkStatus = diff && diff.status === "completed" ? "completed"
+    : (diff ? diff.status : "pending");
+  const hunkMeta = hunkCount + " 个 hunk · " + ((d.diff && d.diff.files) || 0) + " 个文件";
+
+  return `<div class="pipeline">
+    ${node("快照", snap && snap.status, snap ? fmtMs(snap.ms) : "")}
+    ${node("diff", diff && diff.status, diff ? fmtMs(diff.ms) : "")}
+    ${node("事实引擎", eng && eng.status, eng ? fmtMs(eng.ms) : "")}
+    ${node("hunk 块", hunkStatus, hunkMeta)}
+    ${node("审批关卡", gateStatus, gateMeta)}
+    ${node("AI 评审", rev && rev.status, rev ? fmtMs(rev.ms) : "")}
+    ${node("组装", asm && asm.status, asm ? fmtMs(asm.ms) : "")}
+  </div>`;
+}
+function hunkListHTML(d) {
+  const hunks = d.hunks || [];
+  if (!hunks.length) return `<p class="muted">暂无 hunk（diff 阶段未完成）。</p>`;
+  const shown = hunks.slice(0, HUNK_LIST_LIMIT);
+  const rows = shown.map((h) => `<tr><td class="mono">${esc(h.file)}</td><td>${esc(h.hunk)}</td>
+    <td>+${esc(h.added == null ? "—" : h.added)} / −${esc(h.removed == null ? "—" : h.removed)}</td>
+    <td>${esc(h.chars == null ? "—" : h.chars + " 字符")}</td></tr>`).join("");
+  const more = hunks.length > HUNK_LIST_LIMIT
+    ? `<p class="muted">…还有 ${hunks.length - HUNK_LIST_LIMIT} 个 hunk 未展开显示。</p>` : "";
+  return `<table><thead><tr><th>文件</th><th>hunk</th><th>新增 / 删除行</th><th>大小</th></tr></thead>
+    <tbody>${rows}</tbody></table>${more}`;
+}
+async function loadDetail() {
+  if (!currentRunId) return;
+  try {
+    const d = await api("/api/runs/" + encodeURIComponent(currentRunId));
+    showError("");
+    $("detail-title").textContent = currentRunId;
+    $("detail-status").innerHTML = badge(d.status);
+    const review = d.review || {};
+    const body = `
+      <div class="card"><h2>流水线</h2>${pipelineHTML(d)}
+        <dl class="kv">
+          <dt>仓库</dt><dd class="mono">${esc(d.repo || "—")}</dd>
+          <dt>base → head</dt><dd class="mono">${esc(shortSha(d.base_sha))} → ${esc(shortSha(d.head_sha))}</dd>
+          <dt>模型</dt><dd>${esc(d.provider || "—")} / ${esc(d.model || "—")}</dd>
+          <dt>输出目录</dt><dd class="mono">${esc(d.output_dir || "—")}</dd>
+          <dt>开始 / 结束</dt><dd>${esc(fmtTime(d.started_at))} / ${esc(fmtTime(d.ended_at))}</dd>
+          ${review.model_requests != null ? `<dt>模型调用</dt><dd>${esc(review.model_requests)} 次 · 输入 ${esc(review.tokens_in)} token · 输出 ${esc(review.tokens_out)} token · 定点核对 ${esc(review.spot_checks_used)} 次</dd>` : ""}
+          ${d.error ? `<dt>错误</dt><dd>${esc(d.error)}</dd>` : ""}
+        </dl>
+      </div>
+      <div class="card"><h2>hunk 块（${(d.hunks || []).length} 个，为后续分批留位置）</h2>${hunkListHTML(d)}</div>`;
+    $("detail-body").innerHTML = body;
+    await loadGatePanel(d);
+  } catch (e) { showError("加载运行详情失败：" + e.message); }
+}
+
+// ---- gate ----
+function partName(n) {
+  return { instructions: "系统提示（instructions）", mr_description: "MR 描述",
+    rules: "仓库规则", diff: "diff", report_page_1: "报告第 1 页",
+    unknown: "未知清单", user: "用户消息" }[n] || n;
+}
+function previewText(text) {
+  if (text == null) return "";
+  text = String(text);
+  if (text.length > MAX_PREVIEW_CHARS) {
+    return text.slice(0, MAX_PREVIEW_CHARS)
+      + "\n…（已截断显示，全文见 prompt_bundle.json）";
+  }
+  return text;
+}
+async function loadGatePanel(d) {
+  const panel = $("gate-panel");
+  const waiting = (d.units || []).some((u) => {
+    const g = (d.gates || {})[u.unit_id] || {};
+    return g.status === "waiting_approval" || u.status === "waiting_approval";
+  });
+  if (!waiting && d.status !== "waiting_approval") {
+    const decided = (d.units || []).map((u) => (d.gates || {})[u.unit_id]).find((g) => g && g.decision);
+    panel.innerHTML = decided
+      ? `<div class="card"><h2>审批关卡</h2><p>已决定：<strong>${esc(decided.decision.decision === "approved" ? "已批准" : "已拒绝")}</strong>（${esc(decided.decision.by || "")}，${esc(fmtTime(decided.decision.at))}）</p></div>`
+      : "";
+    return;
+  }
+  try {
+    const g = await api("/api/runs/" + encodeURIComponent(currentRunId) + "/gate");
+    const b = g.bundle || {};
+    const parts = (b.parts || []).map((p) => `<tr><td>${esc(partName(p.name))}</td>
+      <td>${esc(p.chars)}</td><td>${esc(p.tokens_est)}</td></tr>`).join("");
+    const hunks = (b.hunks || []).map((h) => `<tr><td class="mono">${esc(h.file)}</td><td>${esc(h.hunk)}</td>
+      <td>+${esc(h.added)} / −${esc(h.removed)}</td><td>${esc(h.chars)} 字符</td></tr>`).join("");
+    const msgs = (b.messages || []).map((m, i) => `<details>
+      <summary>${esc(m.role)} 消息（${esc((m.content || "").length)} 字符）</summary>
+      <pre>${esc(previewText(m.content || ""))}</pre></details>`).join("");
+    const tools = (b.tools || []).map((t) => esc((t.function && t.function.name) || t.name || "?")).join("、");
+    panel.innerHTML = `<div class="card"><h2>审批关卡 · 评审单元 ${esc(b.unit_id || "")}（${esc(b.kind || "")}）</h2>
+      <p class="notice">模型尚未调用。请检查下面要发给 AI 的完整 prompt，确认后批准，或拒绝结束本次运行。</p>
+      <dl class="kv">
+        <dt>模型</dt><dd>${esc((b.model && b.model.provider) || "—")} / ${esc((b.model && b.model.model) || "—")}</dd>
+        <dt>总大小</dt><dd>${esc((b.totals && b.totals.chars) || "—")} 字符 · 约 ${esc((b.totals && b.totals.tokens_est) || "—")} token（按 字符/3 估算）</dd>
+        <dt>报告</dt><dd>第 ${esc((b.report && b.report.page) || 1)} 页 / 共 ${esc((b.report && b.report.page_count) || 1)} 页 · 本页 ${esc((b.report && b.report.items_on_page) || 0)} 条 · 未知清单 ${esc((b.report && b.report.unknown_items) || 0)} 条</dd>
+        <dt>工具</dt><dd>${esc(tools || "无")}</dd>
+        ${(b.secret_redactions ? `<dt>密钥处理</dt><dd>已涂黑 ${esc(b.secret_redactions)} 处疑似密钥内容</dd>` : "")}
+      </dl>
+      <h2>各部分大小</h2>
+      <table><thead><tr><th>部分</th><th>字符数</th><th>约 token</th></tr></thead><tbody>${parts}</tbody></table>
+      <h2 style="margin-top:14px">hunk 清单（${(b.hunks || []).length} 个）</h2>
+      <table><thead><tr><th>文件</th><th>hunk</th><th>新增 / 删除行</th><th>大小</th></tr></thead><tbody>${hunks}</tbody></table>
+      <h2 style="margin-top:14px">Prompt 全文</h2>${msgs}
+      <div class="row" style="margin-top:16px">
+        <button id="btn-approve">批准，进入 AI 评审</button>
+        <button class="danger" id="btn-reject">拒绝，结束本次运行</button>
+      </div></div>`;
+    $("btn-approve").addEventListener("click", async () => {
+      $("btn-approve").disabled = true;
+      try {
+        await api("/api/runs/" + encodeURIComponent(currentRunId) + "/gate/approve", { method: "POST" });
+        await loadDetail();
+      } catch (e) { showError("批准失败：" + e.message); $("btn-approve").disabled = false; }
+    });
+    $("btn-reject").addEventListener("click", async () => {
+      if (!confirm("确定拒绝吗？本次运行会结束，不会调用模型。")) return;
+      $("btn-reject").disabled = true;
+      try {
+        await api("/api/runs/" + encodeURIComponent(currentRunId) + "/gate/reject", { method: "POST" });
+        await loadDetail();
+      } catch (e) { showError("拒绝失败：" + e.message); $("btn-reject").disabled = false; }
+    });
+  } catch (e) {
+    panel.innerHTML = `<div class="card"><h2>审批关卡</h2><p class="error">加载 prompt bundle 失败：${esc(e.message)}</p></div>`;
+  }
+}
+
+// ---- navigation / polling ----
+function openDetail(runId) {
+  currentRunId = runId;
+  $("view-list").hidden = true;
+  $("view-detail").hidden = false;
+  loadDetail();
+}
+function backToList() {
+  currentRunId = null;
+  $("view-detail").hidden = true;
+  $("view-list").hidden = false;
+  loadList();
+}
+function tick() {
+  if (!$("autorefresh").checked) return;
+  if (currentRunId) loadDetail(); else loadList();
+}
+$("btn-refresh").addEventListener("click", tick);
+$("btn-back").addEventListener("click", backToList);
+pollTimer = setInterval(tick, 3000);
+loadList();
+</script>
+</body>
+</html>
