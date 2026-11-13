@@ -133,3 +133,20 @@ tests/
   `model_capabilities.json`，review4 全量测试在其上通过。`planner_input`
   新版给 hunk 加了 `id`、给 packet 加了 `limitations`，`prepare()` 返回
   是超集，`diffparse` 不受影响。
+
+## 9. 临时目录：大盘 scratch（2026-11-13 Qodo 先导教训）
+
+- **问题**：`tempfile` 默认走 `/tmp`，本沙箱 `/tmp` 是 512MB tmpfs；
+  cal-2 的快照 worktree + 其内 codegraph 索引（`.codegraph/codegraph.db`）
+  把它写满，`impact_graph` 报 `database or disk is full`。
+- **修法**（`review4/scratch.py`，唯一决策点）：快照 worktree
+  （`snapshot.create_snapshot`）、Runner 的 snapshot tempdir、ast_changes
+  的 base 文件副本、以及运行期间子进程的 `TMPDIR`，全部钉到
+  `scratch_root()`：默认 `~/.cache/review4/scratch`（本机 /home 有 135G
+  空闲），环境变量 `REVIEW4_SCRATCH_DIR` 可覆盖。Runner 在开跑前用
+  `require_scratch_space()`（默认至少 1GB 空闲）快速失败并给出可操作的
+  报错，跑完恢复调用方的 `TMPDIR`；scratch 目录与开跑时空闲字节记入
+  run.json 的 `verification.scratch`。
+- **不改**：`benchmark/qodo/run_one_pr.py` 的仓库构建目录本就在
+  `benchmark/qodo/runs/`（大盘），无需动；codegraph 索引位置不变（仍在
+  快照内），只是快照本身换了地方。

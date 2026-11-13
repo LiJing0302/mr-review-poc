@@ -19,8 +19,10 @@ TODO. Nothing is fabricated.
 """
 from __future__ import annotations
 
+import difflib
 import json
 import random
+import re
 from pathlib import Path
 
 
@@ -350,6 +352,110 @@ def graph_accuracy(report, compiler_graph=None):
         "graph_accuracy is not implemented: no ts_ast helper exists yet. "
         "Phase 4 must add a compiler-generated call graph source "
         "(tsc/compiler API or scip) before this can be measured.")
+
+
+# ------------------------------------------------------- duplicate verdicts
+#
+# Same-bug verdicts reported on several hunks inflate FP when each is
+# counted separately. Grouping is deterministic (stdlib only) so the
+# assembler can reuse it later; the judge uses it now, at scoring time
+# only — review.json itself is not rewritten.
+#
+# Two verdicts are duplicates when EITHER:
+#   (a) they cite at least one common report item (same evidence), or
+#   (b) their reasons are near-identical text (difflib ratio >= 0.75 with
+#       a shared code identifier, or ratio >= 0.85 on its own).
+# Measured on the pilot (2026-11-13): the text rule alone groups nothing
+# (best same-bug pair ratio 0.65); the shared-evidence rule is what does
+# the work — cal-3 8 risks -> 4 groups, cal-2 4 risks -> 2 groups (the
+# test-side verdict cites only test-file items, so it stays separate).
+
+_REASON_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "when",
+    "then", "than", "after", "before", "while", "because", "return",
+    "returns", "missing", "causes", "cause", "error", "errors", "value",
+    "values", "field", "fields", "function", "method", "calls", "call",
+    "uses", "using", "user", "users", "should", "would", "could", "will",
+    "also", "only", "still", "even", "more", "there", "here", "which",
+    "what", "have", "has", "been", "being", "were", "was", "are", "not",
+    "but", "its", "per", "via", "over", "under", "between", "without",
+    "within", "null", "true", "false",
+})
+
+
+def normalize_reason_text(text):
+    """Lowercase reason with all whitespace/punctuation stripped, so
+    difflib compares content, not formatting."""
+    if not isinstance(text, str):
+        return ""
+    return re.sub(r"[^\w]", "", text.lower(), flags=re.UNICODE)
+
+
+def reason_identifiers(text):
+    """Code-like identifiers in a reason (lowercased, len >= 3, generic
+    English words removed). Used to require a shared symbol before two
+    moderately-similar reasons count as the same bug."""
+    if not isinstance(text, str):
+        return set()
+    found = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", text)
+    return {t.lower() for t in found
+            if len(t) >= 3 and t.lower() not in _REASON_STOPWORDS}
+
+
+def reasons_duplicate(a, b, threshold=0.75):
+    """Text-only duplicate check for two verdict reasons."""
+    ra, rb = normalize_reason_text(a), normalize_reason_text(b)
+    if not ra or not rb:
+        return False
+    ratio = difflib.SequenceMatcher(None, ra, rb).ratio()
+    if ratio >= 0.85:
+        return True
+    return ratio >= threshold and bool(reason_identifiers(a) & reason_identifiers(b))
+
+
+def _verdicts_duplicate(a, b):
+    refs_a = set(a.get("report_item_refs") or [])
+    refs_b = set(b.get("report_item_refs") or [])
+    if refs_a & refs_b:
+        return True
+    return reasons_duplicate(a.get("reason") or "", b.get("reason") or "")
+
+
+def group_duplicate_verdicts(verdicts):
+    """Group verdict dicts that describe the same bug (union-find over
+    the pairwise duplicate relation).
+
+    Returns one entry per multi-member group:
+    {\"representative_id\", \"member_ids\", \"duplicate_ids\"}; the
+    representative is the first member in input order. Singletons are
+    not returned.
+    """
+    items = list(verdicts or [])
+    parent = list(range(len(items)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+            if _verdicts_duplicate(items[i], items[j]):
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[rj] = ri
+    groups = {}
+    for i, v in enumerate(items):
+        groups.setdefault(find(i), []).append(v)
+    out = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        out.append({"representative_id": members[0].get("id"),
+                    "member_ids": [m.get("id") for m in members],
+                    "duplicate_ids": [m.get("id") for m in members[1:]]})
+    return out
 
 
 # ---------------------------------------------------------------- CLI

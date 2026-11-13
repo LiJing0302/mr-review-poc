@@ -18,6 +18,8 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .scratch import scratch_root
+
 TOOL_NAMES = ("node", "tsc", "eslint", "codegraph")
 
 
@@ -117,7 +119,11 @@ def create_snapshot(repo_path: str, head_sha: str | None = None,
             raise SnapshotError(f"cannot resolve base commit {base_sha!r} in {repo}")
         base_sha = r.stdout.strip()
 
-    parent = worktree_parent or tempfile.mkdtemp(prefix="review4-snapshot-")
+    # No explicit parent: put the worktree under the big-disk scratch
+    # root, never /tmp (512 MB tmpfs in this sandbox; a large repo plus
+    # its codegraph index fills it mid-run). See review4.scratch.
+    parent = worktree_parent or tempfile.mkdtemp(
+        prefix="review4-snapshot-", dir=str(scratch_root()))
     worktree = os.path.join(parent, "worktree")
     r = _git(repo, "worktree", "add", "--detach", worktree, head_sha, timeout=timeout)
     if r.returncode != 0:

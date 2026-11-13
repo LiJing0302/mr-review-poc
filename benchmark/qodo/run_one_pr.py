@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Qodo pilot driver: run review-4 end-to-end on ONE cal.com PR.
+
+Usage (from ~/workspace/mr-review-poc-impl, key loaded in env):
+    set -a; . ./.env.review4-test; set +a
+    python3 benchmark/qodo/run_one_pr.py <N>
+        [--provider suoxie --model gpt-6.1-terra]
+        [--models-config models.test.json]
+        [--retry-reviewer]
+
+--retry-reviewer re-runs only the Reviewer (+ Assembler) against the
+existing runs/cal-<N>/report.json: the fact engine (~6 min on cal.com)
+is skipped. A fresh snapshot is still built (spot checks read the
+worktree), so the repo is still rebuilt when missing. Without the flag
+(or without an existing report.json) the full pipeline runs.
+Defaults preserve the original behaviour (amd-test / DeepSeek-V4-Flash).
+
+Steps: fetch PR meta (gh_api) -> download .diff -> build a local temp
+git repo from the base tarball (codeload) + git apply diff -> install
+tool-level node_modules (typescript/eslint/codegraph) -> run review4
+via trigger.run_review -> write runs/cal-<N>/meta.json.
+
+Idempotent: every step is cached on disk and skipped on re-run.
+Never prints or logs the API key (it only travels via env var).
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+IMPL = Path(__file__).resolve().parents[2]
+QODO = IMPL / "benchmark" / "qodo"
+TOOLS = QODO / "tools"
+GH_API = "/home/hatch/workspace/custom-connectors/custom.github/bin/gh_api.py"
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def ensure_tools():
+    """Tool-level node_modules live OUTSIDE any repo (cal.com uses pnpm
+    workspace: protocol, so npm install inside it fails). Pinned versions:
+    typescript 5.9.x (ts_ast.js needs ts.ScriptTarget.Latest, gone in TS 7),
+    eslint 9.x, codegraph 1.6.2. Returns {name: version}."""
+    marker = TOOLS / ".installed"
+    if not marker.exists():
+        TOOLS.mkdir(parents=True, exist_ok=True)
+        run(["npm", "init", "-y"], cwd=TOOLS, timeout=120, check=False)
+        proc = run(["npm", "install", "typescript@5.9.3", "eslint@9.39.5",
+                    "@colbymchenry/codegraph@1.6.2"],
+                   cwd=TOOLS, timeout=900, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError("tools npm install failed: "
+                               + (proc.stdout + proc.stderr)[-1000:])
+        marker.write_text("ok")
+    versions = {}
+    for name, pkg in (("typescript", "typescript"), ("eslint", "eslint"),
+                      ("codegraph", "@colbymchenry/codegraph")):
+        p = TOOLS / "node_modules" / pkg / "package.json"
+        versions[name] = json.loads(p.read_text())["version"] if p.exists() else None
+    os.environ["PATH"] = str(TOOLS / "node_modules" / ".bin") + ":" + os.environ["PATH"]
+    return versions
+
+
+def cleanup_repo(work):
+    """Delete the extracted repo + tarball; keep review artifacts only."""
+    import shutil
+    for name in ("repo", "base.tar.gz", "extract"):
+        p = work / name
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+        elif p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+
+
+def run(cmd, cwd=None, timeout=600, check=True):
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                          timeout=timeout)
+    if check and proc.returncode != 0:
+        raise RuntimeError(f"{' '.join(map(str, cmd))} failed rc={proc.returncode}: "
+                           f"{proc.stdout[-500:]} {proc.stderr[-500:]}")
+    return proc
+
+
+def retry_reviewer_only(work, repo, base, head, diff_text, reviewer, assembler):
+    """Re-run only Reviewer + Assembler against an existing report.json.
+
+    The fact engine is skipped: the report (e.g. cal-2's 634 items) is
+    reused as-is. A fresh snapshot is still needed because spot checks
+    read the worktree, so this costs a repo rebuild (when missing) +
+    snapshot, but saves the ~6 min engine stage. Writes review.json and
+    a small run.json; returns (review_dict, record_dict).
+    """
+    import shutil
+
+    from review4 import schemas
+    from review4.diffparse import parse_diff
+    from review4.report import get_report_page
+    from review4.runner import real_snapshot_fn, run_spot_check, snapshot_manifest
+    from review4.snapshot import remove_snapshot
+
+    sys.path.insert(0, str(IMPL))
+    import runtime  # noqa: E402  (repo-root helper: atomic json write)
+
+    report = json.loads((work / "report.json").read_text())
+    packet = parse_diff(diff_text)
+    snap_parent = work / "snapshot"
+    shutil.rmtree(snap_parent, ignore_errors=True)  # stale dir breaks worktree add
+    snap_parent.mkdir(parents=True, exist_ok=True)
+    snap = real_snapshot_fn(repo=repo, base=base, head=head,
+                            snapshot_dir=snap_parent)
+    record = {"mode": "retry-reviewer",
+              "snapshot": snapshot_manifest(snap), "stages": []}
+    try:
+        snap_dir = snap.worktree_path
+        reviewer.get_page = (
+            lambda page, _r=report: get_report_page(_r, page, 20))
+        reviewer.spot_check = (
+            lambda req, _d=snap_dir: run_spot_check(_d, req))
+        t1 = time.monotonic()
+        result = reviewer.review(diff_text, report, None)
+        review = result.to_dict() if hasattr(result, "to_dict") else dict(result)
+        record["stages"].append({"name": "reviewer", "status": "completed",
+                                 "ms": int((time.monotonic() - t1) * 1000)})
+        assembled, actions = assembler.assemble(
+            report, review, packet.hunk_refs())
+        assembled = (assembled.to_dict() if hasattr(assembled, "to_dict")
+                     else dict(assembled))
+        record["stages"].append({"name": "assembler", "status": "completed",
+                                 "ms": 0})
+        errors = schemas.validate_review(assembled, report)
+        record["verification"] = {"review_validation": errors,
+                                  "assembler_actions": actions}
+        record["model_requests"] = [dict(x) for x in
+                                    getattr(reviewer, "model_request_log", [])]
+        record["spot_checks"] = [dict(x) for x in
+                                 getattr(reviewer, "spot_check_log", [])]
+        runtime.write_json(work / "review.json", assembled)
+        runtime.write_json(work / "run.json", record)
+        return assembled, record
+    finally:
+        try:
+            remove_snapshot(snap)
+        except Exception:
+            pass
+        shutil.rmtree(snap_parent, ignore_errors=True)
+
+
+def main():
+    argv = sys.argv[1:]
+    n = int(argv[0])
+    provider, model = "amd-test", "DeepSeek-V4-Flash"
+    models_config = str(IMPL / "models.test.json")
+    retry_reviewer = False
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--provider":
+            provider = argv[i + 1]; i += 2
+        elif a == "--model":
+            model = argv[i + 1]; i += 2
+        elif a == "--models-config":
+            models_config = argv[i + 1]; i += 2
+        elif a == "--retry-reviewer":
+            retry_reviewer = True; i += 1
+        else:
+            raise SystemExit(f"unknown arg {a!r}")
+    work = QODO / "runs" / f"cal-{n}"
+    work.mkdir(parents=True, exist_ok=True)
+    meta_path = work / "meta.json"
+    meta = json.loads(meta_path.read_text()) if meta_path.exists() else {"pr": n}
+    t_all = time.monotonic()
+
+    def save_meta():
+        meta["elapsed_s"] = round(time.monotonic() - t_all, 1)
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+
+    try:
+        # --- ground truth (from local subset; never re-downloaded) ---
+        subs = json.load(open(QODO / "ts_subset.json"))
+        entry = next(s for s in subs
+                     if s.get("repo") == "cal.com"
+                     and s["pr_url_to_review"].rstrip("/").endswith(f"/pull/{n}"))
+        (work / "gt.json").write_text(json.dumps(entry["issues"], ensure_ascii=False, indent=1))
+        meta["gt_count"] = len(entry["issues"])
+        meta["pr_url"] = entry["pr_url_to_review"]
+
+        # --- PR meta via gh_api ---
+        pr_json = work / "pr.json"
+        if not pr_json.exists():
+            out = run([GH_API, "GET", f"/repos/agentic-review-benchmarks/cal.com/pulls/{n}"],
+                      timeout=120).stdout
+            d = json.loads(out)
+            pr_json.write_text(json.dumps(
+                {"base_sha": d["base"]["sha"], "head_sha": d["head"]["sha"],
+                 "changed_files": d.get("changed_files"),
+                 "additions": d.get("additions"), "deletions": d.get("deletions")},
+                indent=1))
+        pr = json.loads(pr_json.read_text())
+        meta.update({k: pr[k] for k in ("base_sha", "head_sha", "changed_files",
+                                        "additions", "deletions")})
+        log(f"PR#{n} base={pr['base_sha'][:12]} head={pr['head_sha'][:12]} "
+            f"files={pr['changed_files']} +{pr['additions']}/-{pr['deletions']}")
+
+        # --- diff ---
+        diff_path = work / "pr.diff"
+        if not diff_path.exists() or not diff_path.read_text(errors="replace").startswith("diff --git"):
+            run(["curl", "-sL",
+                 f"https://github.com/agentic-review-benchmarks/cal.com/pull/{n}.diff",
+                 "-o", str(diff_path)], timeout=300)
+        assert diff_path.read_text(errors="replace").startswith("diff --git"), "bad diff download"
+        meta["diff_lines"] = sum(1 for _ in open(diff_path))
+
+        # --- local temp repo from base tarball ---
+        repo = work / "repo"
+        # A crashed run can leave a stale repo dir whose .git is present
+        # but unusable (seen 2026-11-13: .git exists yet `git rev-parse`
+        # fails "not a git repository"); never trust existence alone.
+        repo_ok = ((repo / ".git").exists()
+                   and subprocess.run(["git", "-C", str(repo), "rev-parse",
+                                       "--git-dir"],
+                                      capture_output=True).returncode == 0)
+        if not repo_ok:
+            shutil.rmtree(repo, ignore_errors=True)
+        if not (repo / ".git").exists():
+            t0 = time.monotonic()
+            tarball = work / "base.tar.gz"
+            if not tarball.exists():
+                run(["curl", "-sL",
+                     f"https://codeload.github.com/agentic-review-benchmarks/cal.com/tar.gz/{pr['base_sha']}",
+                     "-o", str(tarball)], timeout=900)
+            meta["tarball_bytes"] = tarball.stat().st_size
+            log(f"tarball {tarball.stat().st_size/1e6:.1f} MB")
+            extract_dir = work / "extract"
+            extract_dir.mkdir(exist_ok=True)
+            with tarfile.open(tarball) as tf:
+                tf.extractall(extract_dir)
+            inner = next(extract_dir.iterdir())
+            inner.rename(repo)
+            extract_dir.rmdir()
+            run(["git", "init", "-q"], cwd=repo)
+            run(["git", "config", "user.email", "pilot@example.com"], cwd=repo)
+            run(["git", "config", "user.name", "pilot"], cwd=repo)
+            run(["git", "add", "-A"], cwd=repo, timeout=900)
+            run(["git", "commit", "-qm", f"base {pr['base_sha']}"], cwd=repo)
+            base_local = run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            applied = run(["git", "apply", str(diff_path)], cwd=repo, check=False)
+            if applied.returncode != 0:
+                meta["stage"] = "git_apply_failed"
+                meta["error"] = (applied.stdout + applied.stderr)[-2000:]
+                save_meta()
+                cleanup_repo(work)
+                log("git apply FAILED; stopping this PR")
+                return 1
+            run(["git", "add", "-A"], cwd=repo, timeout=900)
+            run(["git", "commit", "-qm", f"head {pr['head_sha']}"], cwd=repo)
+            head_local = run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            meta["local_base_sha"] = base_local
+            meta["local_head_sha"] = head_local
+            meta["repo_build_s"] = round(time.monotonic() - t0, 1)
+            log(f"repo built in {meta['repo_build_s']}s "
+                f"local base={base_local[:12]} head={head_local[:12]}")
+        else:
+            meta["local_base_sha"] = run(
+                ["git", "rev-parse", "HEAD~1"], cwd=repo).stdout.strip()
+            meta["local_head_sha"] = run(
+                ["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            log("repo already built, reusing")
+
+        # --- external tools (outside the repo) + node_modules symlink ---
+        # The snapshot preflight resolves tools via origin node_modules/.bin
+        # and typescript via NODE_PATH over node_modules_dirs (snapshot,
+        # origin, global). A symlink makes the external tools dir visible
+        # through the origin repo without installing anything inside it.
+        meta["tools"] = ensure_tools()
+        link = repo / "node_modules"
+        if link.is_symlink() or link.exists():
+            if link.is_symlink() and os.readlink(link) == str(TOOLS / "node_modules"):
+                pass
+            elif link.is_symlink():
+                link.unlink()
+                os.symlink(TOOLS / "node_modules", link)
+            else:
+                log("repo already has a real node_modules dir; leaving it")
+        else:
+            os.symlink(TOOLS / "node_modules", link)
+        log(f"tools: {meta['tools']}")
+
+        # --- run review4 (full pipeline, or reviewer-only retry) ---
+        sys.path.insert(0, str(IMPL))
+        from review4.assembler import Assembler
+        from review4.model_adapter import ModelAdapter
+        from review4.reviewer import Reviewer
+        from review4.runner import real_snapshot_fn
+
+        adapter = ModelAdapter.from_config(models_config, provider, model)
+        reviewer = Reviewer(adapter, max_requests=8, max_seconds=600)
+        meta["provider"] = provider
+        meta["model"] = model
+        diff_text = diff_path.read_text()
+        retried = retry_reviewer and (work / "report.json").exists()
+        t0 = time.monotonic()
+        if retried:
+            log(f"retrying reviewer only on existing report "
+                f"({len(json.loads((work / 'report.json').read_text())['items'])} items)")
+            review, record = retry_reviewer_only(
+                work, repo, meta["local_base_sha"], meta["local_head_sha"],
+                diff_text, reviewer, Assembler())
+        else:
+            from review4.fact_engine import FactEngine
+            from review4.trigger import run_review
+
+            review, record = run_review(
+                repo=repo, base=meta["local_base_sha"], head=meta["local_head_sha"],
+                diff=diff_path, provider=provider, model=model,
+                output_dir=work, engine=FactEngine(), reviewer=reviewer,
+                assembler=Assembler(), snapshot_fn=real_snapshot_fn)
+        meta["review_s"] = round(time.monotonic() - t0, 1)
+        meta["stage"] = "review_retried" if retried else "review_done"
+        report = json.loads((work / "report.json").read_text())
+        meta["module_status"] = {k: v.get("status") for k, v in report["stats"].items()}
+        meta["report_items"] = len(report["items"])
+        meta["report_unknown"] = len(report["unknown"])
+        meta["risk_verdicts"] = sum(1 for v in review["verdicts"] if v["verdict"] == "risk")
+        meta["verdicts"] = len(review["verdicts"])
+        meta["model_requests"] = review["stats"].get("model_requests")
+        meta["spot_checks_used"] = review["stats"].get("spot_checks_used")
+        save_meta()
+        log(f"REVIEW DONE in {meta['review_s']}s: items={meta['report_items']} "
+            f"risk={meta['risk_verdicts']}/{meta['verdicts']} "
+            f"modules={meta['module_status']}")
+        cleanup_repo(work)
+        log("repo + tarball cleaned up (artifacts kept)")
+        return 0
+    except Exception as e:  # noqa: BLE001 - record and move on
+        meta["stage"] = meta.get("stage", "failed")
+        meta["error"] = f"{type(e).__name__}: {str(e)[-2000:]}"
+        save_meta()
+        cleanup_repo(work)
+        log(f"FAILED: {meta['error'][:300]}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

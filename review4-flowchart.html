@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>review-4 评审流水线</title>
+<style>
+  body { margin: 0; background: var(--hatch-widget-bg, #f8fafc); font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .wrap { max-width: 1020px; margin: 0 auto; padding: 12px; box-sizing: border-box; }
+  svg { width: 100%; height: auto; display: block; }
+  .card { fill: var(--hatch-widget-surface, #ffffff); stroke: var(--hatch-widget-border, #e2e8f0); }
+  .txt { fill: var(--hatch-widget-text, #1f2937); }
+  .mut { fill: var(--hatch-widget-muted, #64748b); }
+  .det { fill: var(--hatch-widget-muted, #475569); }
+  .eng { fill: #eff6ff; stroke: #bfdbfe; }
+  .rev { fill: #f0fdf4; stroke: #bbf7d0; }
+  .chip { fill: #dbeafe; }
+  .chip-t { fill: #1e40af; }
+  .eval { fill: var(--hatch-widget-surface-muted, #f8fafc); stroke: var(--hatch-widget-muted, #94a3b8); }
+  .arr { stroke: var(--hatch-widget-muted, #94a3b8); }
+  html[data-theme="dark"] .eng { fill: #17293f; stroke: #2b4a6f; }
+  html[data-theme="dark"] .rev { fill: #14261c; stroke: #2c4a34; }
+  html[data-theme="dark"] .chip { fill: #1e3a5f; }
+  html[data-theme="dark"] .chip-t { fill: #93c5fd; }
+  html[data-theme="dark"] .eval { fill: transparent; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<svg viewBox="0 0 1000 1340" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="arr" markerWidth="10" markerHeight="10" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L8,3 L0,6 Z" fill="#94a3b8"/>
+    </marker>
+  </defs>
+
+  <text x="500" y="36" text-anchor="middle" font-size="22" font-weight="700" class="txt">review-4 评审流水线</text>
+  <text x="500" y="62" text-anchor="middle" font-size="13" class="mut">协议 review-4-fact-engine v4.0.0 · 程序只收集不判断、模型只判断不收集 · 分支 review-4 · 全量 143/143 测试通过</text>
+
+  <!-- 入口 -->
+  <rect x="150" y="84" width="700" height="58" rx="10" class="card"/>
+  <rect x="150" y="84" width="6" height="58" rx="3" fill="#2563eb"/>
+  <text x="500" y="107" text-anchor="middle" font-size="15" font-weight="700" class="txt">入口 · CLI</text>
+  <text x="500" y="129" text-anchor="middle" font-size="12.5" class="det">python3 -m review4.run run --repo &lt;仓&gt; --base &lt;SHA&gt; --head &lt;SHA&gt; [--diff &lt;文件&gt;] --provider &lt;p&gt; --model &lt;m&gt; --output-dir &lt;目录&gt;</text>
+  <line x1="500" y1="142" x2="500" y2="156" class="arr" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- 取 diff -->
+  <rect x="150" y="156" width="700" height="56" rx="10" class="card"/>
+  <rect x="150" y="156" width="6" height="56" rx="3" fill="#2563eb"/>
+  <text x="500" y="179" text-anchor="middle" font-size="15" font-weight="700" class="txt">取 diff · resolve_diff</text>
+  <text x="500" y="201" text-anchor="middle" font-size="12.5" class="det">--diff 直接用文件；否则跑 git diff base...head</text>
+  <line x1="500" y1="212" x2="500" y2="226" class="arr" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- 建组件 -->
+  <rect x="150" y="226" width="700" height="58" rx="10" class="card"/>
+  <rect x="150" y="226" width="6" height="58" rx="3" fill="#2563eb"/>
+  <text x="500" y="249" text-anchor="middle" font-size="15" font-weight="700" class="txt">建组件 · build_components（未注入时自动建）</text>
+  <text x="500" y="271" text-anchor="middle" font-size="12.5" class="det">FactEngine · ModelAdapter → Reviewer · Assembler · real_snapshot_fn（models.json：--models-config，默认 examples/models.json）</text>
+  <line x1="500" y1="284" x2="500" y2="330" class="arr" stroke-width="1.5" marker-end="url(#arr)"/>
+  <text x="110" y="322" font-size="14" font-weight="700" fill="#2563eb">Runner：五段单向流水线（顺序调用，无回路）</text>
+
+  <!-- ① 快照 -->
+  <rect x="110" y="336" width="780" height="76" rx="10" class="card"/>
+  <rect x="110" y="336" width="6" height="76" rx="3" fill="#2563eb"/>
+  <text x="500" y="363" text-anchor="middle" font-size="15" font-weight="700" class="txt">① 快照 snapshot — git worktree --detach 冻结 head</text>
+  <text x="500" y="389" text-anchor="middle" font-size="12.5" class="det">预检：node_modules 有无 · codegraph 索引有无 · node / tsc / eslint / codegraph 是否可解析</text>
+  <text x="500" y="406" text-anchor="middle" font-size="12.5" class="det">产出 Snapshot 对象；跑完 remove_snapshot 清理 worktree 注册</text>
+  <line x1="500" y1="412" x2="500" y2="426" class="arr" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- ② 解析 -->
+  <rect x="110" y="426" width="780" height="62" rx="10" class="card"/>
+  <rect x="110" y="426" width="6" height="62" rx="3" fill="#2563eb"/>
+  <text x="500" y="452" text-anchor="middle" font-size="15" font-weight="700" class="txt">② 解析 diff — diffparse.parse_diff</text>
+  <text x="500" y="476" text-anchor="middle" font-size="12.5" class="det">产出 DiffPacket：文件 + hunk 台账（含行号）+ sha256</text>
+  <line x1="500" y1="488" x2="500" y2="502" class="arr" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- ③ 事实引擎 -->
+  <rect x="110" y="502" width="780" height="252" rx="10" class="eng"/>
+  <rect x="110" y="502" width="6" height="252" rx="3" fill="#2563eb"/>
+  <text x="500" y="530" text-anchor="middle" font-size="15" font-weight="700" class="txt">③ 事实引擎 · FactEngine.retrieve(diff, snapshot) —— 唯一检索入口</text>
+  <text x="500" y="554" text-anchor="middle" font-size="12.5" class="det">模块按依赖拓扑跑；单个模块失败不 abort，记 failed 继续</text>
+  <rect x="140" y="568" width="112" height="30" rx="15" class="chip"/><text x="196" y="588" text-anchor="middle" font-size="13" class="chip-t">ast_changes</text>
+  <rect x="264" y="568" width="100" height="30" rx="15" class="chip"/><text x="314" y="588" text-anchor="middle" font-size="13" class="chip-t">typecheck</text>
+  <rect x="376" y="568" width="122" height="30" rx="15" class="chip"/><text x="437" y="588" text-anchor="middle" font-size="13" class="chip-t">impact_graph</text>
+  <rect x="510" y="568" width="118" height="30" rx="15" class="chip"/><text x="569" y="588" text-anchor="middle" font-size="13" class="chip-t">test_mapping</text>
+  <rect x="640" y="568" width="210" height="30" rx="15" class="chip"/><text x="745" y="588" text-anchor="middle" font-size="13" class="chip-t">rules（ast-grep）</text>
+  <rect x="140" y="606" width="212" height="30" rx="15" class="chip"/><text x="246" y="626" text-anchor="middle" font-size="13" class="chip-t">unknown_scan（确定性扫描）</text>
+  <text x="500" y="664" text-anchor="middle" font-size="12.5" class="mut">占位 skipped（Phase 3 未做）：lint · state_flow · contracts · routes_keys · build_facts</text>
+  <line x1="140" y1="678" x2="860" y2="678" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="500" y="702" text-anchor="middle" font-size="12.5" class="det">排序与分页（report.py）：§4.5 排序（类型断裂 &gt; 签名变更且调用方≥2 &gt; 默认值变更 &gt; 其余）· token 预算 30k</text>
+  <text x="500" y="724" text-anchor="middle" font-size="12.5" class="det">get_report_page 每页 20 条，未知清单永全量 · 产出 ImpactReport：items R-xxx · unknown U-xxx · limitations · stats · partial</text>
+  <line x1="500" y1="754" x2="500" y2="768" class="arr" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- ④ 评审员 -->
+  <rect x="110" y="768" width="780" height="142" rx="10" class="rev"/>
+  <rect x="110" y="768" width="6" height="142" rx="3" fill="#16a34a"/>
+  <text x="500" y="796" text-anchor="middle" font-size="15" font-weight="700" class="txt">④ 评审员 · Reviewer.review(diff, report, MR 描述)</text>
+  <text x="500" y="822" text-anchor="middle" font-size="12.5" class="det">模型直调 API（openai-completions / responses），不经 Pi；工具只有 2 个：get_report_page · spot_check（≤10 次）</text>
+  <text x="500" y="846" text-anchor="middle" font-size="12.5" class="det">spot_check 锚定 U-xxx 或 hunk:，只许 read / rg，由 Runner 代执行并做路径检查（禁出快照）</text>
+  <text x="500" y="872" text-anchor="middle" font-size="12.5" class="det">模型没有任何仓库访问权限</text>
+  <text x="500" y="898" text-anchor="middle" font-size="12.5" class="txt">产出 Review：逐 hunk verdict（risk / not_risk / undetermined）+ scope + reason / missing + stats</text>
+  <line x1="500" y1="910" x2="500" y2="924" class="arr" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- ⑤ 组装 -->
+  <rect x="110" y="924" width="780" height="72" rx="10" class="card"/>
+  <rect x="110" y="924" width="6" height="72" rx="3" fill="#2563eb"/>
+  <text x="500" y="951" text-anchor="middle" font-size="15" font-weight="700" class="txt">⑤ 组装 · Assembler.assemble(report, review, hunk_refs)</text>
+  <text x="500" y="977" text-anchor="middle" font-size="12.5" class="det">去重 · 引用校验 · 归属校验 · 完整性（无 verdict 的 hunk 进 limitations）· partial 传播</text>
+  <line x1="500" y1="996" x2="500" y2="1012" class="arr" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- 产物 -->
+  <rect x="110" y="1012" width="260" height="62" rx="10" class="card"/>
+  <text x="240" y="1038" text-anchor="middle" font-size="14" font-weight="700" class="txt">report.json</text>
+  <text x="240" y="1060" text-anchor="middle" font-size="12" class="mut">影响报告（排序后）</text>
+  <rect x="390" y="1012" width="260" height="62" rx="10" class="card"/>
+  <text x="520" y="1038" text-anchor="middle" font-size="14" font-weight="700" class="txt">review.json</text>
+  <text x="520" y="1060" text-anchor="middle" font-size="12" class="mut">最终判断清单</text>
+  <rect x="670" y="1012" width="260" height="62" rx="10" class="card"/>
+  <text x="800" y="1038" text-anchor="middle" font-size="14" font-weight="700" class="txt">run.json</text>
+  <text x="800" y="1060" text-anchor="middle" font-size="12" class="mut">stages / fact_queries / 预算</text>
+
+  <!-- 离线评测 -->
+  <rect x="110" y="1110" width="780" height="112" rx="10" class="eval" stroke-dasharray="6 4"/>
+  <text x="500" y="1138" text-anchor="middle" font-size="15" font-weight="700" class="mut">离线评测 · eval.py（不在线上跑）</text>
+  <text x="500" y="1164" text-anchor="middle" font-size="12.5" class="mut">事实召回（pattern 匹配）+ 判断准确率（undetermined 单独计）+ A/B 对照与 95% bootstrap 区间</text>
+  <text x="500" y="1188" text-anchor="middle" font-size="12.5" class="mut">图准确率：stub（未实现）· 放行门：未落地 · !5174 标注是草稿，待对照真实 diff 钉死</text>
+  <text x="500" y="1212" text-anchor="middle" font-size="12.5" class="mut">Qodo 基准先导：cal.com 前 5 个 PR 跑 P/R/F1（进行中，cal-1 已跑完，报告偏薄待修工具链）</text>
+
+  <text x="500" y="1262" text-anchor="middle" font-size="13" class="mut">不变量：检索工具只 import 进事实引擎 · 各段不直接调用、无回路 · 快照是只读输入，模块不改 origin 仓库</text>
+  <text x="500" y="1288" text-anchor="middle" font-size="13" class="mut">工作副本 ~/workspace/mr-review-poc-impl/ · GitHub 分支 review-4 · 详见 IMPLEMENTATION.md 与 ACCEPTANCE-REVIEW4.md</text>
+</svg>
+</div>
+</body>
+</html>

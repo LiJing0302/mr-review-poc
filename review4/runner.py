@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import inspect
 import io
+import os
 import secrets
 import subprocess
 import sys
@@ -38,6 +39,7 @@ import runtime  # noqa: E402
 
 from . import diffparse, schemas  # noqa: E402
 from .schemas import RunRecord  # noqa: E402
+from .scratch import require_scratch_space, scratch_free_bytes, scratch_root  # noqa: E402
 
 
 class RunnerTimeoutError(RuntimeError):
@@ -314,6 +316,32 @@ class Runner:
         if model_info:
             # Recorded here until the real Reviewer writes model stats itself.
             record.verification["model"] = dict(model_info)
+        # Fail fast when the scratch disk is too full, with a message that
+        # says where to point REVIEW4_SCRATCH_DIR; and pin the whole run
+        # (snapshot worktree + codegraph index + tool temp files) to the
+        # big-disk scratch root instead of /tmp (512 MB tmpfs). Modules
+        # build child envs from os.environ, so TMPDIR set here reaches
+        # codegraph/tsc/node; restored when the run ends.
+        scratch = require_scratch_space()
+        record.verification["scratch"] = {
+            "dir": str(scratch),
+            "free_bytes_at_start": scratch_free_bytes(scratch)}
+        prev_tmpdir = os.environ.get("TMPDIR")
+        os.environ["TMPDIR"] = str(scratch)
+        try:
+            return self._run_inner(
+                repo=repo, base=base, head=head, diff_text=diff_text,
+                mr_description=mr_description, output_dir=output_dir,
+                run_id=run_id, record=record, started=started)
+        finally:
+            if prev_tmpdir is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = prev_tmpdir
+
+    def _run_inner(self, *, repo, base, head, diff_text, mr_description,
+                   output_dir, run_id, record, started):
+        """The run body (split out so run() can own TMPDIR/scratch setup)."""
         snapshot_holder: dict = {}
         cleaned = {"done": False}
 
@@ -331,7 +359,9 @@ class Runner:
                     pass
 
         try:
-            with tempfile.TemporaryDirectory(prefix="review4-snapshot-") as tmp:
+            # Snapshot tempdir on the big-disk scratch root, not /tmp.
+            with tempfile.TemporaryDirectory(
+                    prefix="review4-snapshot-", dir=str(scratch_root())) as tmp:
                 snapshot_dir = Path(tmp) / "snapshot"
                 snapshot_dir.mkdir()
                 snapshot = self._stage(

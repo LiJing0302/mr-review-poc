@@ -35,6 +35,11 @@ DEFAULT_TIMEOUT = 120
 DEFAULT_MAX_SECONDS = 600
 MAX_TOOL_RESULT_CHARS = 12000
 
+# suoxie (2026-11-13 probe) validates this schema in strict shape: EVERY
+# object must carry "additionalProperties": false AND "required" listing
+# EVERY property — the nested hunk_ref object missed both and the whole
+# schema was rejected with HTTP 400 invalid_json_schema (cal-5: 66 hunks
+# undetermined). Union types like ["integer", "null"] are fine.
 VERDICT_JSON_SCHEMA = {
     "type": "object",
     "properties": {
@@ -52,7 +57,8 @@ VERDICT_JSON_SCHEMA = {
                             "header": {"type": "string"},
                             "page": {"type": ["integer", "null"]},
                         },
-                        "required": ["file", "hunk", "header"],
+                        "required": ["file", "hunk", "header", "page"],
+                        "additionalProperties": False,
                     },
                     "report_item_refs": {"type": "array", "items": {"type": "string"}},
                     "verdict": {"type": "string", "enum": list(VERDICTS)},
@@ -60,7 +66,8 @@ VERDICT_JSON_SCHEMA = {
                     "reason": {"type": "string"},
                     "missing": {"type": ["string", "null"]},
                 },
-                "required": ["id", "hunk_ref", "verdict", "scope", "reason"],
+                "required": ["id", "hunk_ref", "report_item_refs", "verdict",
+                             "scope", "reason", "missing"],
                 "additionalProperties": False,
             },
         }
@@ -174,6 +181,13 @@ def _render_unknown(unknown) -> str:
     return "\n".join(lines) if lines else "（无）"
 
 
+def _is_schema_error(exc):
+    """Deterministic schema rejection (HTTP 400 invalid_json_schema):
+    the gateway refuses this response_format, so retrying the identical
+    request cannot help. Transport errors are NOT schema errors."""
+    return "invalid_json_schema" in str(exc).lower()
+
+
 class Reviewer:
     """Single-model reviewer. Never reads the repository itself.
 
@@ -205,6 +219,7 @@ class Reviewer:
         self.stats: dict = {}
         self._last_call_attempts = 0
         self._final_error: str | None = None
+        self._final_unparsed: str | None = None
 
     # -- prompt ---------------------------------------------------------
 
@@ -252,6 +267,7 @@ class Reviewer:
         requests = 0
         gap_reason = None
         verdicts_raw = None
+        unparsed_text = None
 
         while requests < self.max_requests and not self._time_up(started):
             try:
@@ -272,7 +288,9 @@ class Reviewer:
                 verdicts_raw = self._try_parse_verdicts(content or "")
                 if verdicts_raw is not None:
                     break
-                # Text reply but not verdict JSON: one structured repair call.
+                # Text reply but not verdict JSON: keep it for diagnosis,
+                # then one structured repair call.
+                unparsed_text = content or ""
                 break
             for tc in tool_calls:
                 result = self._execute_tool(tc, report, hunks)
@@ -292,6 +310,18 @@ class Reviewer:
                         gap_reason = f"model error: {self._final_error[:200]}"
                     else:
                         gap_reason = "model output unparseable"
+
+        # Record unparsed model output (truncated) so a future parse
+        # failure can be diagnosed instead of guessed at. Verdict text
+        # contains no credentials.
+        if verdicts_raw is None:
+            for label, raw in (("model text reply", unparsed_text),
+                               ("structured repair reply",
+                                getattr(self, "_final_unparsed", None))):
+                if raw:
+                    limitations.append(
+                        f"{label} did not parse as verdict JSON "
+                        f"(first 4000 chars): {raw[:4000]}")
 
         verdicts, dropped = self._normalize_verdicts(verdicts_raw, report, hunks)
         for note in dropped:
@@ -363,8 +393,10 @@ class Reviewer:
                     timeout=self.timeout)
                 self._last_call_attempts = attempts
                 return result
-            except ModelAdapterError:
-                if attempts >= 2:
+            except ModelAdapterError as e:
+                # Schema rejections are deterministic: do not waste the
+                # retry on the identical request.
+                if attempts >= 2 or _is_schema_error(e):
                     self._last_call_attempts = attempts
                     raise
 
@@ -388,9 +420,13 @@ class Reviewer:
         Returns (verdicts_or_None, usage, attempts). Attempts is 0 when the
         call was skipped (budget already used up); the caller adds it to
         the request count. On adapter failure, self._final_error holds the
-        message and the return is (None, {}, attempts).
+        message and the return is (None, {}, attempts). When the gateway
+        deterministically rejects the schema (HTTP 400 invalid_json_schema),
+        fall back to one plain-text repair call instead of giving up:
+        the verdicts are then parsed from ordinary text.
         """
         self._final_error = None
+        self._final_unparsed = None
         fmt = None
         if self.structured_output and self._supports_structured():
             fmt = {"type": "json_schema",
@@ -402,12 +438,49 @@ class Reviewer:
                 tools=None, response_format=fmt)
         except ModelAdapterError as e:
             self._final_error = str(e)
+            if fmt is not None and _is_schema_error(e):
+                structured_attempts = self._last_call_attempts
+                parsed, usage, text_attempts = self._final_text_call(messages)
+                return parsed, usage, structured_attempts + text_attempts
             return None, {}, self._last_call_attempts
         attempts = self._last_call_attempts
         self.model_request_log.append(
             {"n": "final", "tool_calls": 0, "usage": dict(usage or {}),
              "final_structured": True})
-        return self._try_parse_verdicts(content or ""), usage or {}, attempts
+        parsed = self._try_parse_verdicts(content or "")
+        if parsed is None:
+            self._final_unparsed = content or ""
+        return parsed, usage or {}, attempts
+
+    def _final_text_call(self, messages):
+        """Plain-text repair after a deterministic schema rejection.
+
+        Same instruction, no response_format; the verdicts are parsed
+        from ordinary text. Transport errors here keep the usual one
+        retry (via _call_model). Returns the _final_structured_call
+        triple; self._final_error keeps both failures for diagnosis.
+        """
+        schema_error = self._final_error
+        try:
+            content, _, usage = self._call_model(
+                messages + [{"role": "user", "content": _FINAL_INSTRUCTION}],
+                tools=None, response_format=None)
+        except ModelAdapterError as e:
+            self._final_error = (
+                f"text repair failed after schema rejection: {e} "
+                f"(schema error was: {schema_error})")
+            return None, {}, self._last_call_attempts
+        attempts = self._last_call_attempts
+        self.model_request_log.append(
+            {"n": "final-text", "tool_calls": 0, "usage": dict(usage or {}),
+             "final_structured": False})
+        parsed = self._try_parse_verdicts(content or "")
+        if parsed is None:
+            self._final_unparsed = content or ""
+            self._final_error = (
+                "structured output rejected and text repair did not parse "
+                f"as verdict JSON (schema error was: {schema_error})")
+        return parsed, usage or {}, attempts
 
     # -- tool execution ---------------------------------------------------
 

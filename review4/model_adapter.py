@@ -21,8 +21,10 @@ it never touches the network.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -31,6 +33,21 @@ from dataclasses import dataclass, field
 
 class ModelAdapterError(Exception):
     """Raised on HTTP / network / malformed-response failures."""
+
+
+class _TransportError(ModelAdapterError):
+    """Transport failure only (not an HTTP error): the request never
+    produced a usable response. _post retries these via curl; HTTP
+    errors (wrong key, unknown model, ...) are raised as plain
+    ModelAdapterError and are never retried."""
+
+
+#: Browser User-Agent: Cloudflare-fronted gateways (suoxie.codes) reject
+#: urllib's default "Python-urllib/..." UA with error 1010. Shared by the
+#: urllib and curl transports.
+_BROWSER_UA = ("Mozilla/5.0 (X11; Linux x86_64) "
+               "AppleWebKit/537.36 (KHTML, like Gecko) "
+               "Chrome/126.0.0.0 Safari/537.36")
 
 
 @dataclass
@@ -339,22 +356,21 @@ class ModelAdapter:
     # -- transport ------------------------------------------------------
 
     def _post(self, path, payload, timeout, parse, sse_fallback=None):
+        """POST a JSON payload; parse the response.
+
+        Transport: urllib first; on a transport failure (proxy truncates
+        a chunked read, connection reset, timeout) the same POST is
+        retried once via curl, whose transfer is robust through this
+        sandbox's egress proxy (freetoken-bots scan_via_curl precedent).
+        HTTP errors are not retried. Model calls are stateless, so a
+        retry cannot double-apply anything.
+        """
         url = self.config.base_url + path
         body = json.dumps(payload, ensure_ascii=False).encode()
-        req = urllib.request.Request(
-            url, data=body,
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {self.config.api_key}"},
-            method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-                ctype = resp.headers.get("Content-Type", "")
-        except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", errors="replace")[:500]
-            raise ModelAdapterError(f"HTTP {e.code} from {url}: {detail}") from e
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            raise ModelAdapterError(f"request to {url} failed: {e}") from e
+            raw, ctype = self._post_urllib(url, body, timeout)
+        except _TransportError:
+            raw, ctype = self._post_curl(url, body, timeout)
         if sse_fallback is not None and "text/event-stream" in ctype:
             return sse_fallback(raw)
         try:
@@ -367,6 +383,74 @@ class ModelAdapter:
         if data.get("error"):
             raise ModelAdapterError(f"provider error from {url}: {data['error']}")
         return parse(data)
+
+    def _post_urllib(self, url, body, timeout):
+        """One POST via urllib. Returns (raw_bytes, content_type).
+
+        Raises ModelAdapterError on HTTP errors, _TransportError when no
+        usable response arrived at all.
+        """
+        req = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": "application/json",
+                     "Accept": "application/json",
+                     "User-Agent": _BROWSER_UA,
+                     "Authorization": f"Bearer {self.config.api_key}"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read(), resp.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:500]
+            raise ModelAdapterError(f"HTTP {e.code} from {url}: {detail}") from e
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.IncompleteRead) as e:
+            # IncompleteRead: the egress proxy truncated a chunked
+            # response mid-body (seen against suoxie.codes, 2026-11-13).
+            raise _TransportError(f"request to {url} failed: {e}") from e
+
+    def _post_curl(self, url, body, timeout):
+        """One POST via curl (fallback transport). Returns (raw, ctype).
+
+        Same request as _post_urllib; curl's transfer survives the
+        proxy truncation that breaks urllib chunked reads. Raises
+        ModelAdapterError on any failure. The API key travels in an
+        -H argument (same as the freetoken-bots curl precedent); it is
+        never included in error messages.
+        """
+        cmd = ["curl", "-sS", "--max-time", str(timeout),
+               "--retry", "2", "--retry-all-errors",
+               "-H", "Content-Type: application/json",
+               "-H", "Accept: application/json",
+               "-H", "User-Agent: " + _BROWSER_UA,
+               "-H", "Authorization: Bearer " + self.config.api_key,
+               "--data-binary", "@-",
+               "-w", "\n%{http_code} %{content_type}",
+               url]
+        try:
+            proc = subprocess.run(cmd, input=body, capture_output=True,
+                                  timeout=timeout + 15)
+        except subprocess.TimeoutExpired as e:
+            raise ModelAdapterError(
+                f"curl request to {url} timed out after {timeout}s") from e
+        except OSError as e:
+            raise ModelAdapterError(f"curl request to {url} failed: {e}") from e
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()[:300]
+            raise ModelAdapterError(
+                f"curl request to {url} failed (exit {proc.returncode}): {err}")
+        out = proc.stdout
+        try:
+            raw, trailer = out.rsplit(b"\n", 1)
+            code, _, ctype = trailer.decode("utf-8", errors="replace").partition(" ")
+            status = int(code)
+        except ValueError as e:
+            raise ModelAdapterError(
+                f"curl response from {url} has no status trailer: {out[-100:]!r}") from e
+        if status != 200:
+            detail = raw.decode("utf-8", errors="replace")[:500]
+            raise ModelAdapterError(f"HTTP {status} from {url}: {detail}")
+        return raw, ctype.strip()
 
 
 class MockAdapter:

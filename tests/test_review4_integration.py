@@ -114,6 +114,7 @@ class TestEndToEndMockModel(unittest.TestCase):
             diff_path = root / "mr.diff"
             diff_path.write_text(diff_text)
             out = root / "out"
+            prev_tmpdir = os.environ.get("TMPDIR")
             review, record = trigger.run_review(
                 repo=repo, base=base, head=head, diff=diff_path,
                 provider="testprov", model="m1", output_dir=out,
@@ -144,6 +145,14 @@ class TestEndToEndMockModel(unittest.TestCase):
                        for v in review["verdicts"]}
             self.assertEqual(covered, {(h["file"], h["hunk"]) for h in hunks})
             self.assertEqual(record["verification"]["budget"]["exceeded"], [])
+            # Scratch: snapshot lives on the big-disk scratch root, not
+            # /tmp, the run recorded it, and TMPDIR was restored.
+            from review4.scratch import scratch_root as _scratch_root
+            self.assertTrue(record["snapshot"]["snapshot_dir"].startswith(
+                str(_scratch_root())))
+            self.assertEqual(record["verification"]["scratch"]["dir"],
+                             str(_scratch_root()))
+            self.assertEqual(os.environ.get("TMPDIR"), prev_tmpdir)
             # The worktree snapshot was cleaned up (no lingering registration).
             proc = subprocess.run(["git", "-C", str(repo), "worktree", "list"],
                                   capture_output=True, text=True, check=True)

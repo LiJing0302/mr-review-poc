@@ -456,6 +456,33 @@ def _fake_spot_check(output="line 42: sendMessage called here", ok=True):
     return _check
 
 
+class _ScriptAdapter:
+    """Adapter stub driven by ("error", msg) / ("reply", content) steps.
+
+    Used to simulate provider failures (e.g. HTTP 400 invalid_json_schema)
+    that MockAdapter cannot raise.
+    """
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls = []
+        self._index = 0
+
+    @property
+    def supports_structured_output(self):
+        return True
+
+    def call(self, messages, tools=None, response_format=None, timeout=120):
+        self.calls.append({"tools": tools, "response_format": response_format})
+        if self._index >= len(self.script):
+            raise RuntimeError("stub script exhausted")
+        kind, value = self.script[self._index]
+        self._index += 1
+        if kind == "error":
+            raise model_adapter.ModelAdapterError(value)
+        return value, [], {}
+
+
 # ---------------------------------------------------------------- reviewer
 
 class TestReviewer(unittest.TestCase):
@@ -661,6 +688,79 @@ class TestReviewer(unittest.TestCase):
             json.loads(_verdicts_json())["verdicts"])
         self.assertIsNone(reviewer.Reviewer._try_parse_verdicts("no json here"))
         self.assertIsNone(reviewer.Reviewer._try_parse_verdicts(""))
+
+    def test_verdict_schema_strict_shape(self):
+        # suoxie rejects the schema unless EVERY object carries
+        # additionalProperties:false and required listing every property
+        # (cal-5 probe, 2026-11-13: hunk_ref missed both -> HTTP 400).
+        def check(node):
+            if isinstance(node, dict):
+                if node.get("type") == "object":
+                    self.assertIs(node.get("additionalProperties"), False)
+                    props = node.get("properties") or {}
+                    self.assertEqual(sorted(node.get("required") or []),
+                                     sorted(props))
+                for child in node.values():
+                    check(child)
+            elif isinstance(node, list):
+                for child in node:
+                    check(child)
+        check(reviewer.VERDICT_JSON_SCHEMA)
+
+    def test_schema_rejection_falls_back_to_text(self):
+        schema_error = (
+            "HTTP 400 from https://suoxie.codes/v1/responses: "
+            "{\"error\":{\"code\":\"invalid_json_schema\",\"message\":"
+            "\"Invalid schema for response_format 'review_verdicts'\"}}")
+        stub = _ScriptAdapter([
+            ("reply", "我先想想再判"),
+            ("error", schema_error),
+            ("reply", _verdicts_json()),
+        ])
+        rev = reviewer.Reviewer(stub)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertEqual(out["verdicts"][0]["verdict"], "risk")
+        self.assertEqual(out["verdicts"][1]["verdict"], "not_risk")
+        self.assertEqual(out["stats"]["model_requests"], 3)
+        # Structured attempt carried response_format; text repair did not.
+        self.assertIsNotNone(stub.calls[1]["response_format"])
+        self.assertIsNone(stub.calls[2]["response_format"])
+        # No wasted retry of the deterministic 400.
+        self.assertEqual(len(stub.calls), 3)
+        self.assertFalse(any("did not parse" in lim for lim in out["limitations"]))
+
+    def test_transport_error_does_not_fall_back_to_text(self):
+        transport_error = "request to https://suoxie.codes/v1/responses failed: timed out"
+        stub = _ScriptAdapter([
+            ("reply", "garbage"),
+            ("error", transport_error),
+            ("error", transport_error),
+        ])
+        rev = reviewer.Reviewer(stub)
+        out = rev.review(DIFF, _report_dict())
+        self.assertTrue(all(v["verdict"] == "undetermined" for v in out["verdicts"]))
+        self.assertTrue(all(v["missing"].startswith("model error:")
+                            for v in out["verdicts"]))
+        # Loop + two structured attempts (one retry); no text fallback call.
+        self.assertEqual(len(stub.calls), 3)
+        self.assertTrue(all(c["response_format"] is not None for c in stub.calls[1:]))
+        # The unparsed loop reply is logged for diagnosis.
+        self.assertTrue(any("model text reply did not parse as verdict JSON" in lim
+                            and "garbage" in lim for lim in out["limitations"]))
+
+    def test_repair_unparsed_text_logged(self):
+        mock = model_adapter.MockAdapter([
+            {"content": "garbage-one"},
+            {"content": "garbage-two"},
+        ])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertTrue(all(v["verdict"] == "undetermined" for v in out["verdicts"]))
+        self.assertTrue(any("model text reply did not parse as verdict JSON" in lim
+                            and "garbage-one" in lim for lim in out["limitations"]))
+        self.assertTrue(any("structured repair reply did not parse as verdict JSON" in lim
+                            and "garbage-two" in lim for lim in out["limitations"]))
 
 
 if __name__ == "__main__":

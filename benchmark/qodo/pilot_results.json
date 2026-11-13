@@ -1,0 +1,187 @@
+{
+ "prs": {
+  "cal-1": {
+   "pr": 1,
+   "gt_total": 8,
+   "risk_count": 0,
+   "candidate_pairs": 0,
+   "pairs": [],
+   "tp": 0,
+   "fp": 0,
+   "fn": 8,
+   "precision": null,
+   "recall": 0.0,
+   "f1": null,
+   "judge_prompt_version": "v1",
+   "judge_model": "DeepSeek-V4-Flash",
+   "judge_s": 0.0,
+   "base_sha": "cb600a81cedca3bf8556411419f71cc8b2253662",
+   "head_sha": "544a43bf4fd5e7e7fb086682ebd4362baf73ce14",
+   "changed_files": 6,
+   "additions": 623,
+   "deletions": 128,
+   "module_status": {
+    "ast_changes": "failed",
+    "build_facts": "skipped",
+    "contracts": "skipped",
+    "impact_graph": "skipped",
+    "lint": "skipped",
+    "routes_keys": "skipped",
+    "state_flow": "skipped",
+    "test_mapping": "done",
+    "typecheck": "skipped",
+    "rules": "done",
+    "unknown_scan": "done"
+   },
+   "report_items": 9,
+   "report_unknown": 0,
+   "verdicts_total": 29,
+   "review_s": 584.6,
+   "elapsed_s": 701.2,
+   "stage": "review_done",
+   "failure_reason": null,
+   "tools": null,
+   "note": "tools missing in repo (npm workspace: protocol); ast_changes failed"
+  },
+  "cal-2": {
+   "pr": 2,
+   "gt_total": 5,
+   "risk_count": 4,
+   "candidate_pairs": 4,
+   "pairs": [
+    {
+     "verdict_id": "V-002",
+     "issue_idx": 0,
+     "issue_title": "Single quotes instead of double quotes",
+     "file": "apps/web/app/(use-page-wrapper)/onboarding/getting-started/page.tsx",
+     "hunk": 2,
+     "judgement": "NO",
+     "reason": "该评论讨论邀请状态查询与重定向逻辑，而实际问题是空字符串使用了单引号，违反双引号格式规则。"
+    },
+    {
+     "verdict_id": "V-002",
+     "issue_idx": 3,
+     "issue_title": "Line exceeds 110 character width",
+     "file": "apps/web/app/(use-page-wrapper)/onboarding/getting-started/page.tsx",
+     "hunk": 2,
+     "judgement": "NO",
+     "reason": "该评论讨论邀请查询的逻辑错误，而目标问题是代码行超过 110 字符的格式限制。"
+    },
+    {
+     "verdict_id": "V-005",
+     "issue_idx": 2,
+     "issue_title": "Incorrect conditional operator in onboarding redirect logic",
+     "file": "packages/features/auth/lib/onboardingUtils.ts",
+     "hunk": 3,
+     "judgement": "unparseable",
+     "reason": "YES 评论明确指出条件由与改为或，导致功能标志开启时没有待处理邀请的用户也被重定向到个人设置。"
+    },
+    {
+     "verdict_id": "V-009",
+     "issue_idx": 1,
+     "issue_title": "Logic inversion in hasPendingInviteByUserId method",
+     "file": "packages/features/membership/repositories/MembershipRepository.ts",
+     "hunk": 3,
+     "judgement": "YES",
+     "reason": "该评论准确指出方法使用了 `accepted: true` 而非待处理邀请所需的 `accepted: false`，导致邀请判断结果颠倒。"
+    }
+   ],
+   "tp": 1,
+   "fp": 3,
+   "fn": 4,
+   "precision": 0.25,
+   "recall": 0.2,
+   "f1": 0.22222222222222224,
+   "judge_prompt_version": "v1",
+   "judge_model": "gpt-6.1-terra",
+   "judge_s": 19.1
+  },
+  "cal-3": {
+   "pr": 3,
+   "gt_total": 12,
+   "risk_count": 8,
+   "candidate_pairs": 3,
+   "pairs": [
+    {
+     "verdict_id": "V-024",
+     "issue_idx": 1,
+     "issue_title": "Inconsistent date filter causes missing bookings in recurring event cancellation",
+     "file": "packages/features/bookings/lib/handleCancelBooking.ts",
+     "hunk": 10,
+     "judgement": "unparseable",
+     "reason": "YES 定点核对指出更新与查询的时间下限不一致，并准确说明所选预约在未来时会遗漏已取消实例及其后续处理。"
+    },
+    {
+     "verdict_id": "V-033",
+     "issue_idx": 2,
+     "issue_title": "Missing return value breaks caller's count tracking",
+     "file": "packages/features/bookings/repositories/BookingRepository.ts",
+     "hunk": 3,
+     "judgement": "YES",
+     "reason": "评论准确指出 updateMany 丢弃了 Prisma 的更新结果并返回 void，违反接口要求的计数返回类型。"
+    },
+    {
+     "verdict_id": "V-042",
+     "issue_idx": 3,
+     "issue_title": "Missing locale field causes translation failure in cancellation flow",
+     "file": "packages/features/users/repositories/UserRepository.ts",
+     "hunk": 1,
+     "judgement": "YES",
+     "reason": "该评论准确指出共用的用户查询选择对象移除 locale，导致取消流程无法读取组织者的语言偏好。"
+    }
+   ],
+   "tp": 2,
+   "fp": 6,
+   "fn": 10,
+   "precision": 0.25,
+   "recall": 0.16666666666666666,
+   "f1": 0.2,
+   "judge_prompt_version": "v1",
+   "judge_model": "gpt-6.1-terra",
+   "judge_s": 13.5
+  },
+  "cal-4": {
+   "pr": 4,
+   "gt_total": 7,
+   "risk_count": 1,
+   "candidate_pairs": 0,
+   "pairs": [],
+   "tp": 0,
+   "fp": 1,
+   "fn": 7,
+   "precision": 0.0,
+   "recall": 0.0,
+   "f1": null,
+   "judge_prompt_version": "v1",
+   "judge_model": "gpt-6.1-terra",
+   "judge_s": 0.0
+  },
+  "cal-5": {
+   "pr": 5,
+   "gt_total": 5,
+   "risk_count": 0,
+   "candidate_pairs": 0,
+   "pairs": [],
+   "tp": 0,
+   "fp": 0,
+   "fn": 5,
+   "precision": null,
+   "recall": 0.0,
+   "f1": null,
+   "judge_prompt_version": "v1",
+   "judge_model": "gpt-6.1-terra",
+   "judge_s": 0.0
+  }
+ },
+ "total": {
+  "tp": 3,
+  "fp": 10,
+  "fn": 34,
+  "precision": 0.23076923076923078,
+  "recall": 0.08108108108108109,
+  "f1": 0.12,
+  "prs_scored": 5
+ },
+ "pilot_status": "stopped_after_2_of_5",
+ "stop_reason": "cal-2 verdicts still all undetermined (0 risk) despite thicker report (43 items); per parent instruction, pilot stops here with 2 PRs"
+}

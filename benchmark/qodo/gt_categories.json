@@ -1,0 +1,969 @@
+{
+ "version": 1,
+ "note": "Rule-based first pass. 'undecided' items await user decision.",
+ "prs": {
+  "ghost-1": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'package manager' in rule/title",
+    "title": "NPM referenced instead of Yarn"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Slack notifications not functioning - event listeners never registered"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Post scheduling will fail on boot - missing required apiUrl parameter"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Race condition in email service initialization - dependency order violated"
+   }
+  },
+  "ghost-2": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'tailwind' in rule/title",
+    "title": "Tailwind classes in incorrect order"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing optional chaining causes runtime error when openForm is undefined"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Editor editability incorrectly depends on member expertise instead of name"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Reply threading broken for nested comments due to incorrect in_reply_to_id"
+   }
+  },
+  "ghost-3": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'strict equality' in rule/title",
+    "title": "Non-strict inequality operator used"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Date filter includes today's emails instead of excluding them"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "High-volume threshold boundary applies wrong scaling factor at 400k"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Threshold boundary values skip their designated scaling tier"
+   }
+  },
+  "ghost-4": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'semicolon' in rule/title",
+    "title": "Missing semicolons in variable declarations"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing dependency in useEffect causes stale clamp detection"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Filter button becomes non-functional when onAddFilter is undefined"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Inconsistent conditional rendering pattern for feature image"
+   },
+   "4": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Delete comment functionality completely removed from UI"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'semicolon' in rule/title",
+    "title": "Missing semicolons in CommentContent hook declarations"
+   }
+  },
+  "ghost-5": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'single quote' in rule/title",
+    "title": "Double quotes used for string literal"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Potential undefined return value breaks type contract"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Loading state not reset in minimal mode success case"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Email trimming creates validation and display inconsistency"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'single quote' in rule/title",
+    "title": "Double quotes used in import specifier"
+   }
+  },
+  "ghost-6": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'let or const' in rule/title",
+    "title": "Variable declared using var keyword"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Job scheduler will never schedule on first invocation"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect logical operator allows unwanted welcome email triggers"
+   }
+  },
+  "ghost-7": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'semicolon' in rule/title",
+    "title": "Missing semicolons in require statements"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect require path for MagicLink module after file rename"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect require path for DonationBookshelfRepository after file rename"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect require paths for email service dependencies causing initialization failure"
+   }
+  },
+  "ghost-8": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "i18n file uses camelCase naming"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Inconsistent Chinese translation for 'Name' field across namespaces"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing interpolation variable in newsletter unsubscribe message"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Translation inconsistency for 'Enter your name' field across UI contexts"
+   },
+   "4": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Deletion of comments.json breaks comments-ui build for Chinese locale"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'indentation' in rule/title",
+    "title": "JSON file uses 4-space indentation (should be 2 spaces)"
+   },
+   "6": {
+    "category": "style",
+    "why": "keyword 'indentation' in rule/title",
+    "title": "JSON file uses 4-space indentation (should be 2 spaces)"
+   }
+  },
+  "ghost-9": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'semicolon' in rule/title",
+    "title": "Missing semicolons in getWarmupLimit method"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect rounding in day calculation causes off-by-one error in warmup schedule"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Off-by-one error in warmup completion check extends warmup period"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Using Math.floor instead of Math.round produces consistently lower warmup limits"
+   },
+   "4": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Test-to-implementation mismatch: integration test helper uses Math.round while implementation uses Math.floor"
+   }
+  },
+  "ghost-10": {
+   "0": {
+    "category": "undecided",
+    "why": "manual: tsconfig strict-mode compliance, no behavior bug",
+    "title": "Strict mode disabled in TypeScript config"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing error handling in Bluesky enable function leaves UI in perpetual loading state"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Polling logic performs one extra retry attempt beyond configured maximum"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing query invalidation after Bluesky handle confirmation causes stale following list"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'semicolon' in rule/title",
+    "title": "Missing semicolon after type alias declaration"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'single quote' in rule/title",
+    "title": "JSX attribute uses double-quoted string literals"
+   }
+  },
+  "ghost-11": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'let or const' in rule/title",
+    "title": "var used instead of const"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Race condition: search input cleared synchronously causes visual glitch"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing handleClose call in single-select mode prevents search input cleanup"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Memory leak: temporary selected values not cleared on filter popover close"
+   },
+   "4": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "autoCloseOnSelect fails to close popover in non-inline multiselect mode"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'single quote' in rule/title",
+    "title": "Double-quoted string literal used in JSX attribute"
+   }
+  },
+  "ghost-12": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'package manager' in rule/title",
+    "title": "Documentation references npm instead of yarn"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Token caching stores entire object instead of token string"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "JWT signature validation bypassed in token expiration check"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "JWT token structure changed by removing noTimestamp option"
+   },
+   "4": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Type mismatch in _isJWTExpired call after token caching change"
+   }
+  },
+  "ghost-13": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'jsx props' in rule/title",
+    "title": "JSX props ordered incorrectly"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect version suffix order in endpoint URL construction"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing source parameter in Tinybird API request"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Version suffix applied in local development mode, breaking local Tinybird instances"
+   }
+  },
+  "cal-1": {
+   "0": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Features package imports from trpc"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "orgId parameter not propagated in getTeamIdsWithPermission"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incomplete orgId filtering in PBAC child team query"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Authorization bypass when filtering multiple userIds including current user"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Service file uses forbidden `.service.ts` suffix"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Repository does not follow `Prisma<Entity>Repository` naming convention"
+   },
+   "6": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds configured 110-character width"
+   },
+   "7": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Import line exceeds configured 110-character width"
+   }
+  },
+  "cal-2": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Single quotes instead of double quotes"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Logic inversion in hasPendingInviteByUserId method"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect conditional operator in onboarding redirect logic"
+   },
+   "3": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds 110 character width"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds 110 character width"
+   }
+  },
+  "cal-3": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Missing semicolons and single quotes used"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Inconsistent date filter causes missing bookings in recurring event cancellation"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing return value breaks caller's count tracking"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing locale field causes translation failure in cancellation flow"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Repository files violate naming convention using dot-suffix pattern"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Service file uses disallowed dot-suffix and does not match required <Entity>Service.ts naming"
+   },
+   "6": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Repository file uses disallowed .repository.ts suffix and is not PascalCase"
+   },
+   "7": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Repository file uses disallowed .repository.ts suffix and is not PascalCase"
+   },
+   "8": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Repository file uses disallowed .repository.ts suffix and is not PascalCase"
+   },
+   "9": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Repository class/file does not follow required Prisma<Entity>Repository naming"
+   },
+   "10": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Repository class/file does not follow required Prisma<Entity>Repository naming"
+   },
+   "11": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Repository class/file does not follow required Prisma<Entity>Repository naming"
+   }
+  },
+  "cal-4": {
+   "0": {
+    "category": "undecided",
+    "why": "manual: layering/architecture rule, not a runtime behavior bug",
+    "title": "Handler logic mixed in schema file"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Lost `this` context in displayGuests mapping causes runtime error"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Recurring seated bookings returned in wrong order"
+   },
+   "3": {
+    "category": "undecided",
+    "why": "manual: perf smell; GT itself says no functional breakage",
+    "title": "Unnecessary regex processing on literal \"unknown\" string"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Service file uses disallowed '.service.ts' suffix / naming convention violation"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line(s) exceed the 110 character line width requirement"
+   },
+   "6": {
+    "category": "style",
+    "why": "keyword 'format' in rule/title",
+    "title": "JSON formatting deviates from expected formatter output (indentation removed)"
+   }
+  },
+  "cal-5": {
+   "0": {
+    "category": "undecided",
+    "why": "manual: error-class convention; no runtime behavior described",
+    "title": "Generic Error without typed codes"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing bookingUrl initialization breaks Preview and Copy Link functionality"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "URL prefix displays protocol in read-only text field causing visual corruption"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Extension ignores bookingUrl and constructs incorrect fallback URLs"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds 110-character limit (Biome formatting rule)"
+   }
+  },
+  "cal-6": {
+   "0": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Direct import from features package"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Insufficient authorization - regular members can create invite links"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Inverted logic causes wrong invite URLs for organizations vs teams"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Wrong token value returned breaks invite link functionality"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Service filename does not match PascalCase class name"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Missing newline at end of file"
+   },
+   "6": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds Biome configured line width"
+   },
+   "7": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds Biome configured line width"
+   }
+  },
+  "cal-7": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'naming' in rule/title",
+    "title": "Repository filename and class name mismatch"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Generic calendar suffix filtering includes disabled providers"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Empty suffix array incorrectly bypasses generic calendar filtering"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incomplete class rename breaks all imports and causes runtime failures"
+   }
+  },
+  "cal-8": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'lint' in rule/title",
+    "title": "Unused import in new component"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "onClick handler lost for hidden items in popover"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Unconditional weight concatenation adds empty space to attribute labels"
+   },
+   "3": {
+    "category": "style",
+    "why": "keyword 'lint' in rule/title",
+    "title": "Unused parameter `index` in map callback"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'lint' in rule/title",
+    "title": "Unused parameter `index` in map callback"
+   }
+  },
+  "cal-9": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Incorrect indentation width in JSX"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing router import causes undefined variable error in BookerWebWrapper"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect priority sorting in sortHosts breaks round-robin host assignment"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing module resolution in dynamic import causes team assignment tab to fail"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'default export' in rule/title",
+    "title": "Default export used in non-page/layout component file"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Missing trailing newline at end of file"
+   },
+   "6": {
+    "category": "style",
+    "why": "keyword 'default export' in rule/title",
+    "title": "Default export used in non-page/layout component file"
+   },
+   "7": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Missing trailing newline at end of file"
+   }
+  },
+  "cal-10": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds 110 character width"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect booking status in audit trail for single booking acceptance"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Audit trail captures wrong previous status for rejected recurring bookings"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Race condition in recurring booking acceptance audit logging"
+   },
+   "4": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "app-store imports from features package"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Indentation uses 4 spaces instead of 2"
+   }
+  },
+  "cal-11": {
+   "0": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Direct process.env access in handler"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect requestReschedule flag for seat cancellation webhooks"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing id field in Person object for reschedule webhooks"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect default value for requestReschedule in webhook payload builder"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Incorrect indentation in conditional object spread"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Inconsistent indentation in ternary object literal"
+   },
+   "6": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Misformatted nested ternary indentation"
+   }
+  },
+  "cal-12": {
+   "0": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Atoms imports from trpc/react package"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Double-wrapping data structure causes matching members to be ignored"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Search filter ignored causing all members to be displayed"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Unused isPending variable causes no loading state during data fetch"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds 110 character limit (Biome formatting rule)"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Missing trailing newline at end of file"
+   }
+  },
+  "cal-13": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'lint' in rule/title",
+    "title": "Trailing whitespace on line 11"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Container created on every function call breaks singleton pattern"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect token in moduleLoader breaks DI resolution"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "FeatureOptInService creates isolated containers breaking dependency sharing"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds 110 character limit (Biome)"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds 110 character limit (Biome)"
+   }
+  },
+  "cal-14": {
+   "0": {
+    "category": "style",
+    "why": "keyword 'lint' in rule/title",
+    "title": "Unused constant fails linting check"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Inverted conditional logic in setUserFeatureState causes wrong branch execution"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing await in setUserState mutation causes race condition"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Inverted filter logic in listFeaturesForUser returns disabled features instead of enabled"
+   },
+   "4": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds 110-character limit"
+   },
+   "5": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds 110-character limit"
+   },
+   "6": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds 110-character limit"
+   },
+   "7": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Line exceeds 110-character limit"
+   }
+  },
+  "cal-15": {
+   "0": {
+    "category": "undecided",
+    "why": "manual: same schema/handler-separation rule as cal-4#0",
+    "title": "Validation logic mixed with schema types"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Type mismatch in Slot.userIds changes number[] to string[]"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Type inconsistency in SlotInfo.fromUser.id changes number to string"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Type mismatch in availability.days changes number[] to string[]"
+   },
+   "4": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Zod schema validation replaced with unsafe manual validation"
+   },
+   "5": {
+    "category": "undecided",
+    "why": "manual: test-framework convention (Jest vs Vitest)",
+    "title": "Test imports Jest-specific library (jest-diff)"
+   },
+   "6": {
+    "category": "style",
+    "why": "keyword 'biome' in rule/title",
+    "title": "Uses single quotes instead of double quotes"
+   },
+   "7": {
+    "category": "undecided",
+    "why": "manual: same custom-error-class rule as cal-5#0",
+    "title": "Throws generic Error instead of typed/custom error"
+   }
+  },
+  "cal-16": {
+   "0": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Types package imports from features"
+   },
+   "1": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect permission level on recordings endpoint"
+   },
+   "2": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Missing await on async service call returns Promise instead of data"
+   },
+   "3": {
+    "category": "logic",
+    "why": "no style keyword matched",
+    "title": "Incorrect guard execution order breaks authorization"
+   },
+   "4": {
+    "category": "undecided",
+    "why": "manual: test-framework convention (Jest vs Vitest)",
+    "title": "E2E tests use Jest APIs (jest.spyOn) instead of Vitest"
+   }
+  }
+ },
+ "undecided": [
+  {
+   "pr": "ghost-10",
+   "issue_idx": 0,
+   "title": "Strict mode disabled in TypeScript config",
+   "note": "manual: tsconfig strict-mode compliance, no behavior bug"
+  },
+  {
+   "pr": "cal-4",
+   "issue_idx": 0,
+   "title": "Handler logic mixed in schema file",
+   "note": "manual: layering/architecture rule, not a runtime behavior bug"
+  },
+  {
+   "pr": "cal-4",
+   "issue_idx": 3,
+   "title": "Unnecessary regex processing on literal \"unknown\" string",
+   "note": "manual: perf smell; GT itself says no functional breakage"
+  },
+  {
+   "pr": "cal-5",
+   "issue_idx": 0,
+   "title": "Generic Error without typed codes",
+   "note": "manual: error-class convention; no runtime behavior described"
+  },
+  {
+   "pr": "cal-15",
+   "issue_idx": 0,
+   "title": "Validation logic mixed with schema types",
+   "note": "manual: same schema/handler-separation rule as cal-4#0"
+  },
+  {
+   "pr": "cal-15",
+   "issue_idx": 5,
+   "title": "Test imports Jest-specific library (jest-diff)",
+   "note": "manual: test-framework convention (Jest vs Vitest)"
+  },
+  {
+   "pr": "cal-15",
+   "issue_idx": 7,
+   "title": "Throws generic Error instead of typed/custom error",
+   "note": "manual: same custom-error-class rule as cal-5#0"
+  },
+  {
+   "pr": "cal-16",
+   "issue_idx": 4,
+   "title": "E2E tests use Jest APIs (jest.spyOn) instead of Vitest",
+   "note": "manual: test-framework convention (Jest vs Vitest)"
+  }
+ ]
+}

@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 from ..schemas import ReportItem
+from ..scratch import scratch_root
 from ..snapshot import resolve_tool
 from .base import CmdResult, ModuleResult, ModuleContext, failed, log_query, run_cmd, skipped
 
@@ -117,7 +118,7 @@ def run(ctx: ModuleContext) -> ModuleResult:
                        "(node binary or node_modules with typescript not found)")
     node_path = os.pathsep.join(node_modules_dirs)
 
-    tmpdir = tempfile.mkdtemp(prefix="review4-ast-base-")
+    tmpdir = tempfile.mkdtemp(prefix="review4-ast-base-", dir=str(scratch_root()))
     try:
         head_files: list[str] = []
         head_rel: list[str] = []
