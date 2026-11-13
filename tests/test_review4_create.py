@@ -197,10 +197,11 @@ class TestCreateEndpoint(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=5)
 
-    def _fake_spawn(self, argv, cwd, log_path):
+    def _fake_spawn(self, argv, cwd, log_path, env_extra=None):
         proc = _FakeProc()
         self.calls.append({"argv": list(argv), "cwd": str(cwd),
-                           "log_path": str(log_path), "proc": proc})
+                           "log_path": str(log_path), "proc": proc,
+                           "env_extra": env_extra})
         Path(log_path).write_text("fake runner log\n", encoding="utf-8")
         return proc, open(log_path, "ab")
 
@@ -351,7 +352,7 @@ class TestCreateEndpoint(unittest.TestCase):
         self.assertEqual(status, 404)
 
     def test_watcher_marks_failed_when_child_dies_before_start(self):
-        def _dying_spawn(argv, cwd, log_path):
+        def _dying_spawn(argv, cwd, log_path, env_extra=None):
             Path(log_path).write_text("traceback!\n", encoding="utf-8")
             return _FakeProc(block=False), open(log_path, "ab")
         self.server.spawn_review = _dying_spawn

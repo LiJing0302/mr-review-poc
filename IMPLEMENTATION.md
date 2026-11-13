@@ -260,3 +260,49 @@ todo，本节不做分批。
   serve 重启不会杀掉已在跑的评审子进程（子进程继续跑，登记状态照
   常更新）。
 
+- **模型切换（2026-11-13，`review4/custom_models.py` + serve `/api/models`）**：
+  创建表单上的 provider/model 文本框改成下拉选择，列出 models.json
+  里的内置 provider（provider 名 + 模型名，分“内置 / 自定义”两组），
+  默认 suoxie / gpt-6.1-terra；下拉末尾是“＋ 自定义模型…”。
+  选它后表单展开 base_url、模型名、接口类型（completions / responses，
+  默认 completions）、key（password 输入框）与“或环境变量名”两个输入。
+  - **key 安全红线**：key 只保存在 serve 进程内存里（provider_id →
+    key 的字典），绝不写盘、绝不写日志、绝不进 repo、绝不进 prompt
+    bundle、绝不出现在任何接口返回值里。自定义模型的非密钥配置
+    （provider 名、base_url、模型名、接口类型、环境变量名）持久化到
+    runs 根目录的父级 `custom_models.json`（默认
+    `~/.cache/review4/custom_models.json`，`--runs-dir` 覆盖时跟着走），
+    provider id 由模型名派生为 `custom-<slug>`，冲突加 `-2`/`-3`。
+    服务重启后自定义模型列表还在，但内存 key 丢了，要重新输入（或走
+    环境变量）。
+  - **key 的两种来源**：填 key 走内存；填环境变量名则启动评审时从
+    serve 进程的环境里读该变量。两者都没给，添加/创建时返回中文 400。
+    评审子进程启动时 key 只通过子进程环境变量传过去（`env_extra`），
+    不写命令行参数、不写配置文件。
+  - **配置合并**：用自定义模型创建评审时，后端生成合并后的 models 配
+    置（models.json 内容 + 该自定义 provider，apiKey 只写环境变量引用
+    如 `$REVIEW4_CUSTOM_KEY_<provider_id>`），写到该 run 自己的登记
+    目录 `models.json`（临时文件，不进仓库），启动命令加
+    `--models-config` 指向它。已有 provider 走原有 models.json，不变。
+    未知 provider 仍直通（runner 之后再失败），创建接口不对内置
+    provider 做 models.json 校验。
+  - **模型管理**：dashboard 上“模型”区域列出全部 provider（内置 +
+    自定义，含接口、base_url、key 状态）；自定义的可删除（删配置，内
+    存里的 key 一并清掉），内置的不能删（400）。key 丢了的自定义模型
+    在创建评审时会出现补填 key 的输入框（走创建接口的 inline key）。
+  - **gate bundle**：trigger 的 `model_info` 补了 `base_url`（从真实
+    reviewer 的 adapter config 取），bundle 里只显示 provider 名、
+    base_url、模型名，绝不含 key。
+  - **测试**：`tests/test_review4_custom_models.py`（27 个：store 层
+    14 个——key 内存存储/重启丢失/删除清除、配置合并只含 $VAR 引用、
+    校验、provider id 派生与冲突；接口层 11 个——模型列表/添加/删除、
+    创建接口用自定义模型时启动命令含 `--models-config` 且不含 key、
+    key 只出现在子进程环境里、环境变量来源、重启后 inline key、未知
+    provider 直通、API 永不回显 key；trigger/gate 层 2 个——
+    build_components 的 base_url、gate bundle 显示 base_url 不含 key）。
+    全量 261 个通过（基线 234 + 新增 27）。
+  - **已知限制**：自定义模型目前一个 provider 只能挂一个模型；要加
+    第二个同 base_url 的模型会得到另一个 `custom-<slug>` provider。
+    环境变量来源要求变量在启动 serve 的 shell 里已 export（dashboard
+    上只填变量名，不替你设值）。删除自定义模型不影响已在跑的评审子
+    进程（它手里已有合并配置与环境 key）。

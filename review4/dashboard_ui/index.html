@@ -109,15 +109,41 @@
       </div>
       <div class="row" style="margin-top:10px">
         <label>仓库<br><input id="create-repo" type="text" style="width:340px"></label>
-        <label>provider<br><input id="create-provider" type="text" style="width:130px"></label>
-        <label>model<br><input id="create-model" type="text" style="width:150px"></label>
+        <label>模型<br><select id="create-model-select" style="width:340px"></select></label>
         <label><input type="checkbox" id="create-approval" checked> 人工审批（进 AI review 前暂停确认）</label>
+      </div>
+      <div id="create-custom-fields" hidden style="margin-top:10px">
+        <div class="row">
+          <label>base_url<br><input id="create-base-url" type="text" placeholder="https://…" style="width:340px"></label>
+          <label>模型名<br><input id="create-custom-model" type="text" placeholder="如 gpt-4o" style="width:200px"></label>
+          <label>接口类型<br><select id="create-custom-api"><option value="openai-completions">completions</option><option value="openai-responses">responses</option></select></label>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <label>key<br><input id="create-custom-key" type="password" placeholder="只存内存，不写盘" style="width:340px" autocomplete="off"></label>
+          <label>或环境变量名<br><input id="create-custom-key-env" type="text" placeholder="如 MY_MODEL_API_KEY（可选）" style="width:200px"></label>
+        </div>
+        <p class="muted">key 与环境变量名二选一：填 key 则只保存在 serve 内存里，服务重启后要重填；填环境变量名则启动评审时从 serve 的环境里读。两者都不填会报错。</p>
+      </div>
+      <div id="create-key-fields" hidden style="margin-top:10px">
+        <div class="row">
+          <label>key（该模型重启后未设置）<br><input id="create-key" type="password" placeholder="只存内存，不写盘" style="width:340px" autocomplete="off"></label>
+          <label>或环境变量名<br><input id="create-key-env" type="text" placeholder="如 MY_MODEL_API_KEY（可选）" style="width:200px"></label>
+        </div>
+        <p class="muted">这个自定义模型的 key 在 serve 重启后丢了：重新输入 key，或填一个 serve 环境里已有的变量名。</p>
       </div>
       <div class="row" style="margin-top:12px">
         <button id="btn-create">创建评审</button>
         <span id="create-status" class="muted"></span>
       </div>
       <div id="create-error" class="error" hidden style="margin-top:10px"></div>
+    </div>
+    <div class="card">
+      <h2>模型</h2>
+      <table>
+        <thead><tr><th>provider</th><th>模型</th><th>接口</th><th>base_url</th><th>key</th><th></th></tr></thead>
+        <tbody id="model-rows"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
+      </table>
+      <p class="muted">自定义模型保存在 ~/.cache/review4/custom_models.json（不含 key）；key 只在 serve 内存里，重启后需重新输入。内置 provider 来自 models.json，不能删除。</p>
     </div>
     <div class="card">
       <h2>运行列表</h2>
@@ -483,14 +509,92 @@ async function loadRunLog() {
   }
 }
 
+// ---- models ----
+let modelOptions = [];   // {provider, model, custom, key_source, key_env_var}
+let modelDefaults = {};  // {provider, model}
+async function loadModels() {
+  try {
+    const data = await api("/api/models");
+    modelDefaults = data.defaults || {};
+    modelOptions = [];
+    const sel = $("create-model-select");
+    sel.innerHTML = "";
+    const groups = { "内置": [], "自定义": [] };
+    for (const p of (data.providers || [])) {
+      for (const m of (p.models || [])) {
+        const opt = { provider: p.provider, model: m, custom: !!p.custom,
+                      key_source: p.key_source, key_env_var: p.key_env_var };
+        opt.index = modelOptions.length;
+        modelOptions.push(opt);
+        groups[p.custom ? "自定义" : "内置"].push(opt);
+      }
+    }
+    for (const [label, opts] of Object.entries(groups)) {
+      if (!opts.length) continue;
+      const g = document.createElement("optgroup");
+      g.label = label;
+      for (const opt of opts) {
+        const o = document.createElement("option");
+        o.value = String(opt.index);
+        o.textContent = opt.provider + " / " + opt.model +
+          (opt.custom && opt.key_source === "none" ? "（key 未设置）" : "");
+        g.appendChild(o);
+      }
+      sel.appendChild(g);
+    }
+    const customOpt = document.createElement("option");
+    customOpt.value = "custom";
+    customOpt.textContent = "＋ 自定义模型…";
+    sel.appendChild(customOpt);
+    // Default: suoxie / gpt-6.1-terra when present, else the first entry.
+    const di = modelOptions.findIndex((o) =>
+      o.provider === modelDefaults.provider && o.model === modelDefaults.model);
+    sel.value = di >= 0 ? String(di) : (modelOptions.length ? "0" : "custom");
+    renderModelTable(data.providers || []);
+    syncModelSelect();
+  } catch (e) {
+    $("model-rows").innerHTML = `<tr><td colspan="6" class="muted">模型列表加载失败：${esc(e.message)}</td></tr>`;
+  }
+}
+function renderModelTable(providers) {
+  const rows = providers.map((p) => {
+    const keyText = p.key_configured
+      ? (p.key_source === "memory" ? "已设置（内存）"
+         : "环境变量：" + (p.key_env_var || "")) : "未设置";
+    const del = p.custom
+      ? `<button class="secondary" data-del-model="${esc(p.provider)}">删除</button>` : "";
+    return `<tr><td class="mono">${esc(p.provider)}${p.custom ? "（自定义）" : ""}</td>` +
+      `<td class="mono">${(p.models || []).map(esc).join("<br>")}</td>` +
+      `<td>${esc(p.api || "")}</td><td class="mono">${esc(p.base_url || "")}</td>` +
+      `<td>${esc(keyText)}</td><td>${del}</td></tr>`;
+  }).join("");
+  $("model-rows").innerHTML = rows || `<tr><td colspan="6" class="muted">暂无模型。</td></tr>`;
+  $("model-rows").querySelectorAll("[data-del-model]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!confirm("删除自定义模型 " + b.dataset.delModel + "？配置与内存 key 一并清除。")) return;
+      try {
+        await api("/api/models/" + encodeURIComponent(b.dataset.delModel), { method: "DELETE" });
+        loadModels();
+      } catch (e) { showError(e.message); }
+    }));
+}
+function selectedModel() {
+  const v = $("create-model-select").value;
+  if (v === "custom") return null;
+  return modelOptions[Number(v)] || null;
+}
+function syncModelSelect() {
+  const opt = selectedModel();
+  $("create-custom-fields").hidden = $("create-model-select").value !== "custom";
+  $("create-key-fields").hidden = !(opt && opt.custom && opt.key_source === "none");
+}
+
 // ---- create a review ----
 async function loadConfig() {
   try {
     const cfg = await api("/api/config");
     $("create-repo").value = cfg.repo || "";
-    $("create-provider").value = cfg.provider || "";
-    $("create-model").value = cfg.model || "";
-  } catch (e) { /* leave the fields blank; the server still has defaults */ }
+  } catch (e) { /* leave the field blank; the server still has defaults */ }
 }
 function createMode() {
   return document.querySelector('input[name="create-mode"]:checked').value;
@@ -505,19 +609,51 @@ async function submitCreate() {
   err.hidden = true; err.textContent = "";
   $("create-status").textContent = "创建中…";
   $("btn-create").disabled = true;
-  const body = {
-    mode: createMode(),
-    repo: $("create-repo").value.trim(),
-    provider: $("create-provider").value.trim(),
-    model: $("create-model").value.trim(),
-    require_approval: $("create-approval").checked,
-  };
-  if (body.mode === "merge") body.merge_sha = $("create-merge").value;
-  else {
-    body.base_sha = $("create-base").value.trim();
-    body.head_sha = $("create-head").value.trim();
-  }
   try {
+    let provider, model;
+    const sel = $("create-model-select").value;
+    if (sel === "custom") {
+      // Register the custom provider first (the key stays in serve memory).
+      const added = await api("/api/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          base_url: $("create-base-url").value.trim(),
+          model: $("create-custom-model").value.trim(),
+          api: $("create-custom-api").value,
+          key: $("create-custom-key").value,
+          key_env_var: $("create-custom-key-env").value.trim(),
+        }),
+      });
+      provider = added.provider.provider;
+      model = $("create-custom-model").value.trim();
+      await loadModels();
+      $("create-model-select").value = String(modelOptions.findIndex((o) =>
+        o.provider === provider && o.model === model));
+      syncModelSelect();
+    } else {
+      const opt = selectedModel();
+      if (!opt) throw new Error("请先选择模型");
+      provider = opt.provider;
+      model = opt.model;
+    }
+    const body = {
+      mode: createMode(),
+      repo: $("create-repo").value.trim(),
+      provider, model,
+      require_approval: $("create-approval").checked,
+    };
+    if (sel !== "custom" && !$("create-key-fields").hidden) {
+      // Existing custom provider whose key was lost on restart:
+      // re-enter it here; the server stores it in memory for this run.
+      body.key = $("create-key").value;
+      body.key_env_var = $("create-key-env").value.trim();
+    }
+    if (body.mode === "merge") body.merge_sha = $("create-merge").value;
+    else {
+      body.base_sha = $("create-base").value.trim();
+      body.head_sha = $("create-head").value.trim();
+    }
     const data = await api("/api/runs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -531,8 +667,10 @@ async function submitCreate() {
   } finally { $("btn-create").disabled = false; }
 }
 document.querySelectorAll('input[name="create-mode"]').forEach((r) => r.addEventListener("change", syncCreateMode));
+$("create-model-select").addEventListener("change", syncModelSelect);
 $("btn-create").addEventListener("click", submitCreate);
 loadConfig();
+loadModels();
 
 // ---- navigation / polling ----
 function openDetail(runId) {

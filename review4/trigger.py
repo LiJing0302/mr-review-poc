@@ -124,6 +124,7 @@ def run_review(*, repo, base, head, diff=None, mr_description=None,
     stage for a human approve/reject; a rejection returns
     (None, run_record_dict) with the registry status "rejected".
     """
+    model_info = {"provider": provider, "model": model}
     if engine is None or reviewer is None or assembler is None:
         real_engine, real_reviewer, real_assembler, real_snapshot = \
             build_components(provider, model, models_config, rules_dir)
@@ -132,6 +133,13 @@ def run_review(*, repo, base, head, diff=None, mr_description=None,
         assembler = assembler if assembler is not None else real_assembler
         if snapshot_fn is None:
             snapshot_fn = real_snapshot
+        # Gate bundle shows where the model lives (provider/model/base_url);
+        # never the key (the adapter holds it, model_info does not).
+        adapter = getattr(real_reviewer, "model_adapter", None)
+        config = getattr(adapter, "config", None)
+        base_url = getattr(config, "base_url", None)
+        if base_url:
+            model_info["base_url"] = base_url
     if not provider or not model:
         raise ValueError("provider and model must be non-empty strings")
     diff_text = resolve_diff(repo=repo, base=base, head=head, diff_file=diff)
@@ -140,7 +148,7 @@ def run_review(*, repo, base, head, diff=None, mr_description=None,
                     runs_dir=runs_dir, require_approval=require_approval)
     return runner.run(repo=repo, base=base, head=head, diff_text=diff_text,
                       mr_description=description, output_dir=output_dir,
-                      model_info={"provider": provider, "model": model},
+                      model_info=model_info,
                       run_id=run_id)
 
 

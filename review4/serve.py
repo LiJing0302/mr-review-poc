@@ -24,6 +24,12 @@ JSON API:
   GET  /api/runs/<id>/gate[?unit=...]  prompt bundle of the waiting unit
   POST /api/runs/<id>/gate/approve     {"note": "..."} -> decision.json
   POST /api/runs/<id>/gate/reject      {"note": "..."} -> decision.json
+  GET  /api/models                      model providers (built-in from
+                                        models.json + custom ones; no keys)
+  POST /api/models                      add a custom model (base_url,
+                                        model, api, key and/or key env var)
+  DELETE /api/models/<provider>        delete a custom model (built-in
+                                        providers cannot be deleted)
 """
 from __future__ import annotations
 
@@ -43,9 +49,12 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from . import custom_models as custom_mod  # noqa: E402
 from . import gate as gate_mod  # noqa: E402
 from . import mrcreate  # noqa: E402
 from .registry import RunRegistry, default_runs_root, validate_run_id  # noqa: E402
+
+import runtime  # noqa: E402  (root helper: atomic write_json)
 
 DEFAULT_PORT = 8766
 DEFAULT_REPO = "/Users/lijing/haier/MallApp"
@@ -54,18 +63,24 @@ DEFAULT_MODEL = "gpt-6.1-terra"
 _UI_DIR = Path(__file__).resolve().parent / "dashboard_ui"
 
 
-def _default_spawn_review(argv, cwd, log_path):
+def _default_spawn_review(argv, cwd, log_path, env_extra=None):
     """Launch the reviewer subprocess, logging stdout+stderr to log_path.
 
     Separated as a module function so tests can replace it on the
     server instance (``server.spawn_review = fake``) without spawning
     a real review. Returns (proc, log_fh); the caller owns the watcher.
+    ``env_extra`` (a dict of extra env vars, or None) is merged into
+    the child environment only — it is how a custom model's key
+    reaches the child; the key never appears in argv.
     """
     log_fh = open(log_path, "wb")
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
     try:
         proc = subprocess.Popen(argv, cwd=str(cwd), stdout=log_fh,
                                 stderr=subprocess.STDOUT,
-                                env=dict(os.environ), close_fds=True)
+                                env=env, close_fds=True)
     except Exception:
         log_fh.close()
         raise
@@ -86,6 +101,8 @@ class DashboardServer(ThreadingHTTPServer):
         self.repo = Path(repo).expanduser() if repo else Path(DEFAULT_REPO)
         self.default_provider = default_provider or DEFAULT_PROVIDER
         self.default_model = default_model or DEFAULT_MODEL
+        # Custom models: file-backed config + memory-only keys.
+        self.custom_models = custom_mod.CustomModelStore(self.runs_root)
         # Spawned review children: run_id -> (proc, log_fh). Overridable
         # for tests (server.spawn_review = fake); see _default_spawn_review.
         self.spawn_review = _default_spawn_review
@@ -271,6 +288,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "provider": self.server.default_provider,
                 "model": self.server.default_model,
                 "runs_root": str(self.server.runs_root)})
+        if path == "/api/models":
+            return self._serve_models()
         parts = [p for p in path.split("/") if p]
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "runs":
             return self._serve_run_detail(parts[2])
@@ -291,9 +310,18 @@ class _Handler(BaseHTTPRequestHandler):
         parts = [p for p in parsed.path.split("/") if p]
         if len(parts) == 2 and parts[0] == "api" and parts[1] == "runs":
             return self._serve_create_run()
+        if len(parts) == 2 and parts[0] == "api" and parts[1] == "models":
+            return self._serve_add_model()
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "runs" \
                 and parts[3] == "gate" and parts[4] in ("approve", "reject"):
             return self._serve_decide(parts[2], parts[4])
+        return self._send_json(404, {"error": f"unknown route {parsed.path}"})
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "models":
+            return self._serve_delete_model(parts[2])
         return self._send_json(404, {"error": f"unknown route {parsed.path}"})
 
     # -- handlers ---------------------------------------------------------
@@ -306,6 +334,75 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(500, {"error": f"dashboard UI missing: {e}"})
         return self._send_html(200, body)
 
+    # -- models ---------------------------------------------------------
+
+    def _serve_models(self):
+        """GET /api/models: built-in + custom providers (no keys ever).
+
+        Each entry: provider, base_url, api, models, custom,
+        key_configured, key_source ("memory"|"env"|"none"), key_env_var.
+        A broken base models.json degrades to builtins=[] with a
+        warning instead of failing the endpoint.
+        """
+        store = self.server.custom_models
+        try:
+            base = custom_mod.load_base_config()
+            warning = None
+        except RuntimeError as exc:
+            base = {}
+            warning = str(exc)
+        providers = []
+        for pid, p in sorted(custom_mod.builtin_providers(base).items()):
+            providers.append(custom_mod.public_builtin_info(pid, p))
+        for rec in store.list_records():
+            info = store.public_info(rec["provider_id"])
+            if info is not None:
+                providers.append(info)
+        body = {"providers": providers,
+                "defaults": {"provider": self.server.default_provider,
+                             "model": self.server.default_model}}
+        if warning:
+            body["warning"] = warning
+        return self._send_json(200, body)
+
+    def _serve_add_model(self):
+        """POST /api/models: register a custom provider.
+
+        Body: {"base_url": "...", "model": "...",
+               "api": "openai-completions" | "openai-responses",
+               "key": "..." (optional), "key_env_var": "..." (optional)}.
+        At least one key source is required. The key is kept in serve
+        memory only; the response never contains it.
+        """
+        body = self._read_json_body()
+        try:
+            record = self.server.custom_models.add(
+                base_url=body.get("base_url"),
+                model_id=body.get("model"),
+                api=body.get("api") or "openai-completions",
+                key=body.get("key"),
+                key_env_var=body.get("key_env_var"))
+        except ValueError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        info = self.server.custom_models.public_info(record["provider_id"])
+        return self._send_json(201, {"provider": info})
+
+    def _serve_delete_model(self, provider_id: str):
+        """DELETE /api/models/<provider>: remove a custom provider.
+
+        Built-in providers (from models.json) cannot be deleted. The
+        memory key (if any) is cleared together with the config.
+        """
+        store = self.server.custom_models
+        if provider_id in custom_mod.builtin_providers():
+            return self._send_json(
+                400, {"error": f"内置 provider 不能删除：{provider_id}"})
+        try:
+            store.delete(provider_id)
+        except ValueError as exc:
+            return self._send_json(404, {"error": str(exc)})
+        return self._send_json(200, {"ok": True, "provider": provider_id})
+
     # -- create a review --------------------------------------------------
 
     def _serve_create_run(self):
@@ -316,10 +413,20 @@ class _Handler(BaseHTTPRequestHandler):
                "merge_sha": "<merge SHA or pasted merge line>",
                "base_sha": "...", "head_sha": "...",
                "repo": "...", "provider": "...", "model": "...",
-               "require_approval": true} (approval defaults to on).
+               "require_approval": true,
+               "key": "<inline key for this run>", "key_env_var": "..."}
+        (approval defaults to on).
         The runner writes report.json / review.json / run.json into the
         run's own registry directory (no output-dir sharing). Errors
         are 400 with a Chinese message the form can show verbatim.
+
+        Unknown providers pass through to the runner, as before. When
+        provider is a registered custom model, "key"/"key_env_var"
+        (inline, per-run) refresh the stored key source first; the key
+        is then resolved, a merged models config is written into the
+        run dir, and the spawn command gets --models-config plus the
+        key in the child env only. No key ever appears in the response,
+        the config file, or the command line.
         """
         body = self._read_json_body()
         mode = body.get("mode") or "merge"
@@ -354,6 +461,37 @@ class _Handler(BaseHTTPRequestHandler):
                 merge_sha = None
         except (ValueError, RuntimeError) as exc:
             return self._send_json(400, {"error": str(exc)})
+
+        # Custom model: resolve the key and build the merged config
+        # (base models.json + this one provider, apiKey as $VAR only).
+        # This happens before the run is registered, so a key error
+        # fails fast with 400 and leaves no stray "starting" run.
+        # Unknown providers pass through unchanged, exactly as before
+        # (the runner fails later with a clear error).
+        merged_config = None
+        models_env_extra = None
+        custom = self.server.custom_models.get(provider)
+        if custom is not None:
+            if model not in custom["models"]:
+                return self._send_json(400, {"error": (
+                    f"自定义 provider {provider} 下没有模型 {model}，"
+                    "请在模型管理里删除后重新添加")})
+            try:
+                inline_key = body.get("key")
+                inline_env = body.get("key_env_var")
+                if isinstance(inline_key, str) and inline_key.strip():
+                    self.server.custom_models.set_key(provider, inline_key)
+                elif isinstance(inline_env, str) and inline_env.strip():
+                    self.server.custom_models.set_key_env_var(
+                        provider, inline_env)
+                _env_var, models_env_extra, _source = \
+                    self.server.custom_models.resolve_key(provider)
+                base_config = custom_mod.load_base_config()
+                merged_config = self.server.custom_models.merged_config(
+                    base_config, provider)
+            except (ValueError, RuntimeError) as exc:
+                return self._send_json(400, {"error": str(exc)})
+
         repo = Path(str(repo_raw)).expanduser()
         run_id = secrets.token_hex(8)
         run_dir = self._registry.run_dir(run_id)
@@ -371,11 +509,18 @@ class _Handler(BaseHTTPRequestHandler):
                 "--output-dir", str(run_dir),
                 "--runs-dir", str(self._registry.runs_root),
                 "--run-id", run_id]
+        if merged_config is not None:
+            # Custom model: the merged config lives in the run dir
+            # (temporary, never in the repo); apiKey is a $VAR ref only.
+            models_path = run_dir / "models.json"
+            runtime.write_json(models_path, merged_config)
+            argv += ["--models-config", str(models_path)]
         if require_approval:
             argv.append("--require-approval")
         try:
             proc, log_fh = self.server.spawn_review(
-                argv, _REPO_ROOT, run_dir / "runner.log")
+                argv, _REPO_ROOT, run_dir / "runner.log",
+                env_extra=models_env_extra)
         except Exception as exc:  # noqa: BLE001 - spawn failure must surface
             self._registry.set_status(run_id, "failed",
                                       error=f"启动评审进程失败：{exc}")
