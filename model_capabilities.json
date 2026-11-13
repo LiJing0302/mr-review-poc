@@ -1,0 +1,7 @@
+{
+  "dashscope": {
+    "qwen3.8-flash": {"thinking_control": "chat_completions_enable_thinking"},
+    "qwen3.7-plus": {"thinking_control": "chat_completions_enable_thinking"},
+    "qwen3.6-plus": {"thinking_control": "chat_completions_enable_thinking"}
+  }
+}

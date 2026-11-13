@@ -13,13 +13,13 @@ ROOT = Path(__file__).resolve().parent
 CASES = ROOT / 'tests/fixtures/mr_5174_review_cases.json'
 
 
-def summarize(run, annotations=None):
-    fixture=json.loads(CASES.read_text())
+def summarize(run, annotations=None, reference=CASES):
+    fixture=json.loads(Path(reference).read_text())
     run=Path(run)
     meta=json.loads((run/'metadata.json').read_text())
     diff=(run/'mr.diff').read_bytes()
     if meta.get('head_sha') != fixture['head'] or meta.get('base_sha') != fixture['base'] or hashlib.sha256(diff).hexdigest() != fixture['diff_sha256']:
-        raise ValueError('run does not match the fixed MR 5174 snapshot and diff')
+        raise ValueError('run does not match the selected fixed snapshot and diff')
     report=json.loads((run/'review.json').read_text())
     progress=json.loads((run/'exploration-progress.json').read_text())
     state=json.loads((run/'state.json').read_text())
@@ -54,9 +54,10 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run',type=Path)
     parser.add_argument('--annotations',type=Path)
+    parser.add_argument('--reference',type=Path,default=CASES,help='fixed-snapshot case fixture')
     args=parser.parse_args()
     annotations=json.loads(args.annotations.read_text()) if args.annotations else None
-    print(json.dumps(summarize(args.run,annotations),ensure_ascii=False,indent=2))
+    print(json.dumps(summarize(args.run,annotations,args.reference),ensure_ascii=False,indent=2))
 
 
 if __name__=='__main__':main()

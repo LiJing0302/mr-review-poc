@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 from runtime import write_json, supports_thinking_switch
 import agent_catalog
 import planner_input
+import review_budget
 
 RUNS = ROOT / 'runs'
 DASH_HOME = RUNS / 'dashboard'
@@ -178,9 +179,11 @@ def run_worker(ident, key, resume=False, restart_verification=False):
                 raise ValueError('本地缺少固定提交 ' + sha[:12] + '；请先获取对应 Git 对象')
         cmd=[sys.executable,str(ROOT/'review.py'),'--repo',request['repo'],'--input',str(folder/'input.json'),
              '--provider',request['provider'],'--model',request['model'],'--agent-dir',str(ROOT/'config'),'--output-dir',str(out)]
+        if request.get('review_mode')=='single_agent':cmd.extend(['--review-mode','single_agent'])
         if request.get('graph_backend','codegraph')!='codegraph':cmd.extend(['--graph-backend',request['graph_backend']])
         if (folder/'agent-catalog.json').exists():cmd.extend(['--agent-catalog-file',str(folder/'agent-catalog.json'),'--exploration-concurrency',str(request.get('exploration_concurrency',3))])
         cmd.extend(['--exploration-timeout',str(request.get('exploration_timeout',900)),'--aggregate-exploration-timeout',str(request.get('aggregate_exploration_timeout',900)),'--exploration-warning-ratio',str(request.get('exploration_warning_ratio',0.8))])
+        if request.get('shadow_budget'):cmd.extend(['--shadow-budget',json.dumps(request['shadow_budget'],ensure_ascii=False)])
         if request.get('thinking_enabled'):cmd.extend(['--thinking-mode','on'])
         if request['require_codegraph']:cmd.append('--require-codegraph')
         if request['skip_verification']:cmd.append('--skip-verification')
@@ -231,6 +234,8 @@ def start_job(data, resume_id=None, restart_verification=False):
         thinking_enabled=data.get('thinking_enabled',False)
         if not isinstance(thinking_enabled,bool):raise ValueError('思考模式开关格式无效')
         if thinking_enabled and not supports_thinking_switch(provider,model):raise ValueError('当前模型不支持已验证的思考模式开关')
+        review_mode=data.get('review_mode','multi_agent')
+        if review_mode not in ('single_agent','multi_agent'):raise ValueError('请选择有效的评审模式')
         graph_backend=data.get('graph_backend','codegraph')
         if graph_backend not in ('codegraph','codebase_memory'):raise ValueError('请选择有效的代码分析方案')
         if graph_backend=='codebase_memory' and data.get('require_codegraph'):raise ValueError('Codebase Memory 不能与要求 CodeGraph 同时使用')
@@ -242,11 +247,12 @@ def start_job(data, resume_id=None, restart_verification=False):
         if isinstance(aggregate_timeout,bool) or not isinstance(aggregate_timeout,(int,float)) or not 60<=aggregate_timeout<=7200:raise ValueError('聚合探索任务时间上限须为 60 到 7200 秒')
         warning=data.get('exploration_warning_ratio',0.8)
         if isinstance(warning,bool) or not isinstance(warning,(int,float)) or not 0.1<=warning<1:raise ValueError('提醒比例必须在 10% 至 99% 之间')
+        shadow_budget=review_budget.validate_config(data.get('shadow_budget',{}))
         catalog=agent_catalog.snapshot(repo)
         ident=uuid.uuid4().hex[:16];folder=JOBS/ident;folder.mkdir(mode=0o700,parents=True)
-        request={'mr':mr,'repo':repo,'iid':iid,'provider':provider,'model':model,'protocol_version':'review-3-multi-agent',
+        request={'mr':mr,'repo':repo,'iid':iid,'provider':provider,'model':model,'protocol_version':'review-4-single-agent' if review_mode=='single_agent' else 'review-3-multi-agent','review_mode':review_mode,
                  'graph_backend':graph_backend,'fetch_missing':bool(data.get('fetch_missing')),'require_codegraph':bool(data.get('require_codegraph')),
-                 'skip_verification':True,'thinking_enabled':thinking_enabled,'exploration_concurrency':concurrency,'exploration_timeout':timeout,'aggregate_exploration_timeout':aggregate_timeout,'exploration_warning_ratio':warning,'created_at':now()}
+                 'skip_verification':True,'thinking_enabled':thinking_enabled,'exploration_concurrency':concurrency,'exploration_timeout':timeout,'aggregate_exploration_timeout':aggregate_timeout,'exploration_warning_ratio':warning,'shadow_budget':shadow_budget,'created_at':now()}
         write_json(folder/'request.json',request);write_json(folder/'input.json',mr);write_json(folder/'agent-catalog.json',catalog)
     with LOCK:
         if ident in ACTIVE: raise ValueError('任务正在运行')
@@ -328,6 +334,35 @@ def agent_detail(run, name):
             'observed_tool_output_bytes':tool_output_bytes}
 
 
+def single_agent_trace(path):
+    """Read every recorded tool call in event order; incomplete lines may be in flight."""
+    if not path.is_file():return None
+    calls=[]; pending={};turn=0;invalid=0
+    with path.open() as events:
+        for line in events:
+            try:event=json.loads(line)
+            except ValueError:
+                invalid+=1
+                continue
+            if not isinstance(event,dict):continue
+            kind=event.get('type')
+            if kind=='turn_start':turn+=1
+            elif kind=='tool_execution_start':
+                item={'sequence':len(calls)+1,'turn':turn or None,'id':event.get('toolCallId'),'tool':event.get('toolName'),'arguments':event.get('args'),'status':'未观察到结束事件','result':None}
+                if event.get('timestamp') is not None:item['started_at']=event['timestamp']
+                calls.append(item)
+                if item['id'] is not None:pending[item['id']]=item
+            elif kind=='tool_execution_end':
+                item=pending.pop(event.get('toolCallId'),None)
+                if item is None:
+                    item={'sequence':len(calls)+1,'turn':turn or None,'id':event.get('toolCallId'),'tool':event.get('toolName'),'arguments':None,'start_missing':True}
+                    calls.append(item)
+                item['status']='失败' if event.get('isError') else '成功'
+                item['result']=event.get('result')
+                if event.get('timestamp') is not None:item['ended_at']=event['timestamp']
+    return {'calls':calls,'count':len(calls),'model_turns_observed':turn,'unparsed_lines':invalid,'notice':'按事件记录展示完整调用顺序和模型实际收到的结果；未记录时间戳时无法计算单次耗时。未完成或截断的事件无法证明调用结果。'}
+
+
 def details(ident):
     if ident.startswith('d-'):
         folder=job_dir(ident[2:]);run=MANAGED/ident[2:];job=read(folder/'job.json',{});request=read(folder/'request.json',{})
@@ -339,20 +374,27 @@ def details(ident):
         if not run.is_dir() or run.parent!=RUNS:raise ValueError('运行记录不存在')
     else:raise ValueError('运行 ID 无效')
     meta=read(run/'metadata.json',{});state=read(run/'state.json',{});stats=read(run/'run.json',{});report=read(run/'review.json',{})
+    single=(meta.get('review_mode')=='single_agent' or meta.get('protocol_version')=='review-4-single-agent' or request.get('review_mode')=='single_agent' or request.get('protocol_version')=='review-4-single-agent')
     verified=read(run/'verification/verified-review.json',{})
     stage_data={}
     for name in STAGES:
         entry={'state':state.get('stages',{}).get(name,{}),'artifacts':{}}
         for file in ({'snapshots':['metadata.json'],'codegraph':['index.json'],
-                      'head-exploration':['head-exploration.phase.json','exploration-progress.json'], 'scope-audit':['scope-audit.phase.json'],
+                      'head-exploration':['head-exploration.phase.json','exploration-progress.json','exploration-incomplete.json','diff-coverage.json','review-preflight.json','budget-observation.json'], 'scope-audit':['scope-audit.phase.json'],
                       'verification':['verification/verification-progress.json','verification/verified-review.json']}.get(name,[])):
             value=read(run/file)
             if value is not None:entry['artifacts'][file]=value
-        if name=='head-exploration' and meta.get('agent_catalog',{}).get('role_instructions'):
+        if name=='head-exploration' and not single and meta.get('agent_catalog',{}).get('role_instructions'):
             entry['artifacts']['agent-instructions.json']=meta['agent_catalog']['role_instructions']
+        if name=='head-exploration' and single:
+            prompt=run/'single-review.prompt.txt'; system=run/'single-review.system.txt'
+            if prompt.is_file():
+                entry['artifacts']['single-agent-prompt.json']={'system_prompt':system.read_text() if system.is_file() else None,'user_prompt':prompt.read_text(),'notice':'展示本次保存的实际输入；system_prompt 为空表示该历史运行未单独保存系统指令。'}
+            trace=single_agent_trace(run/'single-review.events.jsonl')
+            if trace is not None:entry['artifacts']['single-agent-tool-trace.json']=trace
         if name=='head-exploration':
             catalog=meta.get('agent_catalog') or (read(folder/'agent-catalog.json',{}) if folder else {})
-            if isinstance(catalog,dict) and isinstance(catalog.get('directions'),list):entry['agent_catalog']=catalog
+            if not single and isinstance(catalog,dict) and isinstance(catalog.get('directions'),list):entry['agent_catalog']=catalog
             shared=read(run/'shared-evidence.json')
             if isinstance(shared,dict):entry['artifacts']['shared-evidence.json']=shared
             progress=entry['artifacts'].get('exploration-progress.json')
@@ -374,7 +416,7 @@ def details(ident):
                                  'tasks':[agent_detail(run,f'agent-task-{i+1:04d}') for i in range(len(tasks))]}
         if name in ('head-exploration','scope-audit','verification'):
             candidates=(sorted((run/'verification').glob('*.events.jsonl'), key=lambda x:x.stat().st_mtime)
-                        if name=='verification' else sorted(run.glob(name+'.attempt-*.events.jsonl')))
+                        if name=='verification' else sorted([*run.glob(name+'.attempt-*.events.jsonl'),*(run.glob('single-review.events.jsonl') if name=='head-exploration' else [])]))
             if candidates:entry['events_tail']=tail(candidates[-1],24000)
         stage_data[name]=entry
     return {'id':ident,'job':job,'request':request,'metadata':meta,'state':state,'summary':stats,

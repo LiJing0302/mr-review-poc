@@ -28,6 +28,31 @@ def outcome(i,status='needs_validation'):
 
 
 class ClueAggregationTest(unittest.TestCase):
+    def test_multiple_risks_for_same_clue_are_not_discarded(self):
+        t=task(1);first=risk(1);second={**risk(1),'id':'R-other','question':'independent impact'}
+        old={**risk(1),'id':'R-old','change_relation':'preexisting_unaffected'}
+        worker=report([first,second,old],outcomes=[outcome(1)])
+        risks,excluded,manual,clues=clue_aggregation.aggregate([('worker',t,worker)],[t],{}, {'T1':['E1']})
+        self.assertEqual({r['id'] for r in risks},{'R1','R-other'})
+        self.assertEqual([r['id'] for r in excluded],['R-old'])
+        self.assertEqual(clues[0]['status'],'needs_validation');self.assertFalse(manual)
+
+    def test_same_risk_id_with_different_claims_requires_human_review(self):
+        t=task(1);one=risk(1);two={**risk(1),'question':'different condition'}
+        worker=report([one,two],outcomes=[outcome(1)])
+        risks,excluded,manual,clues=clue_aggregation.aggregate([('worker',t,worker)],[t],{}, {'T1':['E1']})
+        self.assertEqual(len(risks),2);self.assertFalse(excluded)
+        self.assertTrue(any(x.get('risk_id')=='R1' for x in manual))
+        self.assertEqual(clues[0]['status'],'uncompleted')
+
+    def test_recorded_conflict_does_not_promote_or_close_clue(self):
+        t=task(1); worker=report(outcomes=[outcome(1,'ruled_out')],status='ruled_out')
+        worker['recorded_protocol_warnings']=['unmet stop conditions must be recorded as limited']
+        risks,excluded,manual,clues=clue_aggregation.aggregate([('worker',t,worker)],[t],{}, {'T1':['E1']})
+        self.assertEqual(clues[0]['status'],'uncompleted')
+        self.assertTrue(risks);self.assertFalse(excluded)
+        self.assertTrue(any('矛盾' in item['reason'] for item in manual))
+
     def test_needs_validation_candidate_conflict_is_not_promoted_or_lost(self):
         t=task(1); finding={'clue_ids':['C1'],'title':'bug','what_changed':'code',
                             'trigger':'condition','adverse_impact':'effect','task_id':'T1','sources':[]}
@@ -85,7 +110,9 @@ class ClueAggregationTest(unittest.TestCase):
             delivered[t['id']]=res['evidence_ids'];reports.append((f'worker{i}',t,worker))
         risks,excluded,manual,clues=clue_aggregation.aggregate(reports,tasks,{},delivered)
         self.assertEqual([c['status'] for c in clues],['ruled_out','needs_validation','needs_validation'])
-        self.assertEqual([r['clue_ids'] for r in risks],[['C2'],['C3']]);self.assertEqual(excluded[0]['id'],'C1');self.assertFalse(manual)
+        # Planner and worker used different risk IDs; preserve both rather
+        # than silently dropping one based on a shared clue.
+        self.assertEqual([r['clue_ids'] for r in risks],[['C2'],['C2'],['C3'],['C3']]);self.assertEqual(excluded[0]['id'],'C1');self.assertFalse(manual)
         self.assertEqual(json.loads((root/'exploration-progress.json').read_text()),original)
 
     def test_two_clues_per_task_independent_and_no_implicit_closure(self):

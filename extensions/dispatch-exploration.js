@@ -7,29 +7,18 @@ export default function dispatchExploration(pi) {
     ? appendFile(process.env.MR_PLANNER_TIMING, JSON.stringify({type, at:Date.now(), ...extra})+'\n', {mode:0o600})
     : undefined;
   let stream = {events:0, toolDeltas:0, legacyFunctionDeltas:0, finishToolCalls:0};
-  let enforced = false;
   pi.on('before_provider_request', async event => {
     stream = {events:0, toolDeltas:0, legacyFunctionDeltas:0, finishToolCalls:0};
     const payload = event.payload || {};
     const tools = Array.isArray(payload.tools) ? payload.tools : [];
-    const isChat = Array.isArray(payload.messages) &&
-      tools.some(tool => tool.type === 'function' && tool.function?.name === 'dispatch_exploration');
-    const isResponses = Array.isArray(payload.input) &&
-      tools.some(tool => tool.type === 'function' && tool.name === 'dispatch_exploration');
-    const canEnforce = process.env.MR_DISPATCH_REQUIRED_ONCE === '1' && !enforced &&
-      (isChat || isResponses);
-    let next;
-    if (canEnforce) {
-      enforced = true;
-      next = {...payload, tool_choice:isChat
-        ? {type:'function',function:{name:'dispatch_exploration'}}
-        : {type:'function',name:'dispatch_exploration'}};
-    }
-    await timing('request_start', {tools:tools.length, forcedDispatch:!!next,
+    await timing('request_start', {tools:tools.length, forcedDispatch:false,
       hasResponseFormat:!!(payload.response_format || payload.text?.format)});
-    return next;
   });
   pi.on('after_provider_response', () => timing('response_headers'));
+  pi.on('tool_execution_end', event => {
+    if (!event.parentToolCallId) return timing('tool_end', {
+      output_bytes:Buffer.byteLength(JSON.stringify(event.result || {}),'utf8')});
+  });
   // Record counts only, not provider payloads, text, arguments or credentials.
   pi.on('provider_stream_event', event => {
     stream.events++;
@@ -43,6 +32,26 @@ export default function dispatchExploration(pi) {
         (data.type === 'response.output_item.added' && data.item?.type === 'function_call'))) stream.toolDeltas++;
   });
   pi.on('turn_end', () => timing('turn_end', {providerStream:{...stream}}));
+  pi.registerTool({
+    name:'record_diff_assessment', label:'记录受限变更块',
+    description:'仅用于记录明确无法审查的变更块及原因；禁止为已读取变更块生成逐条审查台账。',
+    parameters:Type.Object({hunk_id:Type.String(),status:Type.Literal('limited'),reason:Type.String({minLength:1})},{additionalProperties:false}),
+    async execute(_id,params,signal){
+      const endpoint=new URL(process.env.MR_DISPATCH_ENDPOINT); endpoint.pathname='/assessment';
+      const response=await fetch(endpoint,{method:'POST',signal,headers:{'content-type':'application/json','authorization':`Bearer ${process.env.MR_DISPATCH_TOKEN}`},body:JSON.stringify(params)});
+      return {content:[{type:'text',text:await response.text()}],details:{success:response.ok},isError:!response.ok};
+    },
+  });
+  pi.registerTool({
+    name:'record_diff_assessments', label:'批量记录变更块状态',
+    description:'可选地批量记录已经审查的变更块或受限范围；不要求为每个 hunk 创建回执，读取不等于审查。',
+    parameters:Type.Object({assessments:Type.Array(Type.Object({hunk_id:Type.String(),status:Type.Union([Type.Literal('assessed'),Type.Literal('limited')]),reason:Type.String({minLength:1})},{additionalProperties:false}),{minItems:1,maxItems:100})},{additionalProperties:false}),
+    async execute(_id,params,signal){
+      const endpoint=new URL(process.env.MR_DISPATCH_ENDPOINT); endpoint.pathname='/assessments';
+      const response=await fetch(endpoint,{method:'POST',signal,headers:{'content-type':'application/json','authorization':`Bearer ${process.env.MR_DISPATCH_TOKEN}`},body:JSON.stringify(params)});
+      return {content:[{type:'text',text:await response.text()}],details:{success:response.ok},isError:!response.ok};
+    },
+  });
   pi.registerTool({
     name: 'read_review_diff',
     label: '读取固定 diff 页面',
@@ -63,6 +72,7 @@ export default function dispatchExploration(pi) {
     description: '发现需要跨出 MR diff 核查的具体线索时，立即提交一个探索任务；返回后继续审查 diff。',
     parameters: Type.Object({
       id: Type.String(), direction_id: Type.String(), change_file: Type.String(), parent_task_id:Type.Optional(Type.String()),
+      priority: Type.Optional(Type.String({enum:['high','normal','low'],description:'可选排队优先级；缺省为 normal，不限制任务总数。'})),
       change_location: Type.String(), change_fact: Type.String(), potential_impact: Type.String(),
       question: Type.String(), evidence: Type.String(), scope:Type.String(), stop_condition: Type.String(),
       clues: Type.Array(Type.Object({id:Type.String(), known_fact:Type.String(), hypothesis:Type.String(),

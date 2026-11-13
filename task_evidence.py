@@ -4,6 +4,7 @@ This is a tool boundary, not an operating-system sandbox. It never runs model
 supplied commands. Cached evidence is activity, not proof of review coverage.
 """
 import collections
+import copy
 import json
 import pathlib
 import re
@@ -13,7 +14,7 @@ import time
 import ast
 import shlex
 
-from runtime import digest, run_process, write_json
+from runtime import decode_object, digest, run_process, write_json
 
 
 class EvidenceStore:
@@ -62,7 +63,7 @@ class EvidenceStore:
     def _persist(self):
         write_json(self.out/'shared-evidence.json', {
             'snapshot': self.head, 'metrics': dict(self.metrics),
-            'tasks': {k: {x: v[x] for x in ('task', 'status', 'resolution', 'delivered', 'pending_clues', 'appended_ids')}
+            'tasks': {k: {x: v[x] for x in ('task', 'status', 'resolution', 'report', 'delivered', 'pending_clues', 'appended_ids', 'records', 'record_attempts')}
                       for k, v in self.tasks.items()},
             'evidence': [{k: v.get(k) for k in ('id', 'kind', 'file', 'start_line', 'end_line', 'query')}
                          for v in self.entries.values()]})
@@ -70,8 +71,17 @@ class EvidenceStore:
     def register(self, task):
         with self.lock:
             self.tasks[task['id']] = {'task': task, 'status': 'active', 'resolution': None,
-                'allowed': {task['change_file']}, 'delivered': [], 'report': None, 'pending_clues': [], 'appended_ids': []}
+                'allowed': {task['change_file']}, 'delivered': [], 'report': None, 'pending_clues': [], 'appended_ids': [], 'records': {}, 'record_attempts': []}
             self._persist()
+
+    def mark_failed(self, task_id):
+        """Close only active tasks; a late failure cannot overwrite a finish."""
+        with self.lock:
+            task = self.tasks[task_id]
+            if task['status'] != 'active': return False
+            task['status'] = 'failed'
+            self._persist()
+            return True
 
     def _path(self, name):
         if not isinstance(name, str) or name not in self.tracked:
@@ -281,16 +291,87 @@ class EvidenceStore:
                 task['allowed'].update(files[:30])
                 self.metrics['direct_tool_results'] += 1
                 return self._deliver(task_id,e)
+            if action == 'record':
+                from exploration_protocol import schema
+                kind, key, raw_item = request.get('kind'), request.get('key'), request.get('item')
+                item = raw_item
+                errors = []
+                if isinstance(raw_item, str):
+                    try: item = decode_object(raw_item)
+                    except (ValueError, TypeError) as exc: errors.append('item must be a valid JSON object: ' + str(exc))
+                fields = {'finding': 'findings', 'clue_result': 'clue_results',
+                          'risk': 'unconfirmed_risks', 'question': 'questions'}
+                if kind not in (*fields, 'limitation') or not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', key):
+                    raise ValueError('invalid record kind or idempotency key')
+                if not isinstance(item, dict): errors.append('item must be an object')
+                elif kind == 'limitation':
+                    if not isinstance(item.get('text'), str) or not item['text'].strip(): errors.append('limitation requires text')
+                elif kind in ('finding', 'question'):
+                    spec = copy.deepcopy(schema(True)['properties'][fields[kind]]['items'])
+                    spec['additionalProperties'] = True
+                    errors.extend(validator.schema_errors(item, spec))
+                elif kind == 'clue_result':
+                    if not isinstance(item.get('clue_id'), str) or item['clue_id'] not in {c.get('id') for c in task['task'].get('clues', [])}:
+                        errors.append('unknown clue_id')
+                    if item.get('status') not in ('ruled_out', 'needs_validation', 'found_candidate') or not isinstance(item.get('conclusion'), str) or not item['conclusion'].strip():
+                        errors.append('invalid clue status or conclusion')
+                    if not isinstance(item.get('unmet_conditions'), list): errors.append('missing unmet_conditions')
+                else:
+                    if any(not isinstance(item.get(k), str) or not item[k].strip() for k in ('id','file','question','what_would_close_it','change_relation','change_basis','scope')):
+                        errors.append('risk requires attribution and scope')
+                if isinstance(item, dict):
+                    refs = item.get('evidence_ids', [])
+                    if not isinstance(refs, list) or any(not isinstance(x, str) or x not in task['delivered'] for x in refs): errors.append('unknown or undelivered evidence IDs')
+                    clues = item.get('clue_ids', [])
+                    known = {c.get('id') for c in task['task'].get('clues', [])}
+                    if not isinstance(clues, list) or any(x not in known for x in clues): errors.append('unknown clue IDs')
+                    if kind == 'finding' and clues == [] and not (isinstance(item.get('new_issue_reason'), str) and item['new_issue_reason'].strip()):
+                        errors.append('finding requires task clue_ids or new_issue_reason for a separate new issue')
+                ident = kind + ':' + key
+                old = task['records'].get(ident)
+                expected=request.get('previous_digest')
+                revising=bool(old and old['item'] != item and isinstance(expected,str) and expected==digest(old['item']))
+                if old and old['item'] != item and not revising: errors.append('idempotency key already used with different content; provide previous_digest to revise')
+                task['record_attempts'].append({'kind': kind, 'key': key, 'item': copy.deepcopy(raw_item), 'normalized_item': copy.deepcopy(item) if item is not raw_item else None, 'errors': errors,
+                                                'previous_digest':expected})
+                if not errors and (not old or revising):
+                    task['records'][ident] = {'id': ident, 'kind': kind, 'item': copy.deepcopy(item),
+                        'task_id': task_id, 'snapshot': self.head, 'at': time.time(), 'digest':digest(item),
+                        'revision':old.get('revision',1)+1 if revising else 1}
+                self._persist()
+                return {'accepted': not errors, 'id': ident, 'errors': errors,
+                        'digest':task['records'][ident]['digest'] if not errors else None,
+                        'replayed': bool(old and not errors and not revising), 'revised':revising and not errors}
+            if action == 'finish_records':
+                from exploration_protocol import worker_errors, RECORD_CONSISTENCY_WARNINGS
+                raw_resolution = request.get('resolution')
+                resolution = raw_resolution
+                if isinstance(raw_resolution, str):
+                    try: resolution = decode_object(raw_resolution)
+                    except (ValueError, TypeError): pass  # validator reports the invalid object
+                task['record_attempts'].append({'kind':'finish_records', 'resolution':copy.deepcopy(raw_resolution)})
+                self._persist()
+                report = {'summary': request.get('summary'), 'findings': [], 'expansion_trace': [],
+                          'unconfirmed_risks': [], 'questions': [], 'clue_results': [], 'resolution': resolution}
+                fields = {'finding':'findings', 'risk':'unconfirmed_risks', 'question':'questions', 'clue_result':'clue_results'}
+                for record in task['records'].values():
+                    if record['kind'] in fields: report[fields[record['kind']]].append(copy.deepcopy(record['item']))
+                report['recorded_limitations'] = [copy.deepcopy(record['item']) for record in task['records'].values()
+                                                  if record['kind'] == 'limitation']
+                provisional=worker_errors(report,task['delivered'],validator,allow_extensions=True)
+                report['recorded_protocol_warnings']=[error for error in provisional if error in RECORD_CONSISTENCY_WARNINGS]
+                # Use the same locked finish path, including pending clue checks.
+                return self.action(task_id, {'action':'finish', 'report':report, 'recorded':True}, validator)
             if action == 'finish':
                 from exploration_protocol import worker_errors
-                report = request.get('report'); errors = worker_errors(report, task['delivered'], validator)
+                report = request.get('report'); errors = worker_errors(report, task['delivered'], validator, allow_extensions=bool(request.get('recorded')))
                 if task['pending_clues']:
                     return {'accepted':False,'errors':['存在尚未领取的新线索，请先调用 check_task_updates'], 'pending_clues':len(task['pending_clues'])}
                 outcomes=report.get('clue_results',[]) if isinstance(report,dict) else []
                 ids=[x.get('clue_id') for x in outcomes if isinstance(x,dict)] if isinstance(outcomes,list) else []
                 if any(ids.count(cid)!=1 for cid in task['appended_ids']): errors.append('追加的每条线索必须恰好有一条独立 clue_results')
                 if errors: return {'accepted': False, 'errors': errors}
-                task.update(status=report['resolution']['status'], resolution=report['resolution'], report=report)
+                task.update(status=report['resolution']['status'], resolution=report['resolution'], report=report, recorded_finish=bool(request.get('recorded')))
                 self._persist(); return {'accepted': True, 'resolution': task['resolution']}
             anchor = request.get('evidence_id')
             if anchor not in task['delivered']: raise ValueError('a delivered evidence_id is required')

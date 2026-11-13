@@ -71,6 +71,8 @@ def aggregate(reports, tasks, results, delivered=None):
         else:
             result=outcomes[0];status=result.get('status');refs=result.get('evidence_ids')
             errors=[]
+            if report.get('recorded_protocol_warnings'):
+                errors.append('任务整体结论存在矛盾，线索状态需人工核对')
             if status not in ('ruled_out','needs_validation','found_candidate'): errors.append('线索状态无效')
             if not isinstance(result.get('conclusion'),str) or not result['conclusion'].strip():errors.append('缺少线索结论')
             if not isinstance(refs,list) or not refs or any(not isinstance(x,str) for x in refs): errors.append('缺少证据 ID')
@@ -102,10 +104,12 @@ def aggregate(reports, tasks, results, delivered=None):
                 manual.append({'task_id':tid,'source_agent':source['agent'],'reason':'；'.join(issues),'raw':copy.deepcopy(raw)})
             else:valid_risks.append(source)
         worker_risks=[x for x in valid_risks if x['agent']!='agent-1']
-        categories={(x['raw']['scope'],x['raw']['change_relation']) for x in worker_risks}
-        if len(categories)>1:
-            clue['status']='uncompleted';clue['reason']='同一线索的子 Agent 风险范围或归属不一致'
-            manual.append({'task_id':tid,'reason':clue['reason'],'raw':copy.deepcopy(worker_risks)})
+        by_risk_id=defaultdict(list)
+        for source in valid_risks:by_risk_id[source['raw']['id']].append(source)
+        for ident,entries in by_risk_id.items():
+            if len(entries)>1 and any(entry['raw']!=entries[0]['raw'] for entry in entries[1:]):
+                clue['status']='uncompleted';clue['reason']='相同风险 ID 的来源内容不一致，需人工核对'
+                manual.append({'task_id':tid,'reason':clue['reason'],'risk_id':ident,'raw':copy.deepcopy(entries)})
         active_worker_risks=[x for x in worker_risks if x['raw']['scope']!='out_of_scope' and x['raw']['change_relation']!='preexisting_unaffected']
         if clue['status'] in ('ruled_out','found_candidate') and active_worker_risks:
             clue['status']='uncompleted';clue['reason']='线索结论与子 Agent 未完成风险需要逐条人工核对'
@@ -115,18 +119,28 @@ def aggregate(reports, tasks, results, delivered=None):
                              'exclusion_reason':'线索已按明确 ID 排除','clue_ids':[cid],
                              'source_task_id':tid,'resolution':copy.deepcopy(clue['outcomes'])})
         elif clue['status'] in ('needs_validation','uncompleted'):
-            # Prefer the worker's explicit scope; an out-of-scope/preexisting item
-            # remains only in trace. No model wording or path is used as a filter.
-            preferred=(worker_risks or valid_risks)
-            if preferred and len(categories)<=1 and (preferred[0]['raw']['scope']=='out_of_scope' or preferred[0]['raw']['change_relation']=='preexisting_unaffected'):
-                excluded.append({**preferred[0]['raw'],'source_task_id':tid,'source_agent':preferred[0]['agent'],'exclusion_reason':'已有或超出范围'})
-            else:
-                base=copy.deepcopy(preferred[0]['raw']) if preferred else {'id':cid,'file':clue['change_file'],
-                    'question':clue['question'],'what_would_close_it':clue['stop_condition'],
-                    'change_relation':'unknown','scope':'technical','change_basis':clue['change_fact'],'task_ids':[tid]}
+            # A single clue may carry several independent risks. Process each
+            # explicitly attributed risk; never select the first and lose the
+            # rest. Only byte-for-byte identical data for the same risk ID is
+            # collapsed, with all reporting agents retained.
+            unique=[]
+            for source in valid_risks:
+                duplicate=next((x for x in unique if x['raw']==source['raw']),None)
+                if duplicate:duplicate['agents'].append(source['agent'])
+                else:unique.append({'raw':copy.deepcopy(source['raw']),'agent':source['agent'],'agents':[source['agent']]})
+            for source in unique:
+                base=source['raw']
                 base.update(clue_ids=[cid],clue_status=clue['status'],source_task_id=tid,
-                            source_agent=preferred[0]['agent'] if preferred else 'agent-1',sources=copy.deepcopy(linked[cid]))
-                risks.append(base)
+                            source_agent=source['agent'],sources=copy.deepcopy(linked[cid]),reporting_agents=source['agents'])
+                if base['scope']=='out_of_scope' or base['change_relation']=='preexisting_unaffected':
+                    excluded.append({**base,'exclusion_reason':'已有或超出范围'})
+                else:risks.append(base)
+            if not unique:
+                risks.append({'id':cid,'file':clue['change_file'],'question':clue['question'],
+                    'what_would_close_it':clue['stop_condition'],'change_relation':'unknown','scope':'technical',
+                    'change_basis':clue['change_fact'],'task_ids':[tid],'clue_ids':[cid],
+                    'clue_status':clue['status'],'source_task_id':tid,'source_agent':'agent-1',
+                    'sources':copy.deepcopy(linked[cid])})
     return risks,excluded,manual,list(clues.values())
 
 

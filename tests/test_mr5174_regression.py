@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import unittest
+import tempfile
 
 import planner_input
 import review_eval
@@ -12,6 +13,21 @@ CASES = ROOT / 'tests/fixtures/mr_5174_review_cases.json'
 
 
 class MR5174Regression(unittest.TestCase):
+    def test_custom_fixed_snapshot_cases_are_not_tied_to_5174(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);run=root/'run';run.mkdir()
+            diff=b'other repository diff'; (run/'mr.diff').write_bytes(diff)
+            fixture={'head':'1'*40,'base':'2'*40,'diff_sha256':hashlib.sha256(diff).hexdigest(),
+                     'cases':[{'id':'custom_case','expected':'manual check'}]}
+            reference=root/'cases.json';reference.write_text(json.dumps(fixture))
+            for name,data in {'metadata.json':{'head_sha':fixture['head'],'base_sha':fixture['base']},
+                              'review.json':{},'exploration-progress.json':{},'state.json':{}}.items():
+                (run/name).write_text(json.dumps(data))
+            result=review_eval.summarize(run,{'custom_case':{'status':'pass','note':'checked'}},reference)
+            self.assertEqual(result['cases'][0]['human_assessment']['status'],'pass')
+            with self.assertRaisesRegex(ValueError,'selected fixed snapshot'):
+                review_eval.summarize(run,reference=CASES)
+
     def test_labels_and_fixed_snapshot(self):
         fixture = json.loads(CASES.read_text())
         self.assertEqual({c['id'] for c in fixture['cases']}, {

@@ -18,6 +18,17 @@ class PlannerInputTests(unittest.TestCase):
         self.assertIn('不要验证视觉效果或业务需求', exploration_protocol.WORKER_SYSTEM)
         self.assertIn('不要仅因需求、业务规则或视觉验收未知', exploration_protocol.prompt_contract(planner=True))
 
+    def test_model_capability_override_is_opt_in_and_changes_signature(self):
+        import runtime
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            (root/'models.json').write_text(json.dumps({'providers':{'vendor':{'baseUrl':'http://localhost','models':[{'id':'model'}]}}}))
+            before=runtime.model_signature(root,'vendor','model')
+            self.assertFalse(runtime.supports_thinking_switch('vendor','model',root))
+            (root/'model-capabilities.json').write_text(json.dumps({'vendor':{'model':{'thinking_control':'chat_completions_enable_thinking'}}}))
+            self.assertTrue(runtime.supports_thinking_switch('vendor','model',root))
+            self.assertNotEqual(before,runtime.model_signature(root,'vendor','model'))
+
     def test_small_diff_is_complete_in_one_page(self):
         text = 'diff --git a/a.ts b/a.ts\n@@ -1 +1 @@\n-old\n+new\n'
         packet = planner_input.prepare(text)
@@ -36,6 +47,41 @@ class PlannerInputTests(unittest.TestCase):
 
     def test_empty_diff_is_explicit(self):
         self.assertEqual(planner_input.prepare('')['pages'][0]['diff'], '')
+
+    def test_unparsed_diff_is_never_an_empty_complete_index(self):
+        for text in ('not a git diff\n', 'unparsed prefix\ndiff --git a/a b/a\n@@ -1 +1 @@\n-a\n+b\n'):
+            packet = planner_input.prepare(text)
+            self.assertTrue(planner_input.coverage(packet, {1})['limitations'])
+        self.assertFalse(planner_input.coverage(planner_input.prepare(''), {1})['limitations'])
+
+    def test_hunk_coverage_does_not_claim_read_pages_were_assessed(self):
+        text=('diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n'
+              '@@ -1 +1 @@\n-old\n+new\n@@ -5 +5 @@\n-old2\n+new2\n'
+              'diff --git a/image.png b/image.png\nBinary files a/image.png and b/image.png differ\n')
+        packet=planner_input.prepare(text, 60)
+        hunks=packet['file_index'][0]['hunks']
+        self.assertEqual(len({h['id'] for h in hunks}),2)
+        cov=planner_input.coverage(packet,{hunks[0]['pages'][0]})
+        self.assertIn(cov['files'][0]['hunks'][0]['status'],('read','limited'))
+        self.assertNotEqual(cov['files'][0]['hunks'][1]['status'],'assessed')
+        self.assertTrue(cov['files'][1]['limitation'])
+        assessments={}
+        with self.assertRaisesRegex(ValueError,'unread'):
+            planner_input.assess_hunk(packet,set(),assessments,hunks[0]['id'],'assessed','reviewed')
+        planner_input.assess_hunk(packet,set(hunks[0]['pages']),assessments,hunks[0]['id'],'assessed','reviewed')
+        self.assertEqual(planner_input.coverage(packet,set(hunks[0]['pages']),assessments)['files'][0]['hunks'][0]['status'],'assessed')
+
+    def test_batch_assessment_is_atomic_and_never_promotes_unread_hunks(self):
+        text='diff --git a/a b/a\n@@ -1 +1 @@\n-a\n+b\n@@ -4 +4 @@\n-x\n+y\n'
+        packet=planner_input.prepare(text, 45)
+        a,b=packet['file_index'][0]['hunks']; saved={}
+        first={'hunk_id':a['id'],'status':'assessed','reason':'checked'}
+        second={'hunk_id':b['id'],'status':'assessed','reason':'checked'}
+        with self.assertRaises(ValueError):
+            planner_input.assess_hunks(packet,set(a['pages']),saved,[first,second])
+        self.assertEqual(saved,{})
+        planner_input.assess_hunks(packet,set(a['pages']+b['pages']),saved,[first,second])
+        self.assertEqual(set(saved),{a['id'],b['id']})
 
     def test_index_cross_page_and_responsibility_refs(self):
         text = ('diff --git a/state.ts b/state.ts\nnew file mode 100644\n'

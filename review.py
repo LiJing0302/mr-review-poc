@@ -4,8 +4,10 @@ import argparse, collections, fcntl, hashlib, json, math, os, pathlib, re, subpr
 from runtime import AmbiguousJSONSource, RunState, decode_object, digest, json_object_source, model_signature, now, run_process, write_json, supports_thinking_switch
 import exploration
 import codebase_memory
+import review_budget
 import agent_catalog
 import multi_exploration
+import single_review
 import verify_review
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -74,7 +76,7 @@ PROTOCOL_VERSION = 'review-3-multi-agent'
 
 
 def implementation_signature():
-    names=('review.py','clue_aggregation.py','risk_aggregation.py','multi_exploration.py','planner_input.py','task_evidence.py','exploration_protocol.py','extensions/task-exploration.js','extensions/dispatch-exploration.js','extensions/thinking-mode.js','agent_catalog.py','verify_review.py','claim_review.py','runtime.py','exploration.py','skills/mr-review/SKILL.md','extensions/verification-structured.js','extensions/verification-schema.json','extensions/exploration-structured.js','extensions/exploration-schema.json','extensions/review-search-bounds.js','extensions/exploration-tool-output.js','extensions/codebase-memory.js','codebase_memory.py','skills/mr-review-cbm/SKILL.md','package-lock.json')
+    names=('review.py','single_review.py','extensions/single-review-bounds.js','review_preflight.py','review_budget.py','task_scheduler.py','extensions/budget-observer.js','clue_aggregation.py','risk_aggregation.py','multi_exploration.py','planner_input.py','task_evidence.py','exploration_protocol.py','extensions/task-exploration.js','extensions/dispatch-exploration.js','extensions/thinking-mode.js','agent_catalog.py','verify_review.py','claim_review.py','runtime.py','exploration.py','skills/mr-review/SKILL.md','extensions/verification-structured.js','extensions/verification-schema.json','extensions/exploration-structured.js','extensions/exploration-schema.json','extensions/review-search-bounds.js','extensions/exploration-tool-output.js','extensions/codebase-memory.js','codebase_memory.py','skills/mr-review-cbm/SKILL.md','package-lock.json')
     return digest({name:(ROOT/name).read_text() for name in names})
 
 
@@ -284,9 +286,11 @@ def format_exploration(source,out,stem,cwd,args,env,registry=None,planner=False,
         require_properties(schema)
     schema_path=out/(stem+'.format.schema.json');write_json(schema_path,schema)
     cmd=[BIN/'node',PI,'--offline','--no-session','--no-extensions','--no-skills','--no-context-files','--system-prompt','你是无工具的格式转换器，只保留原文并按字段类型输出。','--extension',EXPLORATION_STRUCTURED,'--extension',ROOT/'extensions/thinking-mode.js','--provider',args.provider,'--model',args.model,'--no-tools','--mode','json','-p',prompt]
+    if env.get('MR_BUDGET_ENDPOINT'):
+        cmd[cmd.index('--provider'):cmd.index('--provider')]=['--extension',ROOT/'extensions/budget-observer.js']
     with (out/(stem+'.format.events.jsonl')).open('w') as events,(out/(stem+'.format.stderr.log')).open('w') as err:
         try:
-            proc=run_process(cmd,cwd=cwd,env={**env,'MR_REVIEW_TOOL_ARCHIVE':str(out/'tool-results'/stem),'MR_EXPLORATION_SCHEMA':str(schema_path)},stdin=subprocess.DEVNULL,stdout=events,stderr=err,text=True,timeout=args.exploration_timeout,registry=registry)
+            proc=run_process(cmd,cwd=cwd,env={**env,'MR_BUDGET_PHASE':'format','MR_REVIEW_TOOL_ARCHIVE':str(out/'tool-results'/stem),'MR_EXPLORATION_SCHEMA':str(schema_path)},stdin=subprocess.DEVNULL,stdout=events,stderr=err,text=True,timeout=args.exploration_timeout,registry=registry)
             exit_code=proc.returncode
         except subprocess.TimeoutExpired: exit_code=124; errors.append('formatting timed out')
         except OSError as exc: exit_code=127; errors.append('formatter could not start: '+str(exc))
@@ -632,6 +636,7 @@ def cleanup_run(folder):
 
 
 def pipeline(args):
+    if not hasattr(args,'review_mode'): args.review_mode='multi_agent'
     data=verify_review.read_json(args.input)
     for key in ('url','source_branch','target_branch','base_sha','head_sha','title','description'):
         if not isinstance(data.get(key),str) or (not data[key].strip() and key!='description'): raise ValueError('Missing required metadata: '+key)
@@ -660,12 +665,13 @@ def pipeline(args):
     if roles!=agent_catalog.role_snapshot(custom,supplements): raise ValueError('Agent 指令快照无效')
     catalog['role_instructions']=roles
     if 'agent_documents' in catalog: agent_catalog.validate_document_snapshot(catalog['agent_documents'],catalog['directions'])
-    thinking_supported=supports_thinking_switch(args.provider,args.model)
+    thinking_supported=supports_thinking_switch(args.provider,args.model,agent_dir)
     if args.thinking_mode == 'on' and not thinking_supported: raise ValueError('当前模型不支持已验证的思考模式开关')
     thinking_mode=args.thinking_mode if thinking_supported else 'provider_default'
     config_hash=model_signature(agent_dir,args.provider,args.model);code_hash=implementation_signature()
     backend_hash=codebase_memory.binary_signature() if args.graph_backend=='codebase_memory' else None
-    request_hash=digest({'mr':data,'repo':str(repo),'provider':args.provider,'model':args.model,
+    shadow_budget=review_budget.validate_config(json.loads(getattr(args,'shadow_budget','{}')))
+    request_hash=digest({'review_mode':args.review_mode,'mr':data,'repo':str(repo),'provider':args.provider,'model':args.model,'shadow_budget':shadow_budget,
                          'model_configuration':config_hash,'implementation':code_hash,
                          'require_codegraph':args.require_codegraph,'verification_mode':'disabled','thinking_mode':thinking_mode,
                          'graph_backend':args.graph_backend,'graph_backend_binary_sha256':backend_hash,'agent_catalog':catalog,'exploration_concurrency':args.exploration_concurrency,'exploration_timeout':args.exploration_timeout,'aggregate_exploration_timeout':args.aggregate_exploration_timeout,'exploration_warning_ratio':args.exploration_warning_ratio})
@@ -679,12 +685,12 @@ def pipeline(args):
         merge_wt=repo.parent/(wt.name+'-merge') if baselines['merge_status']=='clean' and target!=baselines['diff_base_sha'] else None
         cfg=verify_review.read_json(agent_dir/'models.json')['providers'][args.provider]
         model_config=next(x for x in cfg['models'] if x['id']==args.model)
-        meta={**data,'schema_version':2,'protocol_version':PROTOCOL_VERSION,'run_id':run_id,'created_at':now(),'repo':str(repo),
+        meta={**data,'schema_version':2,'protocol_version':PROTOCOL_VERSION if args.review_mode=='multi_agent' else 'review-4-single-agent','review_mode':args.review_mode,'run_id':run_id,'created_at':now(),'repo':str(repo),
               'base_sha':target,'head_sha':head,'baselines':baselines,'provider':args.provider,'model':args.model,
               'model_configuration_fingerprint':config_hash,'implementation_fingerprint':code_hash,'request_fingerprint':request_hash,
               'model_limits':{k:model_config.get(k) for k in ('contextWindow','maxTokens')},'worktree':str(wt),
               'merge_worktree':str(merge_wt) if merge_wt else None,'graph_backend':args.graph_backend,'graph_backend_binary_sha256':backend_hash,'graph_policy':'required' if args.require_codegraph else 'optional',
-              'verification_mode':'disabled','thinking_mode':thinking_mode,
+              'verification_mode':'disabled','thinking_mode':thinking_mode,'shadow_budget':shadow_budget,
               'agent_catalog':catalog,'exploration_concurrency':args.exploration_concurrency,'exploration_timeout':args.exploration_timeout,'aggregate_exploration_timeout':args.aggregate_exploration_timeout,'exploration_warning_ratio':args.exploration_warning_ratio}
         write(out/'metadata.json',meta)
     with (out/'.run.lock').open('a') as lease:
@@ -698,7 +704,10 @@ def pipeline(args):
         (out/'mr.diff').write_text(run(['git','-C',repo,'diff','--no-ext-diff',meta['baselines']['diff_base_sha'],head]))
         if meta['baselines']['merge_status']=='clean': (out/'merge-impact.diff').write_text(run(['git','-C',repo,'diff','--no-ext-diff',target,meta['baselines']['merge_tree_sha']]))
         graph=state.stage('codegraph',lambda:prepare_index(meta,args,env,out))
-        report=state.stage('head-exploration',lambda:multi_exploration.run(meta,args,env,graph,sys.modules[__name__]))
+        if args.review_mode=='single_agent':
+            report=state.stage('head-exploration',lambda:single_review.run(meta,args,env,sys.modules[__name__],graph))
+        else:
+            report=state.stage('head-exploration',lambda:multi_exploration.run(meta,args,env,graph,sys.modules[__name__]))
         state.data['stages']['scope-audit']={'status':'skipped','reason':'本期不执行遗漏检查'};state.save()
         if report is None: raise RuntimeError('exploration incomplete')
         if args.require_codegraph and not verify_review.read_json(out/'run.json')['graph_tool_succeeded']:
@@ -722,8 +731,9 @@ def main():
     ap=argparse.ArgumentParser(description='Review fixed MR snapshots and present findings for human review')
     for name in ('repo','input','provider','model','agent-dir','output-dir'): ap.add_argument('--'+name,required=True)
     ap.add_argument('--skip-verification',action='store_true');ap.add_argument('--require-codegraph',action='store_true')
+    ap.add_argument('--review-mode',choices=('single_agent','multi_agent'),default='multi_agent')
     ap.add_argument('--graph-backend',choices=('codegraph','codebase_memory'),default='codegraph')
-    ap.add_argument('--thinking-mode',choices=('on','off'),default='off');ap.add_argument('--agent-catalog-file');ap.add_argument('--exploration-concurrency',type=int,default=3)
+    ap.add_argument('--thinking-mode',choices=('on','off'),default='off');ap.add_argument('--agent-catalog-file');ap.add_argument('--exploration-concurrency',type=int,default=3);ap.add_argument('--shadow-budget',default='{}')
     ap.add_argument('--resume',action='store_true',help='Reuse successful exploration stages and retry failed verification from the same inputs')
     ap.add_argument('--index-timeout',type=float,default=300);ap.add_argument('--exploration-timeout',type=float,default=900)
     ap.add_argument('--aggregate-exploration-timeout',type=float,default=900)

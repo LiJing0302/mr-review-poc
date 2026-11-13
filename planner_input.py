@@ -67,12 +67,59 @@ def prepare(text, page_chars=PAGE_CHARS):
         for n, hunk in enumerate(sections):
             start = match.start()+hunk.start()
             stop = match.start()+(sections[n+1].start() if n+1 < len(sections) else len(section))
-            hunks.append({'header':hunk.group(0), 'pages':[p['page'] for p in pages if p['start_char'] < stop and p['end_char'] > start]})
+            hunks.append({'id':'H-'+hashlib.sha256((str(match.start())+':'+str(n)+':'+section[hunk.start():stop-match.start()]).encode()).hexdigest()[:20],
+                          'header':hunk.group(0), 'pages':[p['page'] for p in pages if p['start_char'] < stop and p['end_char'] > start]})
         index.append({'base_path':old, 'head_path':new, 'change_type':kind,
-                      'pages':[p['page'] for p in pages if p['start_char'] < end and p['end_char'] > match.start()], 'hunks':hunks})
+                      'pages':[p['page'] for p in pages if p['start_char'] < end and p['end_char'] > match.start()], 'hunks':hunks,
+                      'limitation':'binary diff cannot be reviewed as text' if re.search(r'^(?:Binary files .* differ|GIT binary patch)$',section,re.M) else
+                          'no textual hunk; metadata-only change or unsupported diff' if not hunks else None})
+    limitations=[]
+    if text.strip() and not boundaries:
+        limitations.append('非空 diff 未识别到文件边界，无法建立变更块覆盖索引。')
+    elif boundaries and text[:boundaries[0].start()].strip():
+        limitations.append('diff 文件边界前存在未解析内容，无法确认其覆盖。')
     return {'sha256': hashlib.sha256(text.encode()).hexdigest(), 'file_index':index,
             'characters': len(text), 'bytes': len(text.encode()),
-            'page_count': len(pages), 'pages': pages}
+            'page_count': len(pages), 'pages': pages, 'limitations': limitations}
+
+
+def coverage(packet, pages_read, assessments=None):
+    """Report read coverage only; reading is not proof of analysis."""
+    files=[]; assessments=assessments or {}
+    for file in packet['file_index']:
+        hunks=[]
+        for hunk in file['hunks']:
+            pages=set(hunk['pages']); read=pages & set(pages_read)
+            status='read' if pages and read==pages else 'limited' if read else 'not_read'
+            if hunk['id'] in assessments: status=assessments[hunk['id']]['status']
+            hunks.append({**hunk,'status':status,'pages_read':sorted(read),
+                          'assessment':assessments.get(hunk['id'])})
+        files.append({**file,'hunks':hunks})
+    return {'diff_sha256':packet['sha256'],'pages_read':sorted(pages_read),
+            'page_count':packet['page_count'],'files':files,
+            'limitations':list(packet.get('limitations',[])),
+            'notice':'已交付页面不证明完成评审；read 表示已交付，limited 表示部分未交付或明确受限，not_read 表示未交付。'}
+
+
+def assess_hunk(packet, pages_read, assessments, hunk_id, status, reason):
+    matches=[h for f in packet['file_index'] for h in f['hunks'] if h['id']==hunk_id]
+    if len(matches)!=1 or status not in ('assessed','limited') or not isinstance(reason,str) or not reason.strip():
+        raise ValueError('invalid hunk assessment')
+    if not set(matches[0]['pages']).issubset(pages_read):
+        raise ValueError('cannot assess an unread hunk')
+    assessments[hunk_id]={'status':status,'reason':reason}
+
+
+def assess_hunks(packet, pages_read, assessments, entries):
+    """Apply a validated batch atomically; no partial coverage on failure."""
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 100:
+        raise ValueError('invalid assessments')
+    pending = dict(assessments)
+    for entry in entries:
+        if not isinstance(entry, dict): raise ValueError('invalid assessment')
+        assess_hunk(packet, pages_read, pending, entry.get('hunk_id'), entry.get('status'), entry.get('reason'))
+    assessments.clear()
+    assessments.update(pending)
 
 
 def reference_errors(tasks, report=None):

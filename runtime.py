@@ -20,9 +20,24 @@ def digest(value):
                                      separators=(',', ':'), allow_nan=False).encode()).hexdigest()
 
 
-def supports_thinking_switch(provider, model):
-    # Enable only for DashScope models configured to use this request parameter.
-    return provider == 'dashscope' and model in ('qwen3.8-flash', 'qwen3.7-plus', 'qwen3.6-plus')
+def model_capabilities(provider, model, agent_dir=None):
+    """Read explicit per-model capabilities; local configuration can override defaults."""
+    path = pathlib.Path(__file__).resolve().parent / 'model_capabilities.json'
+    data = json.loads(path.read_text()) if path.exists() else {}
+    local = pathlib.Path(agent_dir) / 'model-capabilities.json' if agent_dir else pathlib.Path(__file__).resolve().parent / 'config/model-capabilities.json'
+    if local.exists():
+        overrides = json.loads(local.read_text())
+        if not isinstance(overrides, dict): raise ValueError('model capabilities must be an object')
+        for name, models in overrides.items():
+            if not isinstance(models, dict): raise ValueError('provider capabilities must be an object')
+            data.setdefault(name, {}).update(models)
+    value = data.get(provider, {}).get(model, {})
+    if not isinstance(value, dict): raise ValueError('model capabilities must be an object')
+    return value
+
+
+def supports_thinking_switch(provider, model, agent_dir=None):
+    return model_capabilities(provider, model, agent_dir).get('thinking_control') == 'chat_completions_enable_thinking'
 
 
 def model_signature(agent_dir, provider, model):
@@ -37,6 +52,7 @@ def model_signature(agent_dir, provider, model):
                    'api':settings.get('api'),
                    'explorationStructuredOutput':settings.get('explorationStructuredOutput'),
                    'verificationStructuredOutput':settings.get('verificationStructuredOutput'),
+                   'capabilities':model_capabilities(provider,model,agent_dir),
                    'model':{k:selected[k] for k in fields if k in selected}})
 
 

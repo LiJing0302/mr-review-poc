@@ -6,10 +6,10 @@ import {join} from 'node:path';
 // Pi supplies TypeBox through its extension loader; this isolated hook test
 // needs only a schema stub. Integration tests load the unmodified extension.
 const source=readFileSync(new URL('../extensions/dispatch-exploration.js',import.meta.url),'utf8')
-  .replace("import { Type } from '@sinclair/typebox';",'const Type={Object:()=>({}),Integer:()=>({}),String:()=>({}),Optional:()=>({}),Array:()=>({})};');
+  .replace("import { Type } from '@sinclair/typebox';",'const Type={Object:()=>({}),Integer:()=>({}),String:()=>({}),Optional:()=>({}),Array:()=>({}),Literal:()=>({}),Union:()=>({})};');
 const {default:dispatch}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
 
-test('correction forces dispatch only on first request for both API shapes', async () => {
+test('dispatch telemetry never forces a model tool call', async () => {
   const folder=mkdtempSync(join(tmpdir(),'dispatch-events-'));
   const keys=['MR_PLANNER_TIMING','MR_DISPATCH_REQUIRED_ONCE'];
   const previous=Object.fromEntries(keys.map(k=>[k,process.env[k]]));
@@ -22,7 +22,7 @@ test('correction forces dispatch only on first request for both API shapes', asy
       const tool=chat ? {type:'function',function:{name:'dispatch_exploration'}} : {type:'function',name:'dispatch_exploration'};
       const input=chat ? {messages:[],tools:[tool]} : {input:[],tools:[tool]};
       const result=await handlers.before_provider_request({payload:input});
-      assert.deepEqual(result.tool_choice,chat ? {type:'function',function:{name:'dispatch_exploration'}} : {type:'function',name:'dispatch_exploration'});
+      assert.equal(result,undefined);
       assert.equal(input.tool_choice,undefined);
       assert.equal(await handlers.before_provider_request({payload:input}),undefined);
       handlers.provider_stream_event({data:{choices:[{delta:{tool_calls:[{function:{arguments:'PRIVATE ARGUMENT'}}]},finish_reason:'tool_calls'}]}});
@@ -31,7 +31,7 @@ test('correction forces dispatch only on first request for both API shapes', asy
     const output=readFileSync(process.env.MR_PLANNER_TIMING,'utf8');
     assert(!output.includes('PRIVATE ARGUMENT'));
     const records=output.trim().split('\n').map(JSON.parse);
-    assert.equal(records.filter(x=>x.forcedDispatch).length,2);
+    assert.equal(records.filter(x=>x.forcedDispatch).length,0);
     assert.equal(records.filter(x=>x.providerStream?.toolDeltas===1).length,2);
   } finally {
     rmSync(folder,{recursive:true,force:true});

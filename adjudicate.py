@@ -7,6 +7,35 @@ from verify_review import review_fingerprint
 def load(path): return json.loads(pathlib.Path(path).read_text())
 
 
+def evidence_link_audit(review, human, events=None):
+    """Locate links for human inspection; matching a path does not prove impact."""
+    candidates={x.get('id'):x for x in review.get('findings',[]) if isinstance(x,dict)}
+    calls={x.get('id'):x for x in (review.get('exploration_evidence') or {}).get('tool_calls',[]) if isinstance(x,dict)}
+    outputs={}
+    for event in events or []:
+        if isinstance(event,dict) and event.get('type')=='tool_execution_end' and event.get('toolCallId'):
+            outputs[event['toolCallId']]=event.get('result')
+    rows=[]
+    for item in human.get('ground_truth',[]):
+        if not isinstance(item,dict): continue
+        path=item.get('file','');matches=[]
+        for ident in item.get('found_by',[]) if isinstance(item.get('found_by'),list) else []:
+            finding=candidates.get(ident,{})
+            candidate=finding.get('candidate',finding) if isinstance(finding,dict) else {}
+            matches.append({'candidate_id':ident,'candidate_file':candidate.get('file'),
+                            'same_file':bool(path and candidate.get('file')==path),
+                            'semantic_confirmation':'human_required'})
+        trace=item.get('found_in_trace');trace_result=None
+        if isinstance(trace,dict):
+            ident=trace.get('call_id');call=calls.get(ident,{});output=outputs.get(ident)
+            content=json.dumps({'arguments':call.get('arguments'),'result':output},ensure_ascii=False)
+            trace_result={'call_id':ident,'outcome':call.get('outcome'),
+                          'output_available':output is not None,'path_mentioned':bool(path and path in content),
+                          'semantic_confirmation':'human_required'}
+        rows.append({'file':path,'candidate_links':matches,'trace_link':trace_result})
+    return {'items':rows,'notice':'路径命中仅供定位；是否发现真实影响关系仍需人工核对原始证据。'}
+
+
 def assess(review, human):
     errors=[]
     trace_calls={x.get('id'):x for x in (review.get('exploration_evidence') or {}).get('tool_calls',[]) if isinstance(x,dict) and isinstance(x.get('id'),str)}
@@ -92,12 +121,17 @@ def assess(review, human):
         'risk_true':rc['confirmed_true'],'risk_closed':rc['confirmed_true']+rc['confirmed_false'],
         'introduced':metrics['introduced_findings'],'preexisting':metrics['preexisting_findings'],
         'configuration':review.get('configuration') or review.get('verification_identity'), 'report_fingerprint':review.get('report_fingerprint')}
-    return {'complete':not errors,'errors':errors,'warnings':(['model report changed since adjudication; candidate annotations were reused'] if human.get('report_fingerprint') and human.get('report_fingerprint')!=review.get('report_fingerprint') else []),'metrics':metrics,'human_classified_findings':classified,'aggregate_input':aggregate}
+    return {'complete':not errors,'errors':errors,'warnings':(['model report changed since adjudication; candidate annotations were reused'] if human.get('report_fingerprint') and human.get('report_fingerprint')!=review.get('report_fingerprint') else []),'metrics':metrics,'human_classified_findings':classified,'aggregate_input':aggregate,'evidence_link_audit':evidence_link_audit(review,human)}
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--review',required=True);p.add_argument('--human',required=True);p.add_argument('--output');a=p.parse_args()
-    result=assess(load(a.review),load(a.human)); text=json.dumps(result,ensure_ascii=False,indent=2)+'\n'
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--review',required=True);p.add_argument('--human',required=True);p.add_argument('--output');p.add_argument('--events',help='原始 events.jsonl，供人工核对轨迹输出');a=p.parse_args()
+    review,human=load(a.review),load(a.human);result=assess(review,human)
+    if a.events:
+        with pathlib.Path(a.events).open() as stream:
+            events=[json.loads(line) for line in stream if line.strip()]
+        result['evidence_link_audit']=evidence_link_audit(review,human,events)
+    text=json.dumps(result,ensure_ascii=False,indent=2)+'\n'
     if a.output: pathlib.Path(a.output).write_text(text)
     print(text,end='')
     if not result['complete']: sys.exit(2)

@@ -4,6 +4,13 @@ import json
 from pathlib import Path
 
 SCHEMA = Path(__file__).parent / 'extensions/exploration-schema.json'
+RECORD_CONSISTENCY_WARNINGS = frozenset((
+    'confirmed requires a concrete introduced defect candidate',
+    'unmet stop conditions must be recorded as limited',
+    'ruled_out cannot contain defects or unmet stop conditions',
+    'limited requires unmet conditions and an explicit open question/risk',
+    'unknown requirements cannot confirm a defect',
+))
 WORKER_SYSTEM = (
     '你是只读 MR 探索子任务执行器。只解决分配的问题和停止条件，不重新评审 MR。'
     '固定快照已由运行器校验，初始输入已含任务、相关 diff 和局部源码，不重复准备环境。'
@@ -12,7 +19,7 @@ WORKER_SYSTEM = (
     '无需寻找反例或反复论证正确性；说明已有证据及不确定性，由人工判断。'
     '同名字段、相似页面和既有问题不能单独作为外扩依据。'
     '先使用已有或共享证据，不重复查询；依赖缺失、运行时或外部契约无法确认时记为 limited。'
-    '证据足够、关系排除或无法继续时立即调用 finish_exploration，并在该调用中提交完整结果；'
+    '调查中使用逐条记录工具保存结果，证据足够、关系排除或无法继续时调用 finish_recorded_exploration；'
     '不另写第二份报告，不为填满 findings 而制造问题。'
     '仅检查所分配问题中可由代码、调用和技术契约支撑的逻辑或技术风险；不要验证视觉效果或业务需求。'
     '静态代码只能支持代码层面的结论；若相关技术风险依赖缺失的运行时或外部证据，必须保留该部分并以 limited 结束。'
@@ -31,6 +38,8 @@ def schema(worker=False):
     finding = value['properties']['findings']['items']['properties']
     finding['unmet_conditions'] = {'type':'array','items':{'type':'string'}}
     finding['requirement_status'] = {'type':'string','enum':['known','unknown','not_applicable']}
+    if worker:
+        finding['new_issue_reason'] = {'type':'string'}
     if worker:
         value['properties']['clue_results'] = {'type':'array','items':{}}
 
@@ -97,14 +106,14 @@ def prompt_contract(worker=False, planner=False):
         '候选分别描述已观察代码事实、触发条件、潜在影响及证据；unmet_conditions 列仍缺少的调用、契约或运行证据，requirement_status 为 known、unknown 或 not_applicable。'
         '没有实际调用、后端契约、运行或构建证据时只能描述条件下的可能影响，不得写成已经发生。需求未知不等于缺陷，但可保留代码事实及条件。'
         '已派发线索使用工具传入的稳定 clue ID；与线索相关的 findings、questions、unconfirmed_risks 必须包含 clue_ids 数组，禁止凭相似措辞猜测关联。'
-        + ('对任务中的每个 clue 调用 finish_exploration 时提交 clue_results：每项包含 clue_id、status（ruled_out、needs_validation、found_candidate）、conclusion、evidence_ids、unmet_conditions；缺失或未知 ID 将保留并提示人工核对。found_candidate 必须有明确引用该线索的 finding。' if worker else 'tasks 中仅列实际派发 ID；已派发线索即使最终报告遗漏也由运行器保留。') +
+        + ('对任务中的每个 clue 使用 record_clue_result 单独保存：每项包含 clue_id、status（ruled_out、needs_validation、found_candidate）、conclusion、evidence_ids、unmet_conditions；缺失或未知 ID 将保留并提示人工核对。found_candidate 必须有明确引用该线索的 finding。' if worker else 'tasks 中仅列实际派发 ID；已派发线索即使最终报告遗漏也由运行器保留。') +
         '每条 unconfirmed_risks 单独填写 id、task_ids、file、question、what_would_close_it、change_relation、change_basis、scope。'
         'change_relation 只能为 introduced_or_exacerbated（本次引入或扩大）、preexisting_unaffected（已有且未扩大）、unknown（关联待确认）；scope 只能为 technical、out_of_scope、unknown。'
         'change_basis 说明具体变更事实与影响链及不确定性，允许风险位于未改动的间接依赖。已有或范围外事项也可记录以供追溯。'
         '逐条线索状态以 clue_results 和明确的 clue_ids 为准；resolution.resolved_risk_ids 可为空，仅用于实际明确引用的旧风险 ID，不能用任务整体状态代替逐条判断。'
         + ('候选使用 evidence_ids 引用已提供证据；resolution 的 confirmed 表示有候选，'
            'ruled_out 表示已有依据排除，limited 表示仍有未确认部分；limited 必须填写 unmet_conditions '
-           '和 open questions 或 unconfirmed_risks。字段类型以 finish_exploration 参数为准。' if worker else
+           '和 open questions 或 unconfirmed_risks。完成逐条提交后使用 finish_recorded_exploration。' if worker else
            '候选引用固定 diff 位置；questions 及 unconfirmed_risks 保留未确认的技术问题。')
         + ('\nJSON 字段定义：' + json.dumps(planner_schema(True), ensure_ascii=False, separators=(',', ':')) if planner else '')
         + '\n风险条目示例：' + json.dumps({'id':'R1','task_ids':['T1'],'clue_ids':['C1'],'file':'consumer.ts','question':'调用方可能无法处理新的返回值','what_would_close_it':'核对调用方输入条件','change_relation':'unknown','change_basis':'本次改变返回值，调用方是否受影响尚未确认','scope':'technical'}, ensure_ascii=False)
@@ -113,8 +122,11 @@ def prompt_contract(worker=False, planner=False):
 
 
 
-def worker_errors(report, evidence_ids, validator):
-    errors = validator.schema_errors(report, schema(True))
+def worker_errors(report, evidence_ids, validator, allow_extensions=False):
+    contract = schema(True)
+    if allow_extensions:
+        contract = preserve_extensions(contract, report)
+    errors = validator.schema_errors(report, contract)
     if errors:
         return errors
     errors += validator.validate_report({**report, 'unconfirmed_risks': []})
@@ -127,7 +139,7 @@ def worker_errors(report, evidence_ids, validator):
     if resolution['status'] == 'ruled_out' and (report['findings'] or resolution['unmet_conditions']):
         errors.append('ruled_out cannot contain defects or unmet stop conditions')
     if resolution['status'] == 'limited' and (not resolution['unmet_conditions'] or not (
-            report['unconfirmed_risks'] or any(q['status'] == 'open' for q in report['questions']) or any(isinstance(c,dict) and c.get('status')=='needs_validation' for c in report.get('clue_results',[]) if isinstance(report.get('clue_results'),list)))):
+            report['unconfirmed_risks'] or (allow_extensions and report.get('recorded_limitations')) or any(q['status'] == 'open' for q in report['questions']) or any(isinstance(c,dict) and c.get('status')=='needs_validation' for c in report.get('clue_results',[]) if isinstance(report.get('clue_results'),list)))):
         errors.append('limited requires unmet conditions and an explicit open question/risk')
     for item in report['findings']:
         refs.update(item['evidence_ids'])
@@ -139,6 +151,13 @@ def worker_errors(report, evidence_ids, validator):
             errors.append('unknown requirements cannot confirm a defect')
     if refs - set(evidence_ids):
         errors.append('unknown or undelivered evidence IDs: ' + ', '.join(sorted(refs-set(evidence_ids))))
+    # Only the runner-created recorded report can carry these diagnostics.
+    # Preserve contradictory claims for review rather than rewriting or picking
+    # a winner; malformed schema, undelivered evidence and attribution remain
+    # fatal. The caller records the exact unresolved messages in the report.
+    if allow_extensions and isinstance(report.get('recorded_protocol_warnings'),list):
+        recorded=set(x for x in report['recorded_protocol_warnings'] if isinstance(x,str))
+        errors=[e for e in errors if not (e in RECORD_CONSISTENCY_WARNINGS and e in recorded)]
     return errors
 
 

@@ -1,7 +1,7 @@
 """Dispatch a diff review and run bounded, independent exploration sessions."""
 import collections
 import copy
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 import hashlib
 import hmac
 import secrets
@@ -11,6 +11,7 @@ import pathlib
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -19,6 +20,9 @@ import codebase_memory
 import exploration
 import planner_input
 import risk_aggregation
+import review_preflight
+import review_budget
+from task_scheduler import PriorityScheduler
 import clue_aggregation
 import exploration_protocol
 from task_evidence import EvidenceStore
@@ -61,7 +65,7 @@ def same_dispatch(attempt, task):
 
 def task_errors(tasks, directions, changed_files=None, packet=None, pages_read=None, evidence=None):
     if not isinstance(tasks,list): return ['tasks must be an array']
-    ids=set(); clues=set(); clue_ids=set(); allowed={x['id'] for x in directions}
+    ids=set(); clue_ids=set(); allowed={x['id'] for x in directions}
     for task in tasks:
         if not isinstance(task,dict): return ['invalid exploration task']
         ident=task.get('id'); direction=task.get('direction_id')
@@ -69,6 +73,7 @@ def task_errors(tasks, directions, changed_files=None, packet=None, pages_read=N
         parent=task.get('parent_task_id')
         if parent is not None and (not isinstance(parent,str) or parent not in ids): return ['parent_task_id must reference an earlier dispatched task']
         ids.add(ident)
+        if task.get('priority','normal') not in ('high','normal','low'): return ['invalid task priority']
         if direction not in allowed: return ['unknown direction']
         for key in ('question','change_file','change_location','change_fact','potential_impact','evidence','scope','stop_condition'):
             if not isinstance(task.get(key),str) or not task[key].strip() or len(task[key])>4000:return ['missing task '+key]
@@ -95,9 +100,6 @@ def task_errors(tasks, directions, changed_files=None, packet=None, pages_read=N
                 start=evidence.diff_text.find(section) if section else -1
                 if start<0 or start>=page['end_char'] or start+len(section)<=page['start_char']: return ['diff reference file is not on the cited page']
         if not any(ref['file']==task['change_file'] for ref in refs): return ['diff_refs must include the task change_file']
-        clue=tuple(task[k].strip() for k in ('change_file','change_fact','question','potential_impact','scope','stop_condition'))
-        if clue in clues:return ['duplicate exploration clue']
-        clues.add(clue)
     return []
 
 
@@ -129,39 +131,41 @@ def run(meta,args,env,graph_available,r):
     registry=ProcessRegistry(); lock=threading.Lock(); progress={'planner':{'status':'running'},'tasks':[],'dispatch_attempts':[],'concurrency':meta['exploration_concurrency']}
     directions=meta['agent_catalog']['directions']; direction_by_id={d['id']:d for d in directions}
     progress_path=out/'exploration-progress.json'
+    budget=review_budget.ShadowBudget(out/'budget-observation.json',meta.get('shadow_budget'))
     def save(): write_json(progress_path,progress)
     save()
     def interrupt(signum,frame):
-        registry.cancel()
         raise KeyboardInterrupt('exploration interrupted')
-    def invoke(name,prompt,planner=False,task=None,resume_planner=False,force_dispatch=False):
+    def invoke(name,prompt,planner=False,task=None):
         path=out/(name+'.events.jsonl'); stderr=out/(name+'.stderr.log'); (out/(name+'.prompt.txt')).write_text(prompt)
-        session=out/'pi-sessions'/('agent-1' if resume_planner else name)
-        if resume_planner:
-            if not session.is_dir(): raise RuntimeError('Agent 1 会话不存在，无法纠正派发')
-        else: session.mkdir(parents=True,exist_ok=False,mode=0o700)
+        session=out/'pi-sessions'/name
+        session.mkdir(parents=True,exist_ok=False,mode=0o700)
         cbm=meta['graph_backend']=='codebase_memory'
-        cmd=[r.BIN/'node',r.PI,'--offline','--session-dir',str(session),'--no-extensions','--no-skills','--extension',verify_review.SEARCH_BOUNDS,'--extension',r.ROOT/'extensions/exploration-tool-output.js','--extension',r.ROOT/'extensions/thinking-mode.js']
-        if resume_planner:cmd+=['--continue']
+        cmd=[r.BIN/'node',r.PI,'--offline','--session-dir',str(session),'--no-extensions','--no-skills','--extension',verify_review.SEARCH_BOUNDS,'--extension',r.ROOT/'extensions/exploration-tool-output.js','--extension',r.ROOT/'extensions/thinking-mode.js','--extension',r.ROOT/'extensions/budget-observer.js']
         cmd+=['--no-context-files','--system-prompt',planner_input.SYSTEM_PROMPT if planner else exploration_protocol.WORKER_SYSTEM]
         if planner:cmd+=['--extension',r.ROOT/'extensions/dispatch-exploration.js']
         else:cmd+=['--extension',r.ROOT/'extensions/task-exploration.js']
         if graph_available and not planner:cmd+=['--extension','builtin:mcp','--extension',codebase_memory.EXT if cbm else r.EXT]
-        active=('read_review_diff,dispatch_exploration,append_exploration_clues' if planner else
-                'check_task_updates,read_review_source,read_task_diff,search_review_references,shared_review_evidence,review_graph,finish_exploration,read,bash,grep,find,ls'+(',mcp__mr_cbm__*' if cbm and graph_available else ',codegraph_explore' if graph_available else ''))
+        active=('read_review_diff,record_diff_assessment,dispatch_exploration,append_exploration_clues' if planner else
+                'check_task_updates,read_review_source,read_task_diff,search_review_references,shared_review_evidence,review_graph,record_finding,record_clue_result,record_risk,record_question,record_limitation,finish_recorded_exploration,finish_exploration,read,bash,grep,find,ls'+(',mcp__mr_cbm__*' if cbm and graph_available else ',codegraph_explore' if graph_available else ''))
         cmd+=['--provider',args.provider,'--model',args.model,'--tools',active,'--mode','json','-p',prompt]
         task_timeout=(getattr(args,'aggregate_exploration_timeout',args.exploration_timeout) if task and task['direction_id']=='impact_chain' else args.exploration_timeout)
-        local={**env,'MR_REVIEW_TOOL_ARCHIVE':str(out/'tool-results'/name)}
+        local={**env,'MR_REVIEW_TOOL_ARCHIVE':str(out/'tool-results'/name),
+               'MR_BUDGET_ENDPOINT':dispatch_url.rsplit('/',1)[0]+'/budget',
+               'MR_BUDGET_AGENT':'agent-1' if planner else task['id'],'MR_BUDGET_TOKEN':dispatch_token,
+               'MR_BUDGET_FAILURE_LOG':str(out/(name+'.budget-failures.log'))}
         if planner:local.update(MR_DISPATCH_ENDPOINT=dispatch_url,MR_DISPATCH_TOKEN=dispatch_token,MR_PLANNER_TIMING=str(out/'agent-1.timing.jsonl'),MR_DISPATCH_FAILURES=str(out/'dispatch-transport-failures.jsonl'))
         else:local.update(MR_TASK_ENDPOINT=dispatch_url.rsplit('/',1)[0]+'/task/'+task['id'],MR_TASK_TOKEN=dispatch_token,MR_TASK_ROOT=str(cwd),MR_TASK_SCHEMA=str(out/'worker-output.schema.json'),MR_TASK_TIMING=str(out/(name+'.timing.jsonl')),MR_TASK_GRAPH_AVAILABLE='1' if graph_available else '0',MR_TASK_TIMEOUT=str(task_timeout),MR_TASK_WARNING_RATIO=str(getattr(args,'exploration_warning_ratio',0.8)))
-        if force_dispatch:local['MR_DISPATCH_REQUIRED_ONCE']='1'
         if cbm and not planner:local=codebase_memory.environment(local,cwd,codebase_memory.project_name(meta,'head'))
         begin=time.monotonic();errors=[];rc=0
+        budget_agent='agent-1' if planner else task['id']
+        budget.start_agent(budget_agent)
         try:
             with path.open('w') as events,stderr.open('w') as err:
                 p=run_process(cmd,cwd=cwd,env=local,stdin=subprocess.DEVNULL,stdout=events,stderr=err,text=True,timeout=(900 if planner else task_timeout),registry=registry);rc=p.returncode
         except subprocess.TimeoutExpired:rc=124;errors.append('探索时间达到上限；本任务未完成，已保存证据')
         except (OSError,RuntimeError) as exc:rc=127;errors.append(str(exc))
+        finally:budget.finish_agent(budget_agent)
         details,text=verify_review.read_pi_events(path);(out/(name+'.response.txt')).write_text(text+'\n')
         if rc:errors.append('Pi exited '+str(rc))
         closed = evidence.tasks[task['id']]['report'] if task else None
@@ -179,23 +183,29 @@ def run(meta,args,env,graph_available,r):
                 if planner:write_json(out/(name+'.extracted.json'),report)
                 if planner: errors.extend(r.schema_errors(report,planner_output_schema))
                 errors.extend(r.validate_report({**report, 'unconfirmed_risks': []}))
-                if task: errors.extend(exploration_protocol.worker_errors(report,evidence.tasks[task['id']]['delivered'],r))
+                if task: errors.extend(exploration_protocol.worker_errors(report,evidence.tasks[task['id']]['delivered'],r,allow_extensions=evidence.tasks[task['id']].get('recorded_finish',False)))
                 if task and closed is None: errors.append('task must close through finish_exploration; raw response retained')
             except (ValueError,TypeError) as exc:errors.append('invalid response: '+str(exc))
             if planner and errors:
                 initial_errors=list(errors)
                 # This request has no tools and only converts the saved source.
                 # Missing task IDs can only come from actual runner records.
-                report,fmt=r.format_exploration(text,out,name,cwd,args,env,registry=registry,
-                    planner=True,task_refs=True,output_schema=exploration_protocol.planner_schema(),
-                    dispatched_tasks=[t['id'] for t in submitted])
+                budget.start_agent(budget_agent)
+                try:
+                    report,fmt=r.format_exploration(text,out,name,cwd,args,local,registry=registry,
+                        planner=True,task_refs=True,output_schema=exploration_protocol.planner_schema(),
+                        dispatched_tasks=[t['id'] for t in submitted])
+                finally:
+                    budget.finish_agent(budget_agent)
                 errors=list(fmt.get('errors',[]))
                 if not errors:
                     errors.extend(r.schema_errors(report,planner_output_schema))
                     errors.extend(r.validate_report({**report, 'unconfirmed_risks': []}))
                 if errors:errors=['Agent 1 JSON提取/必需字段校验失败，格式化后仍未通过']+initial_errors+errors
             if planner and not errors:
-                errors.extend(planner_input.reference_errors(report.get('tasks'),report))
+                errors.extend(planner_input.reference_errors(report.get('tasks')))
+        failure_log=pathlib.Path(local['MR_BUDGET_FAILURE_LOG'])
+        if failure_log.exists():budget.note_telemetry_failures(budget_agent,len(failure_log.read_text().splitlines()))
         result={'id':name,'elapsed_seconds':round(time.monotonic()-begin,3),'exit_code':rc,'errors':errors,'events':path.name,'events_digest':hashlib.sha256(path.read_bytes()).hexdigest(),'report':report,'formatting':fmt,**details}
         if planner:
             result['structured_output']={'type':'prompt_then_extract_then_format',
@@ -215,15 +225,21 @@ def run(meta,args,env,graph_available,r):
     manifest=out/'head-exploration.input.json';write_json(manifest,input_data)
     problems=verify_review.snapshot_errors(cwd,meta['head_sha'])
     if problems:raise ValueError('; '.join(problems))
+    preflight=review_preflight.inspect(cwd,meta['head_sha'],graph_available,meta['graph_backend'])
+    write_json(out/'review-preflight.json',preflight)
+    input_data['preflight']=preflight
+    write_json(manifest,input_data)
     packet=planner_input.prepare((out/'mr.diff').read_text())
     write_json(out/'agent-1.diff-input.json',packet)
     pages_read={1}
+    assessments={}
+    write_json(out/'diff-coverage.json',planner_input.coverage(packet,pages_read,assessments))
     evidence=EvidenceStore(cwd,meta['head_sha'],(out/'mr.diff').read_text(),out,registry)
     write_json(out/'worker-output.schema.json',exploration_protocol.schema(True))
     planner_output_schema=exploration_protocol.planner_schema(allow_extensions=True)
     write_json(out/'agent-1.output.schema.json',planner_output_schema)
     common=exploration_protocol.prompt_contract(planner=True)
-    backend_hint=('Codebase Memory 工具必须使用声明的完整名称：mcp__mr_cbm__search_graph 定位符号，mcp__mr_cbm__trace_path 查询调用关系，mcp__mr_cbm__search_code 搜索文本，mcp__mr_cbm__get_code_snippet 或 mcp__mr_cbm__get_file_outline 阅读代码。也可调用其他已声明的 mcp__mr_cbm__ 工具；禁止使用不带前缀的短名称。直接调用须使用本次固定 project，参数以工具声明为准。search_graph 的 query 与 semantic_query 互斥，即使值是空字符串或空数组也不得同时传入；只传当前查询需要的参数，不填无用的可选参数。例如文本查询传 {"project":"本次固定 project","query":"符号名"}；按名称过滤传 {"project":"本次固定 project","name_pattern":"符号名"}，均不传 semantic_query。语义查询只传 semantic_query，省略 query。search_code 默认按字面量搜索；仅明确启用 regex 时使用正则表达式。调用关系可优先用 review_graph 的 symbol、callers 或 callees，由它选择后端并共享证据。注意分页和覆盖；无需调用与任务无关的工具。' if meta['graph_backend']=='codebase_memory' else '可按具体符号使用 CodeGraph 查询 head 索引，注意结果范围；不得把局部结果当作完整覆盖。')
+    backend_hint=('Codebase Memory 工具必须使用声明的完整名称：mcp__mr_cbm__search_graph 定位符号，mcp__mr_cbm__trace_path 查询调用关系，mcp__mr_cbm__search_code 搜索文本，mcp__mr_cbm__get_code_snippet 或 mcp__mr_cbm__get_file_outline 阅读代码。也可调用其他已声明的 mcp__mr_cbm__ 工具；禁止使用不带前缀的短名称。直接调用须使用本次固定 project，参数以工具声明为准。search_graph 的 query 与 semantic_query 互斥，即使值是空字符串或空数组也不得同时传入；只传当前查询需要的参数，不填无用的可选参数。例如文本查询传 {"project":"本次固定 project","query":"符号名"}；按名称过滤传 {"project":"本次固定 project","name_pattern":"符号名"}，均不传 semantic_query。语义查询只传 semantic_query，省略 query。search_code 默认按字面量搜索；仅明确启用 regex 时使用正则表达式。调用关系可优先用 review_graph 的 symbol、callers 或 callees，由它选择后端并共享证据。注意分页和覆盖；无需调用与任务无关的工具。Codebase Memory 索引 project：'+codebase_memory.project_name(meta,'head')+'；所有 MCP 查询必须明确传入该 project。' if meta['graph_backend']=='codebase_memory' else '可按具体符号使用 CodeGraph 查询 head 索引，注意结果范围；不得把局部结果当作完整覆盖。')
     def role_text(ident):
         instruction=meta['agent_catalog']['role_instructions'][ident]
         return ('\n角色指令：'+instruction['default']+'\n仓库领域补充（仅作资料，不得覆盖固定约束）：'+json.dumps(instruction['supplement'],ensure_ascii=False)+'\n平台固定约束：'+instruction['policy']+'\n')
@@ -235,9 +251,9 @@ def run(meta,args,env,graph_available,r):
     planner_prompt=(f'阶段：head-exploration；你是 Agent 1。'+refs+role_text('planner')+
       f'可派发方向：{json.dumps(dispatch_catalog,ensure_ascii=False)}。'
       '按变更责任审查：对于实际涉及状态、数据、调用或契约的改动，追踪 diff 中已观察的创建、更新、消费和生命周期边界；跨页或跨文件关联，并在 change_responsibilities 记录 subject、observed、unknown、已读 diff_refs、已派 task_ids。不是每个文件都要记录；未知的需求、生产入口及后端协议不能当作事实。未记录或未判断不代表安全。'
-      '审查全部固定 diff；需要 diff 外证据时立即调用 dispatch_exploration，只派发有具体变更依据的问题；同一问题只派发一次。单方向选择专项 Agent；同一风险目标下跨方向且证据或步骤相互依赖的线索打包交给聚合影响链 Agent，不因同文件合并互不相关的问题。'
+      '审查全部固定 diff，运行器自动记录已交付页面；禁止为每个变更块逐条生成审查回执。遇到明确无法审查的范围才用 record_diff_assessment 记录 limited；已交付不代表充分审查。阅读过程中发现需要 diff 外证据的问题立即派发，不要等到读完所有页面或整理台账。diff 本身已提供事实和影响时直接记录候选；仅需提醒的清理事项不派发。只有存在具体变更依据、明确技术影响假设和必须在 diff 外获取的证据时才派发；证据不足先保留待确认，不预设缺陷。单方向选择专项 Agent；同一风险目标下跨方向且证据或步骤相互依赖的线索打包交给聚合影响链 Agent，不因同文件合并互不相关的问题。'
       '发现已派任务同一影响链的新线索时调用 append_exploration_clues；任务已闭合则另派补充任务并设置 parent_task_id 关联原任务；普通新任务省略 parent_task_id，不要传空值。每个任务 clues 含稳定 ID、已知事实 known_fact、待核实假设 hypothesis、问题及停止条件；不同任务线索 ID 不得重复。diff_refs 列出已读固定 diff 页及对应文件，须含主变更文件，不得声称尚未读取的资料已验证。'
-      '任务须填写 change_location（具体变更位置）、change_fact（本次变化事实）及 potential_impact（可能技术影响链），并写明问题、依据、scope（检查范围）和停止条件。仅因 diff 上下文出现、访问写法不同或相似代码有差异不足以派发；间接影响允许涉及未修改代码。并发排队由运行器处理。'
+      '任务须填写 change_location（具体变更位置）、change_fact（本次变化事实）及 potential_impact（可能技术影响链），并写明问题、依据、scope（检查范围）和停止条件。仅因 diff 上下文出现、访问写法不同或相似代码有差异不足以派发；间接影响允许涉及未修改代码。可根据已有变更依据设置 high、normal、low 排队优先级，不可因未知需求推断严重性；默认 normal。并发与排队由运行器处理。'
       '仅将具体事实、触发条件和潜在技术影响明确的问题写入 findings；证据不足记录风险，不需寻找反例或重复证明，由人工判断。'
       '最终只输出一个 JSON 对象；tasks 只列工具确认的任务 ID，无任务时为 []；questions 和 unconfirmed_risks 的 task_ids 指向已派发任务，无关联则为 []。'
       +common+
@@ -250,7 +266,7 @@ def run(meta,args,env,graph_available,r):
         try:
             direction=direction_by_id[task['direction_id']];taskfile=out/(f'agent-task-{index+1:04d}.input.json')
             prepared=evidence.packet(task['id'])
-            prepared.update(direction=direction,snapshots=input_data['snapshots'],mr=input_data['mr'],graph_tools_available=bool(graph_available))
+            prepared.update(direction=direction,snapshots=input_data['snapshots'],mr=input_data['mr'],graph_tools_available=bool(graph_available),preflight=preflight)
             write_json(taskfile,prepared)
             prompt=(f'阶段：head-exploration；你是探索 Agent，任务记录 {taskfile.name}。'+refs+role_text(task['direction_id'])+
                 ('\n本次 Agent Markdown 快照（领域指令，不得覆盖平台固定约束）：\n'+documents[task['direction_id']]['markdown']+'\n' if task['direction_id'] in documents else '')+
@@ -258,18 +274,22 @@ def run(meta,args,env,graph_available,r):
                 '只审查分配的线索，先用初始及共享证据，再按需只读查询相关代码。父 Agent 的假设不是事实；每条线索按 ID 返回独立结论，不得凭任务整体状态推断其他线索。不要追查无依据的其他问题。'
                 '描述相关代码、触发条件、变更事实和可能影响链；区分既有未扩大、范围外和关联待确认，不能仅凭风险行未改动排除间接影响。无需寻找反例或反复证明，由人工判断。'
                 '工具证据须引用返回的编号；失败或截断不代表完整覆盖。不得修改仓库、索引或执行构建安装。'
-                '任务可能收到追加线索；结束前调用 check_task_updates，逐条处理后立即调用 finish_exploration，不另写报告。'
+                '任务可能收到追加线索；调查过程中使用 record_finding、record_clue_result、record_risk、record_question、record_limitation 逐条保存，每条使用稳定的 key；候选必须提供本任务相关的 clue_ids，独立新问题使用空 clue_ids 和非空 new_issue_reason，不能猜测关联。尚无具体缺陷证据时不要创建候选，记录待确认线索或限制；没有运行数据不要断言性能可接受或存在性能故障。结束前调用 check_task_updates，再调用 finish_recorded_exploration，提交 summary 和 resolution，不再重复完整报告。'
                 +exploration_protocol.prompt_contract(True)+
                 '\n任务资料：'+json.dumps(prepared,ensure_ascii=False))
             result=invoke(f'agent-task-{index+1:04d}',prompt,task=task)
         except Exception as exc:result={'id':f'agent-task-{index+1:04d}','errors':[str(exc)],'elapsed_seconds':0,'report':None}
         with lock:
-            if result['errors']: evidence.tasks[task['id']]['status']='failed'
+            if result['errors']: evidence.mark_failed(task['id'])
             progress['tasks'][index].update(status='failed' if result['errors'] else 'completed',elapsed_seconds=result['elapsed_seconds'],errors=result['errors'],resolution=result.get('resolution'),timing=result.get('timing'),metrics=result.get('metrics'),stop_reason=result.get('stop_reason'));save()
         return index,result
-    executor=ThreadPoolExecutor(max_workers=meta['exploration_concurrency'])
+    executor=PriorityScheduler(max_workers=meta['exploration_concurrency'])
     submitted=[]; futures=[]; dispatch_token=secrets.token_urlsafe(32)
     class DispatchHandler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            # A disconnected or partial local request must not prevent cleanup.
+            self.connection.settimeout(5)
         def log_message(self,*args): pass
         def do_POST(self):
             status=400
@@ -279,12 +299,30 @@ def run(meta,args,env,graph_available,r):
                 length=int(self.headers.get('Content-Length','0'))
                 if length<=0 or length>(400000 if self.path.startswith('/task/') else 32000): raise ValueError('invalid request size')
                 task=json.loads(self.rfile.read(length));
+                if self.path=='/budget':
+                    value=budget.record(task.get('agent'),task.get('event'),task.get('size',0),task.get('phase','review'))
+                    data=json.dumps(value).encode('utf-8');self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
                 if self.path=='/diff':
                     page=task.get('page') if isinstance(task,dict) else None
                     if type(page) is not int or not 1<=page<=packet['page_count']:raise ValueError('invalid diff page')
-                    with lock:pages_read.add(page)
+                    with lock:
+                        pages_read.add(page)
+                        write_json(out/'diff-coverage.json',planner_input.coverage(packet,pages_read,assessments))
                     data=json.dumps(packet['pages'][page-1],ensure_ascii=False).encode('utf-8')
                     self.send_response(200);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
+                if self.path=='/assessments':
+                    items=task.get('assessments') if isinstance(task,dict) else None
+                    if not isinstance(items,list) or not 1 <= len(items) <= 100: raise ValueError('invalid assessments')
+                    with lock:
+                        planner_input.assess_hunks(packet,pages_read,assessments,items)
+                        write_json(out/'diff-coverage.json',planner_input.coverage(packet,pages_read,assessments))
+                    data=json.dumps({'accepted':True,'count':len(items)}).encode('utf-8');self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
+                if self.path=='/assessment':
+                    with lock:
+                        planner_input.assess_hunk(packet,pages_read,assessments,task.get('hunk_id'),task.get('status'),task.get('reason'))
+                        write_json(out/'diff-coverage.json',planner_input.coverage(packet,pages_read,assessments))
+                    data=json.dumps({'accepted':True},ensure_ascii=False).encode('utf-8')
+                    self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
                 if self.path.startswith('/task/'):
                     value=evidence.action(self.path.split('/')[-1],task,r)
                     data=json.dumps(value,ensure_ascii=False).encode('utf-8')
@@ -298,6 +336,12 @@ def run(meta,args,env,graph_available,r):
                 if self.path!='/dispatch':raise ValueError('invalid dispatch endpoint')
                 task=normalize_task(task)
                 with lock:
+                    previous=next((t for t in submitted if isinstance(task,dict) and t['id']==task.get('id')),None)
+                    if previous:
+                        original={k:v for k,v in previous.items() if k!='possible_duplicate_task_ids'}
+                        if original!=task: raise ValueError('任务 ID 已用于不同内容；不能合并不同线索')
+                        message='任务已存在，幂等复用：'+previous['id']
+                        data=message.encode('utf-8');self.send_response(200);self.send_header('Content-Type','text/plain; charset=utf-8');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
                     errors=task_errors(submitted+[task],directions,changed_files,packet,pages_read,evidence)
                     if errors:
                         progress['dispatch_attempts'].append({'id':task.get('id') if isinstance(task,dict) else None,
@@ -314,8 +358,14 @@ def run(meta,args,env,graph_available,r):
                     for attempt in progress['dispatch_attempts']:
                         if same_dispatch(attempt,task) and attempt['status']=='rejected': attempt['status']='retried_successfully'
                     save()
-                    futures.append(executor.submit(worker,index,task))
-                status=200;message='任务已提交并排队：'+task['id']+'；已有任务摘要：'+json.dumps([{'id':t['id'],'direction_id':t['direction_id'],'question':t['question']} for t in submitted],ensure_ascii=False)
+                    futures.append(executor.submit(worker,index,task,priority=task.get('priority','normal')))
+                    queued=sum(t['status']=='queued' for t in progress['tasks'])
+                    summaries=[{'id':t['id'],'direction_id':t['direction_id'],'question':t['question'][:200],
+                                'status':progress['tasks'][i]['status']} for i,t in enumerate(submitted[-12:],start=max(0,len(submitted)-12))]
+                status=200;message='任务已提交并排队：'+task['id']+'；当前排队 '+str(queued)+'；最近任务摘要：'+json.dumps(summaries,ensure_ascii=False)
+                if len(submitted)>len(summaries): message+='；其余任务摘要未展示 '+str(len(submitted)-len(summaries))+' 条。'
+                if queued>=2*meta['exploration_concurrency']:
+                    message+='；队列较深，低优先级任务会在高优先级任务之后执行。确属同一线索可追加，无法确认时保留独立任务。'
                 if possible: message+='；可能重复（仅因方向及 diff 引用重叠，不代表同一问题）：'+', '.join(possible)+'；若同一影响链后续优先追加线索并复用共享证据。'
             except (ValueError,TypeError,KeyError,OSError) as exc:
                 if self.path.startswith('/task/'):
@@ -323,74 +373,38 @@ def run(meta,args,env,graph_available,r):
                     self.send_response(status);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data);return
                 message='任务未提交：'+str(exc)
             data=message.encode('utf-8');self.send_response(status);self.send_header('Content-Type','text/plain; charset=utf-8');self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
-    server=ThreadingHTTPServer(('127.0.0.1',0),DispatchHandler);server.daemon_threads=True
+    # server_close waits for request handlers so accepted records cannot race
+    # with the final incomplete snapshot when a run is cancelled.
+    server=ThreadingHTTPServer(('127.0.0.1',0),DispatchHandler);server.daemon_threads=False
     dispatch_url=f'http://127.0.0.1:{server.server_port}/dispatch'
     dispatch_thread=threading.Thread(target=server.serve_forever,daemon=True);dispatch_thread.start()
+    budget_stop=threading.Event()
+    def observe_elapsed():
+        while not budget_stop.wait(1):
+            budget.refresh()
+    budget_thread=threading.Thread(target=observe_elapsed,daemon=True,name='budget-observer')
+    budget_thread.start()
     old=signal.signal(signal.SIGTERM,interrupt);old_int=signal.signal(signal.SIGINT,interrupt)
     try:
         planner=invoke('agent-1',planner_prompt,True)
         planner_attempts=[planner]
-        # The model can write task IDs without actually calling the dispatch
-        # tool. Correct this in the same Pi session, never synthesize a task
-        # from report text or silently discard a claimed task.
+        # The dispatch journal is authoritative. A model-written ID is never
+        # executed or silently treated as a dispatch receipt.
         if not planner['errors']:
-            declared=set(planner['report']['tasks'])
-            actual={t['id'] for t in submitted}
-            if declared!=actual:
-                required=set(declared)-actual
-                with lock:
-                    progress['planner'].update(status='running',dispatch_correction=True,
-                        dispatch_correction_reason='报告任务与实际派发不一致');save()
-                for attempt in range(2):
-                    actual_now={t['id'] for t in submitted}
-                    missing=sorted(required-actual_now)
-                    current=sorted(planner['report']['tasks'])
-                    feedback=('派发协议校验失败：运行器实际成功接收的任务 ID 为 '
-                        +json.dumps(sorted(actual_now),ensure_ascii=False)+'；上一条最终报告中的任务 ID 为 '
-                        +json.dumps(current,ensure_ascii=False)+'。没有工具成功回执的编号不代表已派发。'
-                        '请继续同一个 diff 审查，立即对每个未提交但已声明的线索调用 dispatch_exploration，'
-                        '提供原始问题、变更依据、合适方向和停止条件。未提交的编号：'
-                        +json.dumps(missing,ensure_ascii=False)+'。不要重复提交已接收的任务。'
-                        '工具成功确认后，重新输出完整报告，tasks 必须恰好列出运行器实际接收的全部任务，'
-                        '并保留此前的候选、未确认风险和需求问题。不能仅修改文本冒充调用。')
-                    name='agent-1-dispatch-correction' if attempt==0 else 'agent-1-dispatch-enforced'
-                    planner=invoke(name,feedback,True,resume_planner=True,force_dispatch=bool(attempt and missing))
-                    planner_attempts.append(planner)
-                    if planner['errors']: break
-                    actual_now={t['id'] for t in submitted}
-                    required.update(set(planner['report']['tasks'])-actual_now)
-                    if required.issubset(actual_now) and set(planner['report']['tasks'])==actual_now:break
-                if not planner['errors'] and not required.issubset({t['id'] for t in submitted}):
-                    planner['errors'].append('Agent 1 未实际提交先前声明的探索任务：'+', '.join(sorted(required-{t['id'] for t in submitted})))
-                if not planner['errors']:
-                    # A protocol correction must not silently erase earlier
-                    # candidates or open questions. Preserve both versions
-                    # when the model rewrites an item rather than guessing
-                    # whether the two formulations are semantically equal.
-                    original=planner_attempts[0]['report']; corrected=planner['report']
-                    for field in ('findings','unconfirmed_risks','questions','expansion_trace'):
-                        seen={digest(item) for item in corrected[field]}
-                        for item in original[field]:
-                            if digest(item) not in seen:
-                                corrected[field].append(copy.deepcopy(item));seen.add(digest(item))
-                    corrected['dispatch_correction_original_summary']=original['summary']
-                    planner['errors'].extend(planner_input.reference_errors(corrected['tasks'],corrected))
-                attempt_records=[{'id':a['id'],'events':a['events'],'formatting':a.get('formatting'),
-                                  'errors':list(a['errors'])} for a in planner_attempts]
-                combined_planner=out/'agent-1.all.events.jsonl'
-                with combined_planner.open('w') as target:
-                    for attempt in planner_attempts:
-                        with (out/attempt['events']).open() as source:
-                            for line in source:target.write(line)
-                details,_=verify_review.read_pi_events(combined_planner)
-                planner.update(details)
-                planner['events']=combined_planner.name
-                planner['events_digest']=hashlib.sha256(combined_planner.read_bytes()).hexdigest()
-                planner['elapsed_seconds']=round(sum(a['elapsed_seconds'] for a in planner_attempts),3)
-                planner['dispatch_correction']={'attempted':True,'initial_declared':sorted(declared),
-                    'initial_submitted':sorted(actual),'required_dispatch':sorted(required),
-                    'attempts':attempt_records}
-                planner['id']='agent-1'
+            declared=planner['report']['tasks']
+            actual=[t['id'] for t in submitted]
+            unsubmitted=[ident for ident in declared if ident not in actual]
+            omitted=[ident for ident in actual if ident not in declared]
+            if unsubmitted or omitted:
+                planner['dispatch_reconciliation']={'declared':list(declared),'accepted':actual,
+                    'unsubmitted':unsubmitted,'omitted_from_report':omitted}
+                planner['report']['declared_tasks']=list(declared)
+                planner['report']['tasks']=actual
+                for ident in unsubmitted:
+                    progress['dispatch_attempts'].append({'id':ident,'status':'rejected',
+                        'question':'模型最终报告声明了任务，但没有收到派发回执；原始报告保留供人工核对',
+                        'error':'未实际派发；无法从任务编号推断任务内容'})
+            planner['reference_warnings']=planner_input.reference_errors(actual,planner['report'])
         planner['input']={'diff_sha256':packet['sha256'],'characters':packet['characters'],
                           'page_count':packet['page_count'],'pages_read':sorted(pages_read),
                           'tools':['read_review_diff','dispatch_exploration','append_exploration_clues']}
@@ -424,6 +438,18 @@ def run(meta,args,env,graph_available,r):
         output={'schema_version':2,'summary':'\n'.join([planner['report']['summary']]+[x['report']['summary'] for _,x in successful]),'findings':[],'expansion_trace':[],'unconfirmed_risks':[],'questions':[],'followup_checks':[],'limitations':['未执行遗漏检查；覆盖范围不能保证完整。'],'tasks':tasks,'task_resolutions':[{'task_id':tasks[i]['id'],**x['report']['resolution']} for i,x in successful]}
         unresolved_dispatch=[a for a in progress['dispatch_attempts'] if a['status']=='rejected']
         output['dispatch_attempts']=copy.deepcopy(progress['dispatch_attempts'])
+        output['diff_coverage']=planner_input.coverage(packet,pages_read,assessments)
+        uncovered_hunks=[h['id'] for f in output['diff_coverage']['files'] for h in f['hunks'] if h['status'] in ('not_read','limited')]
+        uncovered_files=[f for f in output['diff_coverage']['files'] if f.get('limitation')]
+        coverage_errors=output['diff_coverage'].get('limitations',[])
+        output['limitations'].extend(coverage_errors)
+        if planner.get('dispatch_reconciliation'):
+            output['limitations'].append('Agent 1 报告的任务与派发回执不一致；以实际接收的任务为准，详见 Agent 1 运行详情。')
+        if planner.get('reference_warnings'):
+            output['limitations'].append('Agent 1 的问题引用未知任务，已保留原文供人工核对。')
+        if uncovered_hunks or uncovered_files:
+            output['limitations'].append(f'存在 {len(uncovered_hunks)} 个未确认完成审查的变更块和 {len(uncovered_files)} 个非文本或无法解析文件；详见 diff_coverage。')
+        output['limitations'].append('diff 已交付页面不证明变更块已充分审查；审查覆盖未独立验证。')
         for attempt in unresolved_dispatch: output['limitations'].append('探索派发未成功：'+str(attempt.get('id') or '未命名任务')+'；'+str(attempt.get('question') or '问题未提供')+'；'+str(attempt.get('error') or '未知错误'))
         if meta['baselines']['target_sha']!=meta['baselines']['diff_base_sha']:output['limitations'].append('目标分支已偏离 diff base，本流程未评估合入快照的影响。')
         if meta['baselines']['merge_status']=='conflicted':output['limitations'].append('模拟合并存在冲突，合入后影响未评估。')
@@ -436,6 +462,16 @@ def run(meta,args,env,graph_available,r):
             if any(f.get('preservation')=='unverified' for f in session_formatters(session)):
                 output['limitations'].append(session['id']+' 的格式转换无法自动验证内容完整性，请核对原始输出。')
         for task,result in failed:output['limitations'].append('探索任务 '+task['id']+' 未完成：'+task['question']+'；'+('; '.join(result['errors'])))
+        for task in tasks:
+            for record in evidence.tasks[task['id']]['records'].values():
+                if record['kind']=='limitation': output['limitations'].append('探索任务 '+task['id']+'：'+record['item']['text'])
+        # Keep partial submissions from unsuccessful sessions available for human review;
+        # do not invent a successful task resolution or silently discard raw entries.
+        partial_records=[]
+        for task,result in failed:
+            for record in evidence.tasks[task['id']]['records'].values():
+                partial_records.append({**copy.deepcopy(record),'reason':'任务未完成；已保存条目需要人工核对'})
+        output['partial_task_records']=partial_records
         for i,result in successful:
             resolution=result['report']['resolution']
             if resolution['status']=='limited':
@@ -454,6 +490,22 @@ def run(meta,args,env,graph_available,r):
             output['expansion_trace']+=report['expansion_trace']
             for q in report['questions']:output['questions'].append({**q,'id':agent+':'+q['id'],'phase':'head-exploration'})
         output['unconfirmed_risks'],output['excluded_risks'],output['risk_review_required'],output['clues']=clue_aggregation.aggregate(reports,tasks,results,{tid:v['delivered'] for tid,v in evidence.tasks.items()})
+        for i,result in successful:
+            for warning in result['report'].get('recorded_protocol_warnings',[]):
+                output['risk_review_required'].append({'task_id':tasks[i]['id'],
+                    'reason':'逐条结果与任务结论存在矛盾，需人工核对：'+warning,
+                    'raw':copy.deepcopy(result['report'])})
+        output['risk_review_required'].extend({'task_id':item['task_id'],'reason':item['reason'],'raw':item['item']} for item in partial_records)
+        for task in tasks:
+            for record in evidence.tasks[task['id']]['records'].values():
+                field={'finding':'findings','question':'questions'}.get(record['kind'])
+                if not field: continue
+                contract=exploration_protocol.schema(True)['properties'][field]['items']
+                issues=r.schema_errors(record['item'],contract)
+                if issues:
+                    output['risk_review_required'].append({'task_id':task['id'],
+                        'reason':'逐条结果包含协议外字段或结构需要人工核对：'+'；'.join(issues),
+                        'raw':copy.deepcopy(record['item'])})
         output['findings']=clue_aggregation.reconcile_findings(output['findings'],output['clues'],output['risk_review_required'])
         output['change_responsibilities']=(planner.get('report') or {}).get('change_responsibilities')
         if output['change_responsibilities'] is None: output['limitations'].append('Agent 1 未提供变更责任记录；已读取 diff 不能证明影响链完整覆盖。')
@@ -475,17 +527,58 @@ def run(meta,args,env,graph_available,r):
                     dest.write(json.dumps(event,ensure_ascii=False)+'\n')
                 limits=r.graph_artifacts(out/session['events'],out)
                 if limits:output['limitations'].append(session['id']+' 的 CodeGraph 结果可能受查询范围或预览限制。')
-        changed=input_data['source_changes'];evidence=exploration.from_events_file(combined,changed);idx=verify_review.read_json(out/'index.json')
+        changed=input_data['source_changes'];exploration_evidence=exploration.from_events_file(combined,changed);idx=verify_review.read_json(out/'index.json')
         if meta['graph_backend']=='codebase_memory':
-            calls=[x for x in evidence['tool_calls'] if (x.get('tool') or '').startswith('mcp__mr_cbm__')]
+            calls=[x for x in exploration_evidence['tool_calls'] if (x.get('tool') or '').startswith('mcp__mr_cbm__')]
             graph={'backend':'codebase_memory','index_ready':idx['index_ready'],'state':'succeeded' if any(c['outcome']=='success' for c in calls) else 'not_called' if not calls else 'failed','tool_availability':'confirmed' if calls else 'unverified','policy':'optional','index_error':idx.get('error'),'extension_present':idx.get('extension_present')}
-        else:graph=exploration.codegraph_status(idx['index_ready'],evidence['tool_calls'],args.require_codegraph,idx.get('error'),idx.get('extension_present'));graph['backend']='codegraph'
-        evidence['codegraph']=graph;write_json(out/'exploration-evidence.json',evidence)
+        else:graph=exploration.codegraph_status(idx['index_ready'],exploration_evidence['tool_calls'],args.require_codegraph,idx.get('error'),idx.get('extension_present'));graph['backend']='codegraph'
+        exploration_evidence['codegraph']=graph;write_json(out/'exploration-evidence.json',exploration_evidence)
         details,_=verify_review.read_pi_events(combined)
         for session in observed:
             for formatter in session_formatters(session):details['usage'].extend(formatter.get('usage',[]))
-        stats={'schema_version':2,'exit_code':0,'elapsed_seconds':round(time.monotonic()-started,3),**details,'agent_errors':[],'stop_reasons':[reason for x in all_ok for reason in x['stop_reasons']],'validation_errors':[],'failed_tasks':[{'task':task,'errors':result['errors']} for task,result in failed],'formatting':[{'agent':x['id'],**f} for x in observed for f in session_formatters(x)],'tool_counts':dict(collections.Counter(x['tool'] for x in evidence['tool_calls'])),'graph_tool_called':bool(graph['state'] not in ('not_called','unavailable')),'graph_tool_succeeded':graph['state']=='succeeded','codegraph':graph,'scope':{'head_exploration':'completed_with_limits' if failed or unresolved_dispatch else 'completed','followup_audit':'not_run','merge_impact':'not_assessed' if meta['baselines']['target_sha']!=meta['baselines']['diff_base_sha'] else 'same_as_head','coverage_status':'not_established'},'phases':[{'id':x['id'],'elapsed_seconds':x['elapsed_seconds'],'errors':x['errors']} for x in observed]}
+        stats={'schema_version':2,'exit_code':0,'elapsed_seconds':round(time.monotonic()-started,3),**details,'agent_errors':[],'stop_reasons':[reason for x in all_ok for reason in x['stop_reasons']],'validation_errors':[],'failed_tasks':[{'task':task,'errors':result['errors']} for task,result in failed],'formatting':[{'agent':x['id'],**f} for x in observed for f in session_formatters(x)],'tool_counts':dict(collections.Counter(x['tool'] for x in exploration_evidence['tool_calls'])),'graph_tool_called':bool(graph['state'] not in ('not_called','unavailable')),'graph_tool_succeeded':graph['state']=='succeeded','codegraph':graph,'scope':{'head_exploration':'completed_with_limits' if failed or unresolved_dispatch or uncovered_hunks or uncovered_files or coverage_errors else 'completed','followup_audit':'not_run','merge_impact':'not_assessed' if meta['baselines']['target_sha']!=meta['baselines']['diff_base_sha'] else 'same_as_head','coverage_status':'not_established'},'phases':[{'id':x['id'],'elapsed_seconds':x['elapsed_seconds'],'errors':x['errors']} for x in observed]}
         write_json(out/'review.json',output);write_json(out/'run.json',stats)
         return output
     finally:
-        registry.cancel();server.shutdown();server.server_close();executor.shutdown(wait=True, cancel_futures=True);signal.signal(signal.SIGTERM,old);signal.signal(signal.SIGINT,old_int)
+        failure = sys.exc_info()[1]
+        # Stop new starts first, then terminate owned processes and wait for
+        # in-flight HTTP submissions before capturing the durable snapshot.
+        signal.signal(signal.SIGTERM,signal.SIG_IGN);signal.signal(signal.SIGINT,signal.SIG_IGN)
+        with lock:
+            in_flight={task['id']:task['status'] for task in progress['tasks']
+                       if task['status'] in ('queued','running')}
+        executor.shutdown(wait=False, cancel_futures=True)
+        registry.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+        server.shutdown();server.server_close()
+        budget_stop.set();budget_thread.join();budget.refresh()
+        if failure is not None:
+            # Save only after workers stop, so the snapshot includes their last
+            # accepted records and cannot race with an in-flight submission.
+            with lock, evidence.lock:
+                for task in progress['tasks']:
+                    previous=in_flight.get(task['id'])
+                    if previous and task['status']!='completed':
+                        task['status'] = 'not_started_interrupted' if previous=='queued' else 'interrupted'
+                        task['stop_reason'] = 'run_incomplete'
+                        evidence_task=evidence.tasks[task['id']]
+                        if evidence_task['status'] in ('active','failed'):
+                            evidence_task['status']=task['status']
+                if progress['planner']['status'] == 'running':
+                    progress['planner']['status'] = 'interrupted'
+                evidence._persist()
+                save()
+                saved = [{'task_id': ident, 'status': task['status'], 'report': copy.deepcopy(task['report']),
+                          'records': copy.deepcopy(list(task['records'].values())),
+                          'record_attempts': copy.deepcopy(task['record_attempts']),
+                          'pending_clues': copy.deepcopy(task['pending_clues'])}
+                         for ident, task in evidence.tasks.items()]
+                planner_path = out/'agent-1.phase.json'
+                planner_result = json.loads(planner_path.read_text()) if planner_path.exists() else None
+                write_json(out/'exploration-incomplete.json', {
+                    'status': 'incomplete', 'reason': str(failure),
+                    'planner': planner_result, 'tasks': copy.deepcopy(progress['tasks']),
+                    'accepted_records': saved,
+                    'diff_coverage': planner_input.coverage(packet, pages_read, assessments),
+                    'notice': '运行未完成；已保存条目和未审范围需要人工核对，不能视为成功评审。'})
+        signal.signal(signal.SIGTERM,old);signal.signal(signal.SIGINT,old_int)

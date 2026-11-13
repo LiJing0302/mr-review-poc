@@ -38,6 +38,126 @@ class TaskEvidenceTests(unittest.TestCase):
                 'questions':[],'unconfirmed_risks':[],
                 'resolution':{'status':status,'conclusion':'消费者兼容变更','evidence_ids':[self.anchor],'unmet_conditions':[]}}
 
+    def test_item_records_are_idempotent_durable_and_finish_without_rewriting_items(self):
+        self.store.tasks['T1']['task']['clues']=[{'id':'C1'}]
+        outcome={'clue_id':'C1','status':'ruled_out','conclusion':'已检查消费者',
+                 'evidence_ids':[self.anchor],'unmet_conditions':[]}
+        req={'action':'record','kind':'clue_result','key':'C1','item':outcome}
+        first=self.store.action('T1',req,review)
+        self.assertTrue(first['accepted']);self.assertFalse(first['replayed'])
+        self.assertTrue(self.store.action('T1',req,review)['replayed'])
+        conflict=self.store.action('T1',{**req,'item':{**outcome,'conclusion':'不同结果'}},review)
+        self.assertFalse(conflict['accepted'])
+        saved=json.loads((self.out/'shared-evidence.json').read_text())['tasks']['T1']
+        self.assertEqual(saved['records']['clue_result:C1']['item'],outcome)
+        self.assertEqual(len(saved['record_attempts']),3)
+        result=self.store.action('T1',{'action':'finish_records','summary':'已检查',
+            'resolution':self.report()['resolution']},review)
+        self.assertTrue(result['accepted'],result)
+        self.assertEqual(self.store.tasks['T1']['report']['clue_results'],[outcome])
+
+    def test_json_object_string_is_normalized_without_losing_raw_or_idempotency(self):
+        self.store.tasks['T1']['task']['clues']=[{'id':'C1'}]
+        outcome={'clue_id':'C1','status':'ruled_out','conclusion':'已检查消费者',
+                 'evidence_ids':[self.anchor],'unmet_conditions':[]}
+        raw=json.dumps(outcome,ensure_ascii=False)
+        req={'action':'record','kind':'clue_result','key':'C1','item':raw}
+        result=self.store.action('T1',req,review)
+        self.assertTrue(result['accepted'],result)
+        self.assertTrue(self.store.action('T1',{**req,'item':outcome},review)['replayed'])
+        saved=self.store.tasks['T1']['record_attempts'][0]
+        self.assertEqual(saved['item'],raw)
+        self.assertEqual(saved['normalized_item'],outcome)
+        finish=self.store.action('T1',{'action':'finish_records','summary':'已检查',
+                                      'resolution':json.dumps(self.report()['resolution'])},review)
+        self.assertTrue(finish['accepted'],finish)
+
+    def test_ambiguous_json_string_is_rejected_and_preserved(self):
+        raw='{"text":"first","text":"second"}'
+        result=self.store.action('T1',{'action':'record','kind':'limitation','key':'L1','item':raw},review)
+        self.assertFalse(result['accepted'])
+        self.assertEqual(self.store.tasks['T1']['record_attempts'][-1]['item'],raw)
+        self.assertEqual(self.store.tasks['T1']['records'],{})
+
+    def test_item_validation_preserves_failed_raw_content(self):
+        item={'clue_id':'missing','status':'found_candidate','conclusion':'?',
+              'evidence_ids':['made-up'],'unmet_conditions':[],'extension':{'original':1}}
+        result=self.store.action('T1',{'action':'record','kind':'clue_result','key':'bad','item':item},review)
+        self.assertFalse(result['accepted'])
+        saved=json.loads((self.out/'shared-evidence.json').read_text())['tasks']['T1']
+        self.assertEqual(saved['record_attempts'][-1]['item'],item)
+        self.assertEqual(saved['records'],{})
+
+    def test_finding_requires_explicit_clue_or_separate_issue_reason(self):
+        self.store.tasks['T1']['task']['clues']=[{'id':'C1'}, {'id':'C2'}]
+        finding={'file':'a.ts','line':2,'version':'head','severity':'low','title':'结果不一致',
+                 'what_changed':'参数变化','what_is_affected':'消费者','evidence':'a.ts:2',
+                 'expansion_trace':['读取源码'],'trigger':'调用消费者时','adverse_impact':'结果错误',
+                 'change_origin':'introduced','evidence_ids':[self.anchor]}
+        req={'action':'record','kind':'finding','key':'F1','item':finding}
+        missing=self.store.action('T1',req,review)
+        self.assertFalse(missing['accepted'])
+        self.assertIn('finding requires task clue_ids or new_issue_reason for a separate new issue',missing['errors'])
+        self.assertEqual(self.store.tasks['T1']['record_attempts'][-1]['item'],finding)
+        invalid=self.store.action('T1',{**req,'item':{**finding,'clue_ids':['unknown']}},review)
+        self.assertFalse(invalid['accepted'])
+        valid=self.store.action('T1',{**req,'item':{**finding,'clue_ids':['C2']}},review)
+        self.assertTrue(valid['accepted'],valid)
+        separate=self.store.action('T1',{**req,'key':'F2','item':{**finding,'clue_ids':[],
+                                   'new_issue_reason':'独立的变更影响'}},review)
+        self.assertTrue(separate['accepted'],separate)
+
+    def test_recorded_limitation_can_close_limited_task(self):
+        saved=self.store.action('T1',{'action':'record','kind':'limitation','key':'L1',
+                                    'item':{'text':'运行环境不可用，未能验证消费者'}},review)
+        self.assertTrue(saved['accepted'])
+        resolution={'status':'limited','conclusion':'无法验证消费者','evidence_ids':[self.anchor],
+                    'unmet_conditions':['运行环境不可用'],'resolved_risk_ids':[]}
+        result=self.store.action('T1',{'action':'finish_records','summary':'已保存限制',
+                                       'resolution':resolution},review)
+        self.assertTrue(result['accepted'],result)
+        report=self.store.tasks['T1']['report']
+        self.assertEqual(report['recorded_limitations'][0]['text'],'运行环境不可用，未能验证消费者')
+        self.assertEqual(exploration_protocol.worker_errors(report,self.store.tasks['T1']['delivered'],review,allow_extensions=True),[])
+
+    def test_contradictory_recorded_resolution_is_preserved_for_human_review(self):
+        self.store.tasks['T1']['task']['clues']=[{'id':'C1'}]
+        result=self.store.action('T1',{'action':'record','kind':'clue_result','key':'C1',
+            'item':{'clue_id':'C1','status':'needs_validation','conclusion':'仍需运行验证',
+                    'evidence_ids':[self.anchor],'unmet_conditions':['未运行']}},review)
+        self.assertTrue(result['accepted'])
+        resolution={'status':'ruled_out','conclusion':'已排除','evidence_ids':[self.anchor],
+                    'unmet_conditions':['未运行'],'resolved_risk_ids':[]}
+        finished=self.store.action('T1',{'action':'finish_records','summary':'需核对',
+                                        'resolution':resolution},review)
+        self.assertTrue(finished['accepted'],finished)
+        report=self.store.tasks['T1']['report']
+        self.assertEqual(report['resolution'],resolution)
+        self.assertTrue(report['recorded_protocol_warnings'])
+        self.assertEqual(exploration_protocol.worker_errors(report,self.store.tasks['T1']['delivered'],review,allow_extensions=True),[])
+
+    def test_failure_and_finish_are_atomic_and_terminal_result_is_persisted(self):
+        report=self.report()
+        self.assertTrue(self.store.action('T1',{'action':'finish','report':report},review)['accepted'])
+        self.assertFalse(self.store.mark_failed('T1'))
+        saved=json.loads((self.out/'shared-evidence.json').read_text())['tasks']['T1']
+        self.assertEqual(saved['status'],'ruled_out')
+        self.assertEqual(saved['report'],report)
+        self.assertTrue(self.store.mark_failed('T2'))
+        with self.assertRaisesRegex(ValueError,'already closed'):
+            self.store.action('T2',{'action':'finish','report':report},review)
+        self.assertEqual(json.loads((self.out/'shared-evidence.json').read_text())['tasks']['T2']['status'],'failed')
+
+    def test_record_revision_requires_current_digest_and_retains_history(self):
+        req={'action':'record','kind':'limitation','key':'L1','item':{'text':'原始限制'}}
+        first=self.store.action('T1',req,review)
+        second=self.store.action('T1',{**req,'item':{'text':'更新后的限制'},'previous_digest':first['digest']},review)
+        self.assertTrue(second['revised'])
+        self.assertFalse(self.store.action('T1',{**req,'item':{'text':'过期修改'},'previous_digest':first['digest']},review)['accepted'])
+        task=json.loads((self.out/'shared-evidence.json').read_text())['tasks']['T1']
+        self.assertEqual(task['records']['limitation:L1']['revision'],2)
+        self.assertEqual(task['record_attempts'][0]['item']['text'],'原始限制')
+
     def test_dispatch_rejects_unread_or_wrong_page_refs(self):
         import agent_catalog, multi_exploration, planner_input
         packet=planner_input.prepare(self.store.diff_text, page_chars=40)

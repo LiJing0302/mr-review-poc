@@ -1,0 +1,159 @@
+{
+  "name": "MR !5174 head TS/TSX relationship reference",
+  "head": "42c389c846742f8e66e8d672c387373bfda12f3f",
+  "base": "64962070c47fa3e90aa65d9b2a3a31dc4d34f3e2",
+  "notice": "静态源码关系样本，不是运行时调用或评审缺陷的证明；图结果由人工对照，不能靠符号同名自动判准。",
+  "cases": [
+    {
+      "id": "hook_call",
+      "category": "hook",
+      "expected": "AIChatPage 调用导入的 useChatController",
+      "evidence": [
+        {
+          "file": "src/screens/ai/AIChatPage.tsx",
+          "line": 7,
+          "contains": "import { useChatController }"
+        },
+        {
+          "file": "src/screens/ai/AIChatPage.tsx",
+          "line": 11,
+          "contains": "useChatController(null)"
+        },
+        {
+          "file": "src/screens/ai/hooks/useChatController.ts",
+          "line": 31,
+          "contains": "export const useChatController"
+        }
+      ]
+    },
+    {
+      "id": "component_render",
+      "category": "tsx_component",
+      "expected": "AIChatPage 渲染导入的 ConversationList 和 ChatPanel",
+      "evidence": [
+        {
+          "file": "src/screens/ai/AIChatPage.tsx",
+          "line": 5,
+          "contains": "import ChatPanel"
+        },
+        {
+          "file": "src/screens/ai/AIChatPage.tsx",
+          "line": 6,
+          "contains": "import ConversationList"
+        },
+        {
+          "file": "src/screens/ai/AIChatPage.tsx",
+          "line": 48,
+          "contains": "<ConversationList"
+        },
+        {
+          "file": "src/screens/ai/AIChatPage.tsx",
+          "line": 64,
+          "contains": "<ChatPanel"
+        }
+      ]
+    },
+    {
+      "id": "callback_binding",
+      "category": "callback",
+      "expected": "ConversationList 的 onSelect 回调经 controller 调用 useChatController 返回的 selectConversation；实际事件是否发生未知",
+      "evidence": [
+        {
+          "file": "src/screens/ai/AIChatPage.tsx",
+          "line": 54,
+          "contains": "controller.selectConversation(id)"
+        },
+        {
+          "file": "src/screens/ai/hooks/useChatController.ts",
+          "line": 201,
+          "contains": "const selectConversation"
+        },
+        {
+          "file": "src/screens/ai/hooks/useChatController.ts",
+          "line": 236,
+          "contains": "selectConversation"
+        }
+      ]
+    },
+    {
+      "id": "ts_local_call",
+      "category": "typescript_call",
+      "expected": "useChatController 的 newConversation 调用 createConversation",
+      "evidence": [
+        {
+          "file": "src/screens/ai/hooks/useChatController.ts",
+          "line": 23,
+          "contains": "const createConversation"
+        },
+        {
+          "file": "src/screens/ai/hooks/useChatController.ts",
+          "line": 208,
+          "contains": "const newConversation"
+        },
+        {
+          "file": "src/screens/ai/hooks/useChatController.ts",
+          "line": 210,
+          "contains": "createConversation()"
+        }
+      ]
+    },
+    {
+      "id": "alias_and_reexport",
+      "category": "alias",
+      "expected": "AIChatPage 通过 @ 路径和 barrel 导入 useHybridFocusEffect",
+      "evidence": [
+        {
+          "file": "tsconfig.json",
+          "line": 6,
+          "contains": "\"@/*\": [\"src/*\"]"
+        },
+        {
+          "file": "src/screens/ai/AIChatPage.tsx",
+          "line": 3,
+          "contains": "@/navigation/hybrid"
+        },
+        {
+          "file": "src/navigation/hybrid/index.ts",
+          "line": 10,
+          "contains": "useHybridFocusEffect"
+        },
+        {
+          "file": "src/navigation/hybrid/focus/useHybridFocusEffect.ts",
+          "line": 25,
+          "contains": "export const useHybridFocusEffect"
+        }
+      ]
+    },
+    {
+      "id": "dynamic_ref",
+      "category": "dynamic_runtime",
+      "expected": "ConversationList 经按 id 索引的 ref 调用 measureInWindow；运行时目标及执行不能单凭静态图确认",
+      "evidence": [
+        {
+          "file": "src/screens/ai/components/ConversationList.tsx",
+          "line": 53,
+          "contains": "rowRefs = useRef"
+        },
+        {
+          "file": "src/screens/ai/components/ConversationList.tsx",
+          "line": 74,
+          "contains": "rowRefs.current[id]?.measureInWindow"
+        }
+      ]
+    }
+  ],
+  "procedures": [
+    "验证查询分页和截断，并保留所有页面与查询参数",
+    "分别核验索引的仓库路径和 head 与本基线一致",
+    "记录正确、遗漏、错误及无法判断，无法由源码或工具结果判定时交人工处理"
+  ],
+  "symbols": [
+    "useChatController",
+    "ConversationList",
+    "ChatPanel",
+    "createConversation",
+    "useHybridFocusEffect",
+    "selectConversation",
+    "measureInWindow"
+  ]
+}

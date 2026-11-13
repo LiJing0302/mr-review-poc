@@ -1,4 +1,4 @@
-import json, os, pathlib, subprocess, sys, tempfile, threading, time, unittest
+import json, os, pathlib, signal, subprocess, sys, tempfile, threading, time, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import agent_catalog
 import multi_exploration
@@ -93,6 +93,16 @@ class Handler(BaseHTTPRequestHandler):
      report['unconfirmed_risks']=[mk('旧空值','preexisting_unaffected','technical'),mk('视觉','unknown','out_of_scope'),mk('间接影响','introduced_or_exacerbated','technical'),mk('关联待确认','unknown','technical'),{'question':'缺失归属'}]
      report['resolution']['resolved_risk_ids']=[]
 
+    if server.graph_probe=='record_strings':
+     if 'record_clue_result' not in called_tools:
+      item={'clue_id':candidate['clue_ids'][0],'status':'needs_validation','conclusion':'外部契约不可用','evidence_ids':refs,'unmet_conditions':['外部契约']}
+      name='record_clue_result';arguments={'key':item['clue_id'],'item':json.dumps(item,ensure_ascii=False)}
+     elif 'finish_recorded_exploration' not in called_tools:
+      name='finish_recorded_exploration';arguments={'summary':'已保存未完成范围','resolution':json.dumps({'status':'limited','conclusion':'外部契约不可用','evidence_ids':refs,'unmet_conditions':['外部契约']},ensure_ascii=False)}
+     else:
+      raise AssertionError('recorded finish did not terminate')
+     chunk={'id':'test','object':'chat.completion.chunk','created':1,'model':'fake','choices':[{'index':0,'delta':{'tool_calls':[{'index':0,'id':'record_'+name,'type':'function','function':{'name':name,'arguments':json.dumps(arguments,ensure_ascii=False)}}]},'finish_reason':'tool_calls'}]}
+     response=('data: '+json.dumps(chunk)+'\n\ndata: [DONE]\n\n').encode();self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Content-Length',str(len(response)));self.end_headers();self.wfile.write(response);return
     if server.graph_probe=='bash' and 'bash' not in called_tools:
      chunk={'id':'test','object':'chat.completion.chunk','created':1,'model':'fake','choices':[{'index':0,'delta':{'tool_calls':[{'index':0,'id':'bash_direct','type':'function','function':{'name':'bash','arguments':json.dumps({'command':'cat sample.ts'})}}]},'finish_reason':'tool_calls'}]}
      response=('data: '+json.dumps(chunk)+'\n\ndata: [DONE]\n\n').encode();self.send_response(200);self.send_header('Content-Type','text/event-stream');self.send_header('Content-Length',str(len(response)));self.end_headers();self.wfile.write(response);return
@@ -158,6 +168,9 @@ class MultiTest(unittest.TestCase):
   t={'id':'T1','direction_id':'call_chain','change_file':'a.ts','change_location':'a.ts:1','change_fact':'返回值变化','potential_impact':'影响调用方','question':'q','evidence':'e','scope':'直接调用方','stop_condition':'done','clues':[{'id':'C1','known_fact':'变化','hypothesis':'假设','question':'问题','potential_impact':'影响','stop_condition':'停止'}],'diff_refs':[{'file':'a.ts','page':1}]}
   self.assertFalse(multi_exploration.task_errors([t],agent_catalog.BUILTINS))
   self.assertTrue(multi_exploration.task_errors([t,dict(t,id='T2')],agent_catalog.BUILTINS))
+  # Matching task summaries alone do not establish that the clues are the same.
+  other=dict(t,id='T2',clues=[dict(t['clues'][0],id='C2',known_fact='different observed fact')])
+  self.assertFalse(multi_exploration.task_errors([t,other],agent_catalog.BUILTINS))
   with tempfile.TemporaryDirectory() as tmp:
    a=pathlib.Path(tmp)/'a';b=pathlib.Path(tmp)/'b';a.mkdir();b.mkdir()
    for p in (a,b):subprocess.run(['git','init','-q',str(p)],check=True)
@@ -174,6 +187,8 @@ class MultiTest(unittest.TestCase):
   self.run_case(1,False,backend='codebase_memory',risk_fixture=True)
  def test_real_pi_parallel_partial_and_no_audit(self):
   self.run_case(5,True)
+ def test_cancel_running_and_queued_tasks_preserves_incomplete_snapshot(self):
+  self.run_case(5,False,concurrency=1,cancel=True)
  def test_multiple_tasks_same_direction_with_three_workers(self):
   self.run_case(5,False,concurrency=3)
  def test_thinking_disabled_reaches_planner_worker_and_formatter(self):
@@ -250,23 +265,65 @@ class MultiTest(unittest.TestCase):
   self.run_case(1,False,backend='codebase_memory',graph_probe='direct')
  def test_bash_direct_query(self):
   self.run_case(1,False,graph_probe='bash')
- def run_case(self,task_count,fail_one,fail_all=False,missing_tasks=False,backend='codegraph',real_codegraph=False,skip_dispatch=False,large_diff=False,skip_pages=False,graph_probe=False,wrapped_planner=False,planner_violation=None,concurrency=2,thinking=None,risk_fixture=False):
+ def test_json_string_record_submission_via_real_pi(self):
+  self.run_case(1,False,graph_probe='record_strings')
+ def run_case(self,task_count,fail_one,fail_all=False,missing_tasks=False,backend='codegraph',real_codegraph=False,skip_dispatch=False,large_diff=False,skip_pages=False,graph_probe=False,wrapped_planner=False,planner_violation=None,concurrency=2,thinking=None,risk_fixture=False,cancel=False):
   with tempfile.TemporaryDirectory() as tmp:
    root=pathlib.Path(tmp);repo=root/'repo';repo.mkdir()
    def git(*args):return subprocess.run(['git','-C',str(repo),*args],check=True,capture_output=True,text=True).stdout.strip()
    git('init','-q');(repo/'AGENTS.md').write_text('UNWANTED_BUSINESS_CONTEXT: review every related page');git('config','user.name','Test');git('config','user.email','t@example.test');(repo/'sample.ts').write_text('export const x = 1;\n');git('add','.');git('commit','-qm','base');base=git('rev-parse','HEAD');(repo/'sample.ts').write_text('export const x = 2;\n'+(''.join(f'// change {i}\n' for i in range(2200)) if large_diff else ''));git('commit','-qam','head');head=git('rev-parse','HEAD')
    server=ThreadingHTTPServer(('127.0.0.1',0),Handler);server.risk_fixture=risk_fixture;server.format_requests=[];server.planner_violation=planner_violation;server.wrapped_planner=wrapped_planner;server.graph_probe=graph_probe;server.task_count=task_count;server.fail_one=fail_one;server.fail_all=fail_all;server.missing_tasks=missing_tasks;server.skip_dispatch=skip_dispatch;server.skip_pages=skip_pages;server.active=0;server.maximum=0;server.worker_delay=1 if concurrency==3 else .35;server.planner_saw_worker=False;server.planner_requests=[];server.worker_requests=[];server.lock=threading.Lock();thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+   if cancel:server.worker_delay=5
    try:
     cfg=root/'cfg';cfg.mkdir();(cfg/'models.json').write_text(json.dumps({'providers':{'mock':{'baseUrl':f'http://127.0.0.1:{server.server_port}/v1','api':'openai-completions','apiKey':'fake','models':[{'id':'fake','contextWindow':100000,'maxTokens':8192}]}}}))
     mr=root/'mr.json';mr.write_text(json.dumps({'url':'https://example.test/p/-/merge_requests/1','title':'test','description':'','source_branch':'a','target_branch':'b','base_sha':base,'head_sha':head}))
     catalog=agent_catalog.snapshot(str(repo));catalog['role_instructions']['planner']['supplement']='测试领域补充';catalog['role_instructions']['planner']['digest']=agent_catalog.digest({k:v for k,v in catalog['role_instructions']['planner'].items() if k!='digest'});catalog['role_instructions']['verification']['supplement']='复核领域反例';catalog['role_instructions']['verification']['digest']=agent_catalog.digest({k:v for k,v in catalog['role_instructions']['verification'].items() if k!='digest'});catalog_path=root/'catalog.json';catalog_path.write_text(json.dumps(catalog,ensure_ascii=False))
-    out=root/'out';entry='import review; review.main()' if real_codegraph else 'import pathlib,review; review.EXT=pathlib.Path("/nonexistent-extension"); review.main()';entry=entry.replace('review.main()', 'review.supports_thinking_switch=lambda provider,model: True; review.main()') if thinking else entry;cmd=[sys.executable,'-c',entry,'--repo',str(repo),'--input',str(mr),'--provider','mock','--model','fake','--agent-dir',str(cfg),'--output-dir',str(out),'--agent-catalog-file',str(catalog_path),'--exploration-concurrency',str(concurrency),'--exploration-timeout','30','--graph-backend',backend]
+    out=root/'out';entry='import review; review.main()' if real_codegraph else 'import pathlib,review; review.EXT=pathlib.Path("/nonexistent-extension"); review.main()';entry=entry.replace('review.main()', 'review.supports_thinking_switch=lambda provider,model,agent_dir=None: True; review.main()') if thinking else entry;cmd=[sys.executable,'-c',entry,'--repo',str(repo),'--input',str(mr),'--provider','mock','--model','fake','--agent-dir',str(cfg),'--output-dir',str(out),'--agent-catalog-file',str(catalog_path),'--exploration-concurrency',str(concurrency),'--exploration-timeout','30','--graph-backend',backend]
     if thinking=='on':cmd.extend(['--thinking-mode','on'])
+    if cancel:
+     process=subprocess.Popen(cmd,cwd=ROOT,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+     try:
+      deadline=time.monotonic()+40
+      while time.monotonic()<deadline:
+       try: progress=json.loads((out/'exploration-progress.json').read_text())
+       except (FileNotFoundError,ValueError):progress={}
+       tasks=progress.get('tasks',[])
+       if len(tasks)==task_count and any(t['status']=='running' for t in tasks) and any(t['status']=='queued' for t in tasks):break
+       if process.poll() is not None:self.fail('review exited before cancellation')
+       time.sleep(.05)
+      else:self.fail('running and queued tasks did not appear before timeout')
+      process.send_signal(signal.SIGTERM);stdout,stderr=process.communicate(timeout=20)
+      self.assertNotEqual(process.returncode,0)
+      incomplete=json.loads((out/'exploration-incomplete.json').read_text())
+      self.assertEqual(incomplete['status'],'incomplete')
+      self.assertTrue(any(t['status']=='not_started_interrupted' for t in incomplete['tasks']))
+      self.assertTrue(any(t['status']=='interrupted' for t in incomplete['tasks']))
+      self.assertFalse(any(t['status'] in ('running','queued') for t in incomplete['tasks']))
+      self.assertEqual(len(incomplete['accepted_records']),task_count)
+      persisted=json.loads((out/'shared-evidence.json').read_text())['tasks']
+      for task in incomplete['tasks']:
+       self.assertEqual(persisted[task['id']]['status'],task['status'])
+      self.assertFalse((out/'run.json').exists())
+      return
+     finally:
+      if process.poll() is None:process.kill();process.communicate()
     result=subprocess.run(cmd,cwd=ROOT,text=True,capture_output=True,timeout=90)
-    if skip_dispatch is True or skip_dispatch=='drop':
-     self.assertNotEqual(result.returncode,0);self.assertIn('未实际提交先前声明的探索任务',result.stdout+result.stderr)
-     self.assertEqual(len(server.planner_requests),3)
-     self.assertEqual(server.planner_requests[-1]['tool_choice']['function']['name'],'dispatch_exploration');return
+    if skip_dispatch:
+     self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+     phase=json.loads((out/'agent-1.phase.json').read_text())
+     recon=phase['dispatch_reconciliation']
+     actual=[t['id'] for t in json.loads((out/'exploration-progress.json').read_text())['tasks']]
+     self.assertEqual(recon['accepted'],actual)
+     self.assertEqual(phase['report']['tasks'],actual)
+     self.assertEqual(phase['report']['declared_tasks'],recon['declared'])
+     self.assertFalse(any(x.get('tool_choice') for x in server.planner_requests))
+     self.assertFalse(any('派发协议校验失败' in json.dumps(x,ensure_ascii=False) for x in server.planner_requests))
+     report=json.loads((out/'review.json').read_text())
+     if recon['unsubmitted']:
+      self.assertTrue(any('探索派发未成功' in x for x in report['limitations']))
+     if skip_dispatch=='omit':self.assertTrue(recon['omitted_from_report'])
+     else:self.assertTrue(recon['unsubmitted'])
+     return
     if skip_pages:
      self.assertNotEqual(result.returncode,0);self.assertIn('未读取全部固定 diff 页面',result.stdout+result.stderr);return
     if planner_violation=='unsupported':
@@ -279,10 +336,16 @@ class MultiTest(unittest.TestCase):
      self.assertIn('HTTP 403',error);self.assertIn('AccessDenied.Unpurchased',error)
      self.assertIn('开通',error);self.assertFalse(server.format_requests);return
     if planner_violation=='task_ids':
-     self.assertNotEqual(result.returncode,0);self.assertIn('task_ids must reference',result.stdout+result.stderr)
+     self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+     phase=json.loads((out/'agent-1.phase.json').read_text())
+     self.assertTrue(phase['reference_warnings'])
+     report=json.loads((out/'review.json').read_text())
+     self.assertTrue(any('引用未知任务' in x for x in report['limitations']))
      self.assertFalse(server.format_requests);return
     if planner_violation in ('formatter_loss','formatter_fail'):
      self.assertNotEqual(result.returncode,0);self.assertEqual(len(server.format_requests),1)
+     budget=json.loads((out/'budget-observation.json').read_text())
+     self.assertEqual(budget['agents']['agent-1']['format_requests'],1)
      if planner_violation=='formatter_loss':self.assertIn('changed or omitted',result.stdout+result.stderr)
      else:self.assertIn('formatter rejected',json.dumps(json.loads((out/'agent-1.phase.json').read_text())))
      return
@@ -296,7 +359,11 @@ class MultiTest(unittest.TestCase):
      self.assertEqual(json.loads((out/'run.json').read_text())['scope']['head_exploration'],'completed_with_limits')
      return
     if fail_all:
-     self.assertNotEqual(result.returncode,0);self.assertIn('所有探索任务失败',result.stdout+result.stderr);self.assertFalse((out/'run.json').exists());return
+     self.assertNotEqual(result.returncode,0);self.assertIn('所有探索任务失败',result.stdout+result.stderr);self.assertFalse((out/'run.json').exists())
+     incomplete=json.loads((out/'exploration-incomplete.json').read_text())
+     self.assertEqual(incomplete['status'],'incomplete');self.assertIn('所有探索任务失败',incomplete['reason'])
+     self.assertTrue(incomplete['tasks']);self.assertTrue(incomplete['accepted_records'])
+     self.assertIn('diff_coverage',incomplete);return
     self.assertEqual(result.returncode,0,result.stdout+'\n'+result.stderr)
     if thinking:
      self.assertEqual(json.loads((out/'metadata.json').read_text())['thinking_mode'],thinking)
@@ -307,9 +374,15 @@ class MultiTest(unittest.TestCase):
      for request in server.planner_requests+server.worker_requests+server.format_requests:self.assertNotIn('enable_thinking',request)
     expected_rounds=(3 if skip_dispatch in ('recover','omit') else 4 if skip_dispatch in ('partial','enforced') else (2 if task_count else 1))+int(large_diff)
     self.assertEqual(len(server.planner_requests),expected_rounds)
+    budget=json.loads((out/'budget-observation.json').read_text())
+    self.assertEqual(budget['mode'],'shadow')
+    self.assertEqual(budget['agents']['agent-1']['model_requests'],expected_rounds+len(server.format_requests))
+    self.assertEqual(budget['agents']['agent-1'].get('format_requests',0),len(server.format_requests))
+    if task_count:
+     self.assertTrue(all(budget['agents']['T'+str(i)]['model_requests']>=1 for i in range(task_count)))
     schema=json.loads((out/'agent-1.output.schema.json').read_text())
     for request in server.planner_requests:
-     self.assertEqual({t['function']['name'] for t in request.get('tools',[])},{'read_review_diff','dispatch_exploration','append_exploration_clues'})
+     self.assertEqual({t['function']['name'] for t in request.get('tools',[])},{'read_review_diff','record_diff_assessment','dispatch_exploration','append_exploration_clues'})
      self.assertNotIn('response_format',request)
      self.assertTrue(request['stream'])
     planner_phase=json.loads((out/'agent-1.phase.json').read_text())
@@ -383,7 +456,7 @@ class MultiTest(unittest.TestCase):
     if task_count:self.assertGreaterEqual(server.maximum,1)
     if concurrency==3 and task_count>=3:self.assertEqual(server.maximum,3)
     state=json.loads((out/'state.json').read_text());self.assertEqual(state['stages']['scope-audit']['status'],'skipped');self.assertEqual(state['status'],'completed_with_limits');self.assertEqual(state['verification'],'disabled');self.assertNotIn('verification',state['stages']);self.assertFalse((out/'verification').exists())
-    report=json.loads((out/'review.json').read_text());self.assertEqual(any('未完成' in x for x in report['limitations']),fail_one);self.assertTrue(any(x['origin']=='diff_direct' for x in report['findings']));self.assertEqual(any(source['origin']=='dependency_impact' for x in report['findings'] for source in x['sources']),task_count>0)
+    report=json.loads((out/'review.json').read_text());self.assertEqual(any('未完成' in x for x in report['limitations']),fail_one);self.assertTrue(any(x['origin']=='diff_direct' for x in report['findings']));self.assertEqual(any(source['origin']=='dependency_impact' for x in report['findings'] for source in x['sources']),task_count>0 and graph_probe!='record_strings')
     if risk_fixture:
      self.assertFalse(report['unconfirmed_risks'])
      self.assertEqual(len(report['risk_review_required']),5)

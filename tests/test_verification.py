@@ -132,6 +132,10 @@ class VerificationTest(unittest.TestCase):
   human={'mr':report['mr'],'review_fingerprint':v.review_fingerprint(report),'status':'complete','adjudicator':'expert','reviewed_at':'2026-11-06','ground_truth_status':'complete','ground_truth_provenance':'retrospective','findings':[],'unconfirmed_risks':[],
    'ground_truth':[{'file':'found.ts','relationship':'affected consumer','evidence':'manual review','found_by':[],'found_in_trace':{'call_id':'call-3','relationship_evidence':'identified affected consumer'}}, {'file':'missed.ts','relationship':'affected consumer','evidence':'manual review','found_by':[],'found_in_trace':None}]}
   result=a.assess(report,human);self.assertTrue(result['complete'],result['errors']);self.assertEqual(result['metrics']['file_recall'],.5)
+  audit=a.evidence_link_audit(report,human,[{'type':'tool_execution_end','toolCallId':'call-3','result':{'content':[{'text':'found.ts observed'}]}}])
+  self.assertTrue(audit['items'][0]['trace_link']['path_mentioned'])
+  self.assertEqual(audit['items'][0]['trace_link']['semantic_confirmation'],'human_required')
+  self.assertFalse(a.evidence_link_audit(report,human)['items'][0]['trace_link']['output_available'])
   self.assertEqual(result['metrics']['trace_only_files'],['found.ts']);self.assertEqual(result['metrics']['missed_ground_truth_files'],['missed.ts'])
   human['ground_truth'][0]['found_in_trace']=True;self.assertFalse(a.assess(report,human)['complete'])
   del human['ground_truth'][0]['found_in_trace'];self.assertEqual(a.assess(report,human)['metrics']['file_recall'],0)

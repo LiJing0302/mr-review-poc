@@ -89,6 +89,25 @@ export default function taskExploration(pi) {
       return {...result(saved),isError:!!saved.is_error};
     }});
   const schema=JSON.parse(readFileSync(process.env.MR_TASK_SCHEMA,'utf8'));
+  const objectOrJsonString = description => Type.Union([Type.Object({}, {additionalProperties:true}), Type.String()], {description});
+  const itemHelp = {finding:'候选对象：file、line、version、severity、title、what_changed、what_is_affected、evidence、expansion_trace、trigger、adverse_impact、change_origin、evidence_ids、clue_ids；不关联任何已有线索的新问题填空 clue_ids 并说明 new_issue_reason', clue_result:'线索结论对象：clue_id、status、conclusion、evidence_ids、unmet_conditions', risk:'风险对象：id、file、question、what_would_close_it、change_relation、change_basis、scope', question:'问题对象：id、question、files、status、evidence', limitation:'限制对象：text'};
+  for (const [name, kind, label] of [
+    ['record_finding','finding','保存一条候选'],
+    ['record_clue_result','clue_result','保存一条线索结论'],
+    ['record_risk','risk','保存一条未确认风险'],
+    ['record_question','question','保存一个问题'],
+    ['record_limitation','limitation','保存一条调查限制'],
+  ]) pi.registerTool({name,label,
+    description:'逐条保存当前任务的结果；key 用作幂等键。修订已有条目时提供上次回执的 previous_digest；字段错误只影响此条，原文会保留。',
+    parameters:Type.Object({key:Type.String({minLength:1,maxLength:100}),item:objectOrJsonString(itemHelp[kind]+'；优先传对象，也接受完整 JSON 对象字符串。'),previous_digest:Type.Optional(Type.String())},{additionalProperties:false}),
+    async execute(_id,params,signal){const data=await request({action:'record',kind,...params},signal);
+      return {...result(data),isError:!data.accepted};}});
+  pi.registerTool({name:'finish_recorded_exploration',label:'结束已逐条保存的任务',
+    description:'基于已经保存的逐条结果提交任务结论，无需重复输出候选和线索。结束前先领取追加线索。',
+    parameters:Type.Object({summary:Type.String(),resolution:objectOrJsonString('结论对象：status、conclusion、evidence_ids、unmet_conditions；优先传对象。')},{additionalProperties:false}),
+    async execute(_id,params,signal){const data=await request({action:'finish_records',...params},signal);
+      if(data.accepted){closed=true;clearTimeout(warning);timing('task_closed');return {...result(data),terminate:true};}
+      return {...result(data),isError:true};}});
   pi.registerTool({name:'finish_exploration',label:'提交任务闭合结果',
     description:'证据足够、风险排除或无法继续时立即提交完整结果并结束会话。正常结论写resolution/closed questions；仅本次缺陷写findings。无需再生成报告。',
     parameters:schema,

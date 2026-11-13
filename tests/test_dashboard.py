@@ -115,6 +115,35 @@ class DashboardTests(unittest.TestCase):
         request=json.loads((s.JOBS/ident/'request.json').read_text())
         self.assertTrue(request['skip_verification'])
 
+    def test_single_agent_shows_actual_prompt_not_catalog(self):
+        ident='0123456789abcdef';run=s.MANAGED/ident;run.mkdir();(s.JOBS/ident).mkdir()
+        (run/'metadata.json').write_text(json.dumps({'review_mode':'single_agent','agent_catalog':{'role_instructions':{'planner':{'default':'unused planner'}},'directions':[]}}))
+        (run/'single-review.prompt.txt').write_text('actual prompt and diff')
+        entry=s.details('d-'+ident)['stages']['head-exploration']
+        self.assertNotIn('agent-instructions.json',entry['artifacts'])
+        self.assertNotIn('agent_catalog',entry)
+        self.assertEqual(entry['artifacts']['single-agent-prompt.json']['user_prompt'],'actual prompt and diff')
+        self.assertIsNone(entry['artifacts']['single-agent-prompt.json']['system_prompt'])
+        (run/'single-review.system.txt').write_text('actual system prompt')
+        self.assertEqual(s.details('d-'+ident)['stages']['head-exploration']['artifacts']['single-agent-prompt.json']['system_prompt'],'actual system prompt')
+
+    def test_single_agent_trace_preserves_all_calls_and_pairs_out_of_order(self):
+        ident='0123456789abcdef';run=s.MANAGED/ident;run.mkdir();(s.JOBS/ident).mkdir()
+        (run/'metadata.json').write_text(json.dumps({'review_mode':'single_agent'}))
+        events=[{'type':'turn_start'},
+                {'type':'tool_execution_start','toolCallId':'1','toolName':'read','args':{'path':'a.ts'}},
+                {'type':'tool_execution_start','toolCallId':'2','toolName':'codegraph_explore','args':{'query':'f'}},
+                {'type':'tool_execution_end','toolCallId':'2','isError':True,'result':{'content':[{'text':'failed'}]}},
+                {'type':'tool_execution_end','toolCallId':'1','isError':False,'result':{'content':[{'text':'source'}]}},
+                {'type':'turn_start'}, {'type':'tool_execution_start','toolCallId':'3','toolName':'grep','args':{'pattern':'x'}}]
+        (run/'single-review.events.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in events)+'{"type":')
+        trace=s.details('d-'+ident)['stages']['head-exploration']['artifacts']['single-agent-tool-trace.json']
+        self.assertEqual(trace['count'],3);self.assertEqual(trace['model_turns_observed'],2);self.assertEqual(trace['unparsed_lines'],1)
+        self.assertEqual([x['status'] for x in trace['calls']],['成功','失败','未观察到结束事件'])
+        self.assertEqual(trace['calls'][0]['result']['content'][0]['text'],'source')
+        self.assertEqual(trace['calls'][1]['arguments'],{'query':'f'})
+        self.assertEqual(trace['calls'][2]['turn'],2)
+
     def test_dashscope_thinking_model_support(self):
         self.assertTrue(s.supports_thinking_switch('dashscope', 'qwen3.7-plus'))
         self.assertTrue(s.supports_thinking_switch('dashscope', 'qwen3.8-flash'))
