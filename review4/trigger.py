@@ -81,6 +81,9 @@ def build_parser():
                           "(see review4.serve)")
     run.add_argument("--runs-dir", default=None,
                      help="run registry root (default: ~/.cache/review4/runs)")
+    run.add_argument("--run-id", default=None,
+                     help="reuse an existing registry run id (the dashboard "
+                          "pre-creates it as 'starting'); default: random")
     return parser
 
 
@@ -107,7 +110,7 @@ def run_review(*, repo, base, head, diff=None, mr_description=None,
                provider, model, output_dir,
                engine=None, reviewer=None, assembler=None, snapshot_fn=None,
                models_config=None, rules_dir=None,
-               require_approval=False, runs_dir=None):
+               require_approval=False, runs_dir=None, run_id=None):
     """Run one review. Returns (review_dict, run_record_dict).
 
     engine/reviewer/assembler are the pipeline components (interfaces in
@@ -137,7 +140,8 @@ def run_review(*, repo, base, head, diff=None, mr_description=None,
                     runs_dir=runs_dir, require_approval=require_approval)
     return runner.run(repo=repo, base=base, head=head, diff_text=diff_text,
                       mr_description=description, output_dir=output_dir,
-                      model_info={"provider": provider, "model": model})
+                      model_info={"provider": provider, "model": model},
+                      run_id=run_id)
 
 
 def main(argv=None):
@@ -149,7 +153,8 @@ def main(argv=None):
             provider=args.provider, model=args.model,
             models_config=args.models_config, rules_dir=args.rules_dir,
             output_dir=args.output_dir,
-            require_approval=args.require_approval, runs_dir=args.runs_dir)
+            require_approval=args.require_approval, runs_dir=args.runs_dir,
+            run_id=args.run_id)
         if review is None:
             print("本次评审在人工审批关卡被拒绝，未调用模型。")
         return 0

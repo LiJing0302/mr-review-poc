@@ -10,7 +10,13 @@ Binds 127.0.0.1 only: this is a local dashboard, not a public service.
 
 JSON API:
   GET  /api/runs                        run list (newest first)
+  GET  /api/config                      dashboard defaults (repo/provider/model)
+  POST /api/runs                        create a review (merge SHA or base+head);
+                                        resolves base/head, pre-registers the
+                                        run as "starting", spawns the runner
+                                        in the background, returns run_id
   GET  /api/runs/<id>                  run detail (stages, hunks, units, gates)
+  GET  /api/runs/<id>/log              last lines of runner.log
   GET  /api/runs/<id>/gate[?unit=...]  prompt bundle of the waiting unit
   POST /api/runs/<id>/gate/approve     {"note": "..."} -> decision.json
   POST /api/runs/<id>/gate/reject      {"note": "..."} -> decision.json
@@ -19,7 +25,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import secrets
+import subprocess
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -30,10 +40,32 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from . import gate as gate_mod  # noqa: E402
+from . import mrcreate  # noqa: E402
 from .registry import RunRegistry, default_runs_root, validate_run_id  # noqa: E402
 
 DEFAULT_PORT = 8766
+DEFAULT_REPO = "/Users/lijing/haier/MallApp"
+DEFAULT_PROVIDER = "suoxie"
+DEFAULT_MODEL = "gpt-6.1-terra"
 _UI_DIR = Path(__file__).resolve().parent / "dashboard_ui"
+
+
+def _default_spawn_review(argv, cwd, log_path):
+    """Launch the reviewer subprocess, logging stdout+stderr to log_path.
+
+    Separated as a module function so tests can replace it on the
+    server instance (``server.spawn_review = fake``) without spawning
+    a real review. Returns (proc, log_fh); the caller owns the watcher.
+    """
+    log_fh = open(log_path, "wb")
+    try:
+        proc = subprocess.Popen(argv, cwd=str(cwd), stdout=log_fh,
+                                stderr=subprocess.STDOUT,
+                                env=dict(os.environ), close_fds=True)
+    except Exception:
+        log_fh.close()
+        raise
+    return proc, log_fh
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -42,15 +74,44 @@ class DashboardServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, runs_root=None):
+    def __init__(self, address, runs_root=None, repo=None,
+                 default_provider=None, default_model=None):
         self.runs_root = Path(runs_root).expanduser() if runs_root \
             else default_runs_root()
         self.registry = RunRegistry(self.runs_root)
+        self.repo = Path(repo).expanduser() if repo else Path(DEFAULT_REPO)
+        self.default_provider = default_provider or DEFAULT_PROVIDER
+        self.default_model = default_model or DEFAULT_MODEL
+        # Spawned review children: run_id -> (proc, log_fh). Overridable
+        # for tests (server.spawn_review = fake); see _default_spawn_review.
+        self.spawn_review = _default_spawn_review
+        self._children = {}
         super().__init__(address, _Handler)
 
+    def _watch_child(self, run_id, proc, log_fh):
+        """Reap a spawned review; if it died before the runner ever
+        flipped the run out of 'starting', mark it failed (the
+        traceback is in runner.log)."""
+        try:
+            proc.wait()
+        finally:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+            self._children.pop(run_id, None)
+        status = self.registry.read_status(run_id)
+        if status is not None and status.get("status") == "starting":
+            self.registry.set_status(
+                run_id, "failed",
+                error="评审进程异常退出，未开始运行（详见 runner.log）")
 
-def create_server(port: int = DEFAULT_PORT, runs_dir=None) -> DashboardServer:
-    return DashboardServer(("127.0.0.1", port), runs_dir)
+
+def create_server(port: int = DEFAULT_PORT, runs_dir=None, repo=None,
+                  default_provider=None, default_model=None) -> DashboardServer:
+    return DashboardServer(("127.0.0.1", port), runs_dir, repo=repo,
+                           default_provider=default_provider,
+                           default_model=default_model)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -107,9 +168,18 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/runs":
             return self._send_json(200, {"runs": self._registry.list_runs()})
+        if path == "/api/config":
+            return self._send_json(200, {
+                "repo": str(self.server.repo),
+                "provider": self.server.default_provider,
+                "model": self.server.default_model,
+                "runs_root": str(self.server.runs_root)})
         parts = [p for p in path.split("/") if p]
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "runs":
             return self._serve_run_detail(parts[2])
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" \
+                and parts[3] == "log":
+            return self._serve_run_log(parts[2], parse_qs(parsed.query))
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" \
                 and parts[3] == "gate":
             unit = parse_qs(parsed.query).get("unit", [None])[0]
@@ -119,6 +189,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) == 2 and parts[0] == "api" and parts[1] == "runs":
+            return self._serve_create_run()
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "runs" \
                 and parts[3] == "gate" and parts[4] in ("approve", "reject"):
             return self._serve_decide(parts[2], parts[4])
@@ -133,6 +205,111 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError as e:
             return self._send_json(500, {"error": f"dashboard UI missing: {e}"})
         return self._send_html(200, body)
+
+    # -- create a review --------------------------------------------------
+
+    def _serve_create_run(self):
+        """POST /api/runs: resolve base/head, pre-register the run as
+        "starting", spawn the runner in the background, return run_id.
+
+        Body: {"mode": "merge" | "base_head",
+               "merge_sha": "<merge SHA or pasted merge line>",
+               "base_sha": "...", "head_sha": "...",
+               "repo": "...", "provider": "...", "model": "...",
+               "require_approval": true} (approval defaults to on).
+        The runner writes report.json / review.json / run.json into the
+        run's own registry directory (no output-dir sharing). Errors
+        are 400 with a Chinese message the form can show verbatim.
+        """
+        body = self._read_json_body()
+        mode = body.get("mode") or "merge"
+        if mode not in ("merge", "base_head"):
+            return self._send_json(400, {"error": f"未知的创建方式：{mode}"})
+        repo_raw = body.get("repo") or str(self.server.repo)
+        provider = body.get("provider") or self.server.default_provider
+        model = body.get("model") or self.server.default_model
+        provider = provider.strip() if isinstance(provider, str) else ""
+        model = model.strip() if isinstance(model, str) else ""
+        if not provider or not model:
+            return self._send_json(400, {"error": "模型 provider 和 model 不能为空"})
+        require_approval = body.get("require_approval", True)
+        if not isinstance(require_approval, bool):
+            require_approval = str(require_approval).lower() in (
+                "1", "true", "yes", "on")
+        try:
+            if mode == "merge":
+                text = body.get("merge_sha")
+                if not isinstance(text, str):
+                    text = body.get("merge_text") or ""
+                sha = mrcreate.extract_sha(text)
+                if sha is None:
+                    return self._send_json(400, {"error":
+                        "没有找到 40 位提交 SHA：请粘贴 merge 提交的 SHA，"
+                        "或把 merge 信息整句粘进来"})
+                base, head = mrcreate.resolve_merge(repo_raw, sha)
+                merge_sha = sha
+            else:
+                base, head = mrcreate.resolve_base_head(
+                    repo_raw, body.get("base_sha"), body.get("head_sha"))
+                merge_sha = None
+        except (ValueError, RuntimeError) as exc:
+            return self._send_json(400, {"error": str(exc)})
+        repo = Path(str(repo_raw)).expanduser()
+        run_id = secrets.token_hex(8)
+        run_dir = self._registry.run_dir(run_id)
+        self._registry.create_run(
+            run_id,
+            meta={"repo": str(repo), "base_sha": base, "head_sha": head,
+                  "provider": provider, "model": model,
+                  "output_dir": str(run_dir)},
+            status="starting",
+            extra={"require_approval": require_approval,
+                   "created_via": "dashboard", "merge_sha": merge_sha})
+        argv = [sys.executable, "-m", "review4.run", "run",
+                "--repo", str(repo), "--base", base, "--head", head,
+                "--provider", provider, "--model", model,
+                "--output-dir", str(run_dir),
+                "--runs-dir", str(self._registry.runs_root),
+                "--run-id", run_id]
+        if require_approval:
+            argv.append("--require-approval")
+        try:
+            proc, log_fh = self.server.spawn_review(
+                argv, _REPO_ROOT, run_dir / "runner.log")
+        except Exception as exc:  # noqa: BLE001 - spawn failure must surface
+            self._registry.set_status(run_id, "failed",
+                                      error=f"启动评审进程失败：{exc}")
+            return self._send_json(500, {"error": f"启动评审进程失败：{exc}"})
+        self.server._children[run_id] = (proc, log_fh)
+        threading.Thread(target=self.server._watch_child,
+                         args=(run_id, proc, log_fh), daemon=True).start()
+        return self._send_json(201, {"run_id": run_id, "base_sha": base,
+                                     "head_sha": head, "merge_sha": merge_sha,
+                                     "require_approval": require_approval,
+                                     "output_dir": str(run_dir)})
+
+    def _serve_run_log(self, run_id: str, query: dict):
+        try:
+            validate_run_id(run_id)
+        except ValueError:
+            return self._send_json(400, {"error": f"invalid run_id {run_id!r}"})
+        if self._registry.read_status(run_id) is None:
+            return self._send_json(404, {"error": f"unknown run {run_id}"})
+        try:
+            wanted = int((query.get("lines") or ["200"])[0])
+        except ValueError:
+            wanted = 200
+        wanted = max(1, min(wanted, 1000))
+        try:
+            text = (self._registry.run_dir(run_id) / "runner.log").read_text(
+                encoding="utf-8", errors="replace")
+        except OSError:
+            return self._send_json(404, {"error": "暂无 runner.log"})
+        lines = text.splitlines()
+        return self._send_json(200, {"run_id": run_id,
+                                     "lines": lines[-wanted:],
+                                     "truncated": len(lines) > wanted,
+                                     "total_lines": len(lines)})
 
     def _serve_run_detail(self, run_id: str):
         try:
@@ -224,14 +401,23 @@ def build_parser():
                         help=f"port to listen on (default {DEFAULT_PORT})")
     parser.add_argument("--runs-dir", default=None,
                         help="run registry root (default: ~/.cache/review4/runs)")
+    parser.add_argument("--repo", default=None,
+                        help="default repo for dashboard-created reviews "
+                             f"(default: {DEFAULT_REPO})")
+    parser.add_argument("--default-provider", default=None,
+                        help=f"default model provider (default: {DEFAULT_PROVIDER})")
+    parser.add_argument("--default-model", default=None,
+                        help=f"default model id (default: {DEFAULT_MODEL})")
     return parser
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    server = create_server(args.port, args.runs_dir)
+    server = create_server(args.port, args.runs_dir, repo=args.repo,
+                           default_provider=args.default_provider,
+                           default_model=args.default_model)
     print(f"review-4 dashboard: http://127.0.0.1:{server.server_address[1]} "
-          f"(runs: {server.runs_root})", flush=True)
+          f"(runs: {server.runs_root}, repo: {server.repo})", flush=True)
     print("按 Ctrl-C 停止。", flush=True)
     try:
         server.serve_forever()

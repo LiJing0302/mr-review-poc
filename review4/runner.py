@@ -400,7 +400,12 @@ class Runner:
             "repo": str(repo), "base_sha": base, "head_sha": head,
             "provider": (model_info or {}).get("provider"),
             "model": (model_info or {}).get("model"),
-            "output_dir": str(output_dir)}))
+            "output_dir": str(output_dir)},
+            extra={"require_approval": self.require_approval}))
+        # A dashboard pre-created run arrives as "starting"; flip it to
+        # "running" now that the runner itself is alive (create_run merges
+        # into the existing record instead of clobbering it).
+        self._registry_call(lambda r, rid: r.set_status(rid, "running"))
         started = time.monotonic()
         record = RunRecord(run_id=run_id, started_at=runtime.now(), snapshot={})
         if model_info:

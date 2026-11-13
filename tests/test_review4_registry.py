@@ -58,6 +58,36 @@ class TestRegistry(unittest.TestCase):
             self.assertEqual(status["stages"], [])
             self.assertIsNone(status["ended_at"])
 
+    def test_create_run_merges_into_precreated_starting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = RunRegistry(Path(tmp) / "runs")
+            reg.create_run("r1", status="starting",
+                           extra={"require_approval": True,
+                                  "created_via": "dashboard",
+                                  "merge_sha": "m" * 40})
+            reg.set_stage("r1", "snapshot", "completed", ms=10)
+            # The runner's own create_run must not clobber the live record.
+            reg.create_run("r1", meta={"repo": "/x", "base_sha": "b" * 40,
+                                       "head_sha": "h" * 40,
+                                       "provider": "p", "model": "m",
+                                       "output_dir": "/x/out"},
+                           extra={"require_approval": True})
+            status = reg.read_status("r1")
+            self.assertEqual(status["status"], "starting")
+            self.assertEqual(status["stages"],
+                             [{"name": "snapshot", "status": "completed",
+                               "ms": 10}])
+            self.assertEqual(status["repo"], "/x")
+            self.assertTrue(status["require_approval"])
+            self.assertEqual(status["created_via"], "dashboard")
+            self.assertEqual(status["merge_sha"], "m" * 40)
+
+    def test_create_run_rejects_unknown_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = RunRegistry(Path(tmp) / "runs")
+            with self.assertRaises(ValueError):
+                reg.create_run("r1", status="nope")
+
     def test_stage_upsert_and_current_stage(self):
         with tempfile.TemporaryDirectory() as tmp:
             reg = RunRegistry(Path(tmp) / "runs")

@@ -46,6 +46,7 @@ review4/
   registry.py          # 运行登记：每运行一个目录 + status.json（dashboard 数据源）
   gate.py              # 人工审批关卡：prompt bundle + decision 轮询（评审单元模型）
   serve.py             # 本地 dashboard 服务（stdlib http.server + JSON API）
+  mrcreate.py          # dashboard 创建评审：SHA 提取校验 + git 算 base/head
   dashboard_ui/        # dashboard 单页 UI（中文、浅色扁平、零外部依赖）
   run.py               # CLI 入口：review4 run ...
 tests/
@@ -192,23 +193,55 @@ todo，本节不做分批。
   与大小）→ 审批关卡 → AI 评审 → 组装，各节点显示状态与耗时；审批
   视图展示 prompt 全文与各部分 token 数/大小，附批准/拒绝按钮。
   JSON API：`GET /api/runs`、`GET /api/runs/<id>`、
-  `GET /api/runs/<id>/gate`、`POST /api/runs/<id>/gate/approve|reject`。
+  `GET /api/runs/<id>/gate`、`POST /api/runs/<id>/gate/approve|reject`、
+  `GET /api/runs/<id>/log`（runner.log 最近 200 行）。
+- **创建评审入口（`review4/mrcreate.py` + `POST /api/runs`）**：dashboard
+  列表页的“新建评审”表单只要一个 merge SHA（把 “merge xxx into
+  xxxx …” 整句粘进来也行，取第一个 40 位十六进制串），后端用 git
+  自动算 base/head：head = `<merge>^2`，base =
+  `merge-base <merge>^1 <merge>^2`（已确认的已合入 MR 取法）；该提交
+  不是合并提交时返回明确错误并提示改用 base+head 模式（表单并列提
+  供）。创建后后端以后台子进程启动评审（`sys.executable -m review4.run
+  run … --run-id <run_id>`，stdout/stderr 写到该 run 目录的
+  `runner.log`），接口立即返回 run_id；运行先以“starting”（启动中）
+  预登记在 registry 里（`create_run` 遇已存在记录时合并 meta、不覆
+  盖状态；Runner 启动后把状态翻为 running），产物 report.json /
+  review.json / run.json 写到该 run 自己的登记目录下、每运行独立，
+  CLI 的 `--output-dir` 行为不变。仓库默认 `/Users/lijing/haier/MallApp`，
+  serve 启动参数 `--repo` 可改（表单显示、可改）；provider/model 表单
+  可改，默认 suoxie / gpt-6.1-terra。子进程异常退出且状态仍为 starting
+  时，dashboard 的 watcher 线程把该运行标为失败（见 runner.log）。
+- **审批关卡可开可关**：创建表单上的开关“人工审批（进 AI review 前
+  暂停确认）”，默认开。开时启动命令带 `--require-approval`（走已有
+  gate 流程）；关时不带，一路跑完。开关状态记在 status.json 的
+  `require_approval` 里，运行详情展示（开启/关闭），流水线里的审批
+  关卡节点也据此显示“将启用”或“已关闭”。
 - **测试**：`tests/test_review4_registry.py`（10 个）、
   `tests/test_review4_gate.py`（14 个，含关卡批准/拒绝的 Runner 端
   到端）、`tests/test_review4_serve.py`（6 个，线程内起服务 +
-  http.client）。全量 203 个通过（基线 173 + 新增 30）。
+  http.client）、`tests/test_review4_create.py`（SHA 解析与提取、
+  base/head 推导、创建接口、关卡开关透传）。全量 227 个通过（基线
+  203 + 新增 24）。
 - **Mac 上跑**（python3.12）：
   - 测试：`python3.12 -m pytest tests/test_review4_*.py -q`
     （无 pytest 时用 `python3.12 -m unittest discover -s tests -p "test_review4_*.py"`，
     测试本身是 stdlib unittest 风格，零新增依赖）
   - dashboard：`python3.12 -m review4.serve --port 8766`，打开
-    http://127.0.0.1:8766
-  - 带关卡的评审：在评审命令上加 `--require-approval`，例如
+    http://127.0.0.1:8766（`--repo` 可改默认仓库；另需在启动 serve
+    的 shell 里 export 好模型 key，例如 SUOXIE_API_KEY，子进程会继承）
+  - 在 dashboard 上新建评审：列表页“新建评审”粘贴 merge SHA（整句
+    也行），仓库/provider/model 可改，人工审批开关默认开；点“创建评
+    审”后运行出现在列表里（先“启动中”），审批开时到关卡会停下等你点
+    批准；产物 report.json / review.json / run.json 写到该运行自己的
+    登记目录下。带关卡的评审：在评审命令上加 `--require-approval`，例如
     `python3.12 -m review4.run run --repo /Users/lijing/haier/MallApp --base <base> --head <head> --provider suoxie --model gpt-6.1-terra --output-dir /Users/lijing/review4-out --require-approval`
     （运行时 dashboard 里会出现等待审批的运行，点批准后继续）
 - **已知限制**：关卡只拦评审员阶段这一处；事实引擎跑完才到关卡，
   引擎本身的耗时省不掉。`--require-approval` 下运行会一直等到有人
   在 dashboard 点批准/拒绝（或 Ctrl-C）；不要对无人值守的批量任务
   开这个选项。Dashboard 只绑本机回环地址，不做鉴权，不要把它暴露
-  到公网。
+  到公网。创建入口不校验模型 key 是否存在：key 没设时评审子进程启
+  动后很快失败，watcher 把运行标为失败，runner.log 里有明确报错。
+  serve 重启不会杀掉已在跑的评审子进程（子进程继续跑，登记状态照
+  常更新）。
 

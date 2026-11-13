@@ -13,7 +13,9 @@ status.json shape::
     {
       "run_id": "...", "repo": "...", "base_sha": "...", "head_sha": "...",
       "provider": "...", "model": "...", "output_dir": "...",
-      "status": "running" | "waiting_approval" | "completed" | "failed" | "rejected",
+      "require_approval": true | false | null, "created_via": "dashboard" | "cli" | null,
+      "merge_sha": "..." | null,
+      "status": "starting" | "running" | "waiting_approval" | "completed" | "failed" | "rejected",
       "current_stage": "snapshot" | "diff" | "engine" | "gate" | "reviewer" | "assembler" | null,
       "started_at": "...", "ended_at": "..." | null, "error": null | "...",
       "stages": [{"name": "snapshot", "status": "completed", "ms": 123}, ...],
@@ -53,7 +55,7 @@ from . import diffparse  # noqa: E402
 #: Env var overriding the runs root (absolute or ~-expanded path).
 RUNS_ENV_VAR = "REVIEW4_RUNS_DIR"
 
-RUN_STATUSES = ("running", "waiting_approval", "completed", "failed", "rejected")
+RUN_STATUSES = ("starting", "running", "waiting_approval", "completed", "failed", "rejected")
 UNIT_STATUSES = ("pending", "waiting_approval", "approved", "rejected", "done")
 TERMINAL_STATUSES = ("completed", "failed", "rejected")
 
@@ -104,19 +106,44 @@ class RunRegistry:
 
     # -- create / read ----------------------------------------------------
 
-    def create_run(self, run_id: str, meta: dict | None = None) -> Path:
-        """Create the run directory and its initial status.json."""
+    def create_run(self, run_id: str, meta: dict | None = None,
+                   status: str = "running", extra: dict | None = None) -> Path:
+        """Create the run directory and its initial status.json.
+
+        When the run already has a status.json (the dashboard pre-created
+        it as "starting" before launching the runner), merge the meta
+        into it and keep the recorded status/stages — never clobber a
+        live run. ``extra`` carries dashboard fields (require_approval,
+        created_via, merge_sha). Fresh runs start at ``status``.
+        """
+        if status not in RUN_STATUSES:
+            raise ValueError(f"unknown run status {status!r}")
         run_dir = self.run_dir(run_id)
         run_dir.mkdir(parents=True, exist_ok=True)
-        status = {
+        meta = dict(meta or {})
+        existing = self.read_status(run_id)
+        if existing is not None:
+            for key in ("repo", "base_sha", "head_sha", "provider", "model",
+                        "output_dir"):
+                if meta.get(key) is not None:
+                    existing[key] = meta[key]
+            for key, value in (extra or {}).items():
+                if value is not None:
+                    existing[key] = value
+            runtime.write_json(self.status_path(run_id), existing)
+            return run_dir
+        status_doc = {
             "run_id": run_id,
-            "repo": (meta or {}).get("repo"),
-            "base_sha": (meta or {}).get("base_sha"),
-            "head_sha": (meta or {}).get("head_sha"),
-            "provider": (meta or {}).get("provider"),
-            "model": (meta or {}).get("model"),
-            "output_dir": (meta or {}).get("output_dir"),
-            "status": "running",
+            "repo": meta.get("repo"),
+            "base_sha": meta.get("base_sha"),
+            "head_sha": meta.get("head_sha"),
+            "provider": meta.get("provider"),
+            "model": meta.get("model"),
+            "output_dir": meta.get("output_dir"),
+            "require_approval": (extra or {}).get("require_approval"),
+            "created_via": (extra or {}).get("created_via"),
+            "merge_sha": (extra or {}).get("merge_sha"),
+            "status": status,
             "current_stage": None,
             "started_at": runtime.now(),
             "ended_at": None,
@@ -127,7 +154,7 @@ class RunRegistry:
             "units": [],
             "review": None,
         }
-        runtime.write_json(self.status_path(run_id), status)
+        runtime.write_json(self.status_path(run_id), status_doc)
         return run_dir
 
     def read_status(self, run_id: str) -> dict | None:

@@ -22,6 +22,9 @@
   button.danger { background: #dc2626; }
   button.danger:hover { background: #b91c1c; }
   button:disabled { opacity: .5; cursor: default; }
+  input[type="text"] { border: 1px solid #d1d5db; border-radius: 8px;
+           padding: 7px 10px; font-size: 13px; background: #fff; color: #1f2937; }
+  input[type="text"]:focus { outline: 2px solid #bfdbfe; border-color: #2563eb; }
   main { max-width: 1080px; margin: 0 auto; padding: 20px 24px 48px; }
   .card { background: #fff; border: 1px solid #e3e5e8; border-radius: 10px;
           padding: 16px 18px; margin-bottom: 16px; }
@@ -75,6 +78,35 @@
 
   <section id="view-list">
     <div class="card">
+      <h2>新建评审</h2>
+      <div class="row" style="margin-bottom:10px">
+        <label><input type="radio" name="create-mode" value="merge" checked> merge SHA</label>
+        <label><input type="radio" name="create-mode" value="base_head"> base + head</label>
+      </div>
+      <div id="create-merge-fields">
+        <label>merge 提交 SHA<br>
+        <input id="create-merge" type="text" placeholder="粘贴 merge 提交 SHA，或把 “merge xxx into xxxx …” 整句粘进来" style="width:100%"></label>
+        <p class="muted">后端自动算 base（分叉点）与 head（合入的分支头），不用你再找。</p>
+      </div>
+      <div id="create-basehead-fields" hidden>
+        <div class="row">
+          <label>base SHA<br><input id="create-base" type="text" placeholder="40 位提交 SHA" style="width:340px"></label>
+          <label>head SHA<br><input id="create-head" type="text" placeholder="40 位提交 SHA" style="width:340px"></label>
+        </div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label>仓库<br><input id="create-repo" type="text" style="width:340px"></label>
+        <label>provider<br><input id="create-provider" type="text" style="width:130px"></label>
+        <label>model<br><input id="create-model" type="text" style="width:150px"></label>
+        <label><input type="checkbox" id="create-approval" checked> 人工审批（进 AI review 前暂停确认）</label>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button id="btn-create">创建评审</button>
+        <span id="create-status" class="muted"></span>
+      </div>
+      <div id="create-error" class="error" hidden style="margin-top:10px"></div>
+    </div>
+    <div class="card">
       <h2>运行列表</h2>
       <table>
         <thead><tr><th>运行</th><th>MR</th><th>状态</th><th>当前阶段</th><th>耗时</th><th>开始时间</th></tr></thead>
@@ -100,8 +132,8 @@ const $ = (id) => document.getElementById(id);
 const MAX_PREVIEW_CHARS = 500000;
 const HUNK_LIST_LIMIT = 100;
 
-const RUN_LABEL = { running: "运行中", waiting_approval: "等待审批", completed: "已完成", failed: "失败", rejected: "已拒绝" };
-const RUN_CLASS = { running: "b-running", waiting_approval: "b-waiting", completed: "b-done", failed: "b-failed", rejected: "b-rejected" };
+const RUN_LABEL = { starting: "启动中", running: "运行中", waiting_approval: "等待审批", completed: "已完成", failed: "失败", rejected: "已拒绝" };
+const RUN_CLASS = { starting: "b-running", running: "b-running", waiting_approval: "b-waiting", completed: "b-done", failed: "b-failed", rejected: "b-rejected" };
 const STAGE_LABEL = { snapshot: "快照", diff: "diff", engine: "事实引擎", gate: "审批关卡", reviewer: "AI 评审", assembler: "组装" };
 const STAGE_STATUS_LABEL = { completed: "已完成", running: "进行中", failed: "失败", rejected: "已拒绝" };
 
@@ -164,7 +196,7 @@ async function loadList() {
         <td>${esc(durationOf(r))}</td>
         <td>${esc(fmtTime(r.started_at))}</td></tr>`;
     }).join("");
-    $("run-rows").innerHTML = rows || `<tr><td colspan="6" class="muted">暂无运行。先跑一次评审（可加 --require-approval），运行会出现在这里。</td></tr>`;
+    $("run-rows").innerHTML = rows || `<tr><td colspan="6" class="muted">暂无运行。用上面的“新建评审”创建一个，运行会出现在这里。</td></tr>`;
     $("run-rows").querySelectorAll("tr[data-run]").forEach((tr) => {
       tr.addEventListener("click", () => openDetail(tr.dataset.run));
     });
@@ -207,6 +239,10 @@ function pipelineHTML(d) {
     else if (u.status === "done") { gateStatus = "completed"; gateMeta = "已完成"; }
     else gateMeta = "待审批";
     if (gateStage && gateStage.ms != null) gateMeta += " · " + fmtMs(gateStage.ms);
+  } else if (d.require_approval === true) {
+    gateMeta = "将启用（人工审批已开启）";
+  } else if (d.require_approval === false) {
+    gateMeta = "已关闭";
   }
   const hunkStatus = diff && diff.status === "completed" ? "completed"
     : (diff ? diff.status : "pending");
@@ -242,21 +278,28 @@ async function loadDetail() {
     $("detail-title").textContent = currentRunId;
     $("detail-status").innerHTML = badge(d.status);
     const review = d.review || {};
+    const approvalText = d.require_approval === true ? "开启（进 AI review 前暂停确认）"
+      : d.require_approval === false ? "关闭（一路跑完）" : "未记录（CLI 老运行）";
     const body = `
       <div class="card"><h2>流水线</h2>${pipelineHTML(d)}
         <dl class="kv">
           <dt>仓库</dt><dd class="mono">${esc(d.repo || "—")}</dd>
           <dt>base → head</dt><dd class="mono">${esc(shortSha(d.base_sha))} → ${esc(shortSha(d.head_sha))}</dd>
+          ${d.merge_sha ? `<dt>merge SHA</dt><dd class="mono">${esc(d.merge_sha)}</dd>` : ""}
           <dt>模型</dt><dd>${esc(d.provider || "—")} / ${esc(d.model || "—")}</dd>
+          <dt>人工审批</dt><dd>${esc(approvalText)}</dd>
+          ${d.created_via ? `<dt>创建方式</dt><dd>${esc(d.created_via === "dashboard" ? "dashboard 新建" : d.created_via)}</dd>` : ""}
           <dt>输出目录</dt><dd class="mono">${esc(d.output_dir || "—")}</dd>
           <dt>开始 / 结束</dt><dd>${esc(fmtTime(d.started_at))} / ${esc(fmtTime(d.ended_at))}</dd>
           ${review.model_requests != null ? `<dt>模型调用</dt><dd>${esc(review.model_requests)} 次 · 输入 ${esc(review.tokens_in)} token · 输出 ${esc(review.tokens_out)} token · 定点核对 ${esc(review.spot_checks_used)} 次</dd>` : ""}
           ${d.error ? `<dt>错误</dt><dd>${esc(d.error)}</dd>` : ""}
         </dl>
       </div>
-      <div class="card"><h2>hunk 块（${(d.hunks || []).length} 个，为后续分批留位置）</h2>${hunkListHTML(d)}</div>`;
+      <div class="card"><h2>hunk 块（${(d.hunks || []).length} 个，为后续分批留位置）</h2>${hunkListHTML(d)}</div>
+      <div class="card"><h2>runner.log（最近 200 行）</h2><div id="run-log"><p class="muted">加载中…</p></div></div>`;
     $("detail-body").innerHTML = body;
     await loadGatePanel(d);
+    loadRunLog();
   } catch (e) { showError("加载运行详情失败：" + e.message); }
 }
 
@@ -336,6 +379,72 @@ async function loadGatePanel(d) {
     panel.innerHTML = `<div class="card"><h2>审批关卡</h2><p class="error">加载 prompt bundle 失败：${esc(e.message)}</p></div>`;
   }
 }
+
+// ---- runner log ----
+async function loadRunLog() {
+  const el = $("run-log");
+  if (!el || !currentRunId) return;
+  try {
+    const data = await api("/api/runs/" + encodeURIComponent(currentRunId) + "/log?lines=200");
+    const lines = data.lines || [];
+    el.innerHTML = lines.length
+      ? `<pre>${esc(lines.join("\n"))}</pre>${data.truncated ? `<p class="muted">只显示最后 ${lines.length} 行，共 ${data.total_lines} 行。</p>` : ""}`
+      : `<p class="muted">暂无 runner.log（评审进程尚未输出）。</p>`;
+  } catch (e) {
+    el.innerHTML = `<p class="muted">暂无 runner.log。</p>`;
+  }
+}
+
+// ---- create a review ----
+async function loadConfig() {
+  try {
+    const cfg = await api("/api/config");
+    $("create-repo").value = cfg.repo || "";
+    $("create-provider").value = cfg.provider || "";
+    $("create-model").value = cfg.model || "";
+  } catch (e) { /* leave the fields blank; the server still has defaults */ }
+}
+function createMode() {
+  return document.querySelector('input[name="create-mode"]:checked').value;
+}
+function syncCreateMode() {
+  const m = createMode();
+  $("create-merge-fields").hidden = m !== "merge";
+  $("create-basehead-fields").hidden = m !== "base_head";
+}
+async function submitCreate() {
+  const err = $("create-error");
+  err.hidden = true; err.textContent = "";
+  $("create-status").textContent = "创建中…";
+  $("btn-create").disabled = true;
+  const body = {
+    mode: createMode(),
+    repo: $("create-repo").value.trim(),
+    provider: $("create-provider").value.trim(),
+    model: $("create-model").value.trim(),
+    require_approval: $("create-approval").checked,
+  };
+  if (body.mode === "merge") body.merge_sha = $("create-merge").value;
+  else {
+    body.base_sha = $("create-base").value.trim();
+    body.head_sha = $("create-head").value.trim();
+  }
+  try {
+    const data = await api("/api/runs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    $("create-status").textContent = "已创建 " + data.run_id + "，正在启动…";
+    openDetail(data.run_id);
+  } catch (e) {
+    err.hidden = false; err.textContent = e.message;
+    $("create-status").textContent = "";
+  } finally { $("btn-create").disabled = false; }
+}
+document.querySelectorAll('input[name="create-mode"]').forEach((r) => r.addEventListener("change", syncCreateMode));
+$("btn-create").addEventListener("click", submitCreate);
+loadConfig();
 
 // ---- navigation / polling ----
 function openDetail(runId) {
