@@ -17,6 +17,10 @@ JSON API:
                                         in the background, returns run_id
   GET  /api/runs/<id>                  run detail (stages, hunks, units, gates)
   GET  /api/runs/<id>/log              last lines of runner.log
+  GET  /api/runs/<id>/review           final AI review conclusion
+                                        (verdict counts + full verdict list;
+                                        200 with available=false when the run
+                                        has no review.json yet)
   GET  /api/runs/<id>/gate[?unit=...]  prompt bundle of the waiting unit
   POST /api/runs/<id>/gate/approve     {"note": "..."} -> decision.json
   POST /api/runs/<id>/gate/reject      {"note": "..."} -> decision.json
@@ -114,6 +118,95 @@ def create_server(port: int = DEFAULT_PORT, runs_dir=None, repo=None,
                            default_model=default_model)
 
 
+# -- review conclusion --------------------------------------------------
+
+_VERDICT_KINDS = ("risk", "not_risk", "undetermined")
+
+
+def load_review_doc(registry: RunRegistry, run_id: str) -> dict | None:
+    """Parsed review.json for a run, or None when there is none to show.
+
+    Dashboard-created runs write review.json into their registry
+    directory (output_dir == run dir). CLI runs that registered
+    (--run-id/--runs-dir) keep it in their --output-dir, recorded in
+    status.json. Either location is accepted. Unreadable or malformed
+    files are treated as 'no review yet' — never an error.
+    """
+    status = registry.read_status(run_id)
+    if status is None:
+        return None
+    run_dir = registry.run_dir(run_id)
+    candidates = [run_dir / "review.json"]
+    output_dir = status.get("output_dir")
+    if isinstance(output_dir, str) and output_dir:
+        alt = Path(output_dir).expanduser() / "review.json"
+        if alt != candidates[0]:
+            candidates.append(alt)
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def summarize_review(doc: dict) -> dict:
+    """Counts, limitations, stats and the verdict list of a review doc.
+
+    Unknown verdict values are counted as undetermined so the total
+    always matches the number of verdicts. Per-verdict fields are
+    read defensively; a malformed verdict still shows up with empty
+    text rather than breaking the endpoint.
+    """
+    verdicts = doc.get("verdicts") if isinstance(doc, dict) else None
+    if not isinstance(verdicts, list):
+        verdicts = []
+    counts = {"risk": 0, "not_risk": 0, "undetermined": 0, "total": 0}
+    items = []
+    for v in verdicts:
+        if not isinstance(v, dict):
+            continue
+        verdict = v.get("verdict")
+        if verdict not in _VERDICT_KINDS:
+            verdict = "undetermined"
+        counts[verdict] += 1
+        counts["total"] += 1
+        ref = v.get("hunk_ref") or {}
+        if not isinstance(ref, dict):
+            ref = {}
+        items.append({
+            "id": v.get("id"),
+            "file": ref.get("file"),
+            "hunk": ref.get("hunk"),
+            "header": ref.get("header"),
+            "page": ref.get("page"),
+            "verdict": verdict,
+            "scope": v.get("scope"),
+            "reason": v.get("reason") or "",
+            "missing": v.get("missing"),
+            "report_item_refs": list(v.get("report_item_refs") or []),
+        })
+    stats = doc.get("stats") if isinstance(doc.get("stats"), dict) else {}
+    limitations = doc.get("limitations")
+    if not isinstance(limitations, list):
+        limitations = []
+    header = doc.get("header") if isinstance(doc.get("header"), dict) else {}
+    return {"counts": counts,
+            "limitations": [str(x) for x in limitations],
+            "stats": stats,
+            "partial": bool(header.get("partial")),
+            "verdicts": items}
+
+
+def review_counts_for_run(registry: RunRegistry, run_id: str) -> dict | None:
+    """Verdict counts for the run list, or None when no review.json."""
+    doc = load_review_doc(registry, run_id)
+    if doc is None:
+        return None
+    return summarize_review(doc)["counts"]
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -167,7 +260,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if path == "/api/runs":
-            return self._send_json(200, {"runs": self._registry.list_runs()})
+            runs = self._registry.list_runs()
+            for r in runs:
+                r["review_counts"] = review_counts_for_run(
+                    self._registry, r["run_id"])
+            return self._send_json(200, {"runs": runs})
         if path == "/api/config":
             return self._send_json(200, {
                 "repo": str(self.server.repo),
@@ -180,6 +277,9 @@ class _Handler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" \
                 and parts[3] == "log":
             return self._serve_run_log(parts[2], parse_qs(parsed.query))
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" \
+                and parts[3] == "review":
+            return self._serve_run_review(parts[2])
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" \
                 and parts[3] == "gate":
             unit = parse_qs(parsed.query).get("unit", [None])[0]
@@ -287,6 +387,31 @@ class _Handler(BaseHTTPRequestHandler):
                                      "head_sha": head, "merge_sha": merge_sha,
                                      "require_approval": require_approval,
                                      "output_dir": str(run_dir)})
+
+    def _serve_run_review(self, run_id: str):
+        """GET /api/runs/<id>/review: the run's final AI review conclusion.
+
+        Always 200 for a known run. When the run has no review.json yet
+        (still running, rejected at the gate, or a CLI run whose
+        --output-dir the dashboard cannot see), available=false with
+        zero counts — the UI shows '暂无结论' instead of an error.
+        """
+        try:
+            validate_run_id(run_id)
+        except ValueError:
+            return self._send_json(400, {"error": f"invalid run_id {run_id!r}"})
+        if self._registry.read_status(run_id) is None:
+            return self._send_json(404, {"error": f"unknown run {run_id}"})
+        doc = load_review_doc(self._registry, run_id)
+        if doc is None:
+            return self._send_json(200, {
+                "run_id": run_id, "available": False,
+                "counts": {"risk": 0, "not_risk": 0, "undetermined": 0,
+                           "total": 0},
+                "limitations": [], "stats": {}, "partial": False,
+                "verdicts": []})
+        return self._send_json(200, {"run_id": run_id, "available": True,
+                                     **summarize_review(doc)})
 
     def _serve_run_log(self, run_id: str, query: dict):
         try:

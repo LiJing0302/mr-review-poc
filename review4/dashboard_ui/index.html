@@ -39,6 +39,19 @@
   .b-failed { background: #fee2e2; color: #991b1b; }
   .b-rejected { background: #e5e7eb; color: #374151; }
   .b-pending { background: #f3f4f6; color: #6b7280; }
+  .b-risk { background: #fee2e2; color: #991b1b; }
+  .b-safe { background: #dcfce7; color: #166534; }
+  .b-undet { background: #fef3c7; color: #92400e; }
+  .stat-row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .stat { flex: 1 1 140px; min-width: 140px; border: 1px solid #e3e5e8;
+          border-radius: 10px; padding: 12px 14px; background: #fff; }
+  .stat .num { font-size: 26px; font-weight: 700; line-height: 1.2; }
+  .stat .lbl { color: #6b7280; font-size: 13px; margin-top: 2px; }
+  .stat.hot { background: #fee2e2; border-color: #fecaca; }
+  .stat.hot .num { color: #991b1b; }
+  .stat.ok .num { color: #166534; }
+  .stat.warn .num { color: #92400e; }
+  .filter-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0; }
   table { border-collapse: collapse; width: 100%; font-size: 13px; }
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #eef0f2; }
   th { color: #6b7280; font-weight: 600; }
@@ -109,8 +122,8 @@
     <div class="card">
       <h2>运行列表</h2>
       <table>
-        <thead><tr><th>运行</th><th>MR</th><th>状态</th><th>当前阶段</th><th>耗时</th><th>开始时间</th></tr></thead>
-        <tbody id="run-rows"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
+        <thead><tr><th>运行</th><th>MR</th><th>状态</th><th>结论</th><th>当前阶段</th><th>耗时</th><th>开始时间</th></tr></thead>
+        <tbody id="run-rows"><tr><td colspan="7" class="muted">加载中…</td></tr></tbody>
       </table>
     </div>
   </section>
@@ -167,6 +180,13 @@ function badge(status) {
   const cls = RUN_CLASS[status] || "b-pending";
   return `<span class="badge ${cls}">${esc(label)}</span>`;
 }
+function reviewCountsText(rc) {
+  if (!rc) return "—";
+  const risk = rc.risk
+    ? `<strong style="color:#991b1b">${esc(rc.risk)} 风险</strong>`
+    : `${esc(rc.risk)} 风险`;
+  return `${risk} · ${esc(rc.not_risk)} 通过 · ${esc(rc.undetermined)} 未判定`;
+}
 async function api(path, opts) {
   const res = await fetch(path, opts);
   const data = await res.json().catch(() => ({}));
@@ -192,11 +212,12 @@ async function loadList() {
         <td class="mono">${esc(String(r.run_id).slice(0, 12))}</td>
         <td class="mono">${esc(mr)}</td>
         <td>${badge(r.status)}</td>
+        <td>${reviewCountsText(r.review_counts)}</td>
         <td>${esc(stage)}</td>
         <td>${esc(durationOf(r))}</td>
         <td>${esc(fmtTime(r.started_at))}</td></tr>`;
     }).join("");
-    $("run-rows").innerHTML = rows || `<tr><td colspan="6" class="muted">暂无运行。用上面的“新建评审”创建一个，运行会出现在这里。</td></tr>`;
+    $("run-rows").innerHTML = rows || `<tr><td colspan="7" class="muted">暂无运行。用上面的“新建评审”创建一个，运行会出现在这里。</td></tr>`;
     $("run-rows").querySelectorAll("tr[data-run]").forEach((tr) => {
       tr.addEventListener("click", () => openDetail(tr.dataset.run));
     });
@@ -296,11 +317,78 @@ async function loadDetail() {
         </dl>
       </div>
       <div class="card"><h2>hunk 块（${(d.hunks || []).length} 个，为后续分批留位置）</h2>${hunkListHTML(d)}</div>
+      <div class="card"><h2>AI 评审结论</h2><div id="review-section"><p class="muted">加载中…</p></div></div>
       <div class="card"><h2>runner.log（最近 200 行）</h2><div id="run-log"><p class="muted">加载中…</p></div></div>`;
     $("detail-body").innerHTML = body;
     await loadGatePanel(d);
     loadRunLog();
+    loadReviewSection();
   } catch (e) { showError("加载运行详情失败：" + e.message); }
+}
+
+// ---- AI review conclusion ----
+const VERDICT_LABEL = { risk: "风险", not_risk: "无风险", undetermined: "未判定" };
+const VERDICT_CLASS = { risk: "b-risk", not_risk: "b-safe", undetermined: "b-undet" };
+const VERDICT_ORDER = { risk: 0, undetermined: 1, not_risk: 2 };
+let reviewFilter = "all";
+let currentReview = null;
+
+async function loadReviewSection() {
+  const el = $("review-section");
+  if (!el || !currentRunId) return;
+  try {
+    currentReview = await api("/api/runs/" + encodeURIComponent(currentRunId) + "/review");
+    renderReviewSection();
+  } catch (e) {
+    el.innerHTML = `<p class="muted">结论加载失败：${esc(e.message)}</p>`;
+  }
+}
+function renderReviewSection() {
+  const el = $("review-section");
+  if (!el) return;
+  const data = currentReview;
+  if (!data) { el.innerHTML = `<p class="muted">加载中…</p>`; return; }
+  if (!data.available) {
+    el.innerHTML = `<p class="muted">暂无结论（评审尚未完成，或该运行没有 review.json）。</p>`;
+    return;
+  }
+  const c = data.counts || { risk: 0, not_risk: 0, undetermined: 0, total: 0 };
+  const stats = data.stats || {};
+  const statsLine = (stats.model_requests != null)
+    ? `<p class="muted">模型调用 ${esc(stats.model_requests)} 次 · 耗时 ${esc(fmtMs(stats.duration_ms))} · 定点核对 ${esc(stats.spot_checks_used)} 次${data.partial ? " · 报告 partial" : ""}</p>` : "";
+  const lims = data.limitations || [];
+  let limHTML = "";
+  if (lims.length) {
+    const shown = lims.slice(0, 3).map((x) => `<li>${esc(x)}</li>`).join("");
+    const rest = lims.length > 3
+      ? `<details><summary>还有 ${lims.length - 3} 条限制</summary><ul>${lims.slice(3).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></details>` : "";
+    limHTML = `<div class="notice" style="margin-bottom:12px"><strong>注意：本次评审有 ${lims.length} 条限制</strong><ul style="margin:6px 0 0">${shown}</ul>${rest}</div>`;
+  }
+  const filters = [["all", "全部"], ["risk", "风险"], ["not_risk", "无风险"], ["undetermined", "未判定"]].map(([k, label]) => {
+    const n = k === "all" ? c.total : (c[k] || 0);
+    return `<button class="${reviewFilter === k ? "" : "secondary"}" data-filter="${k}">${esc(label)}（${esc(n)}）</button>`;
+  }).join("");
+  let rows = (data.verdicts || []).slice();
+  if (reviewFilter !== "all") rows = rows.filter((v) => v.verdict === reviewFilter);
+  rows.sort((a, b) => (VERDICT_ORDER[a.verdict] ?? 9) - (VERDICT_ORDER[b.verdict] ?? 9));
+  const body = rows.length ? `<table><thead><tr><th>结论</th><th>位置</th><th>理由</th><th>引用</th></tr></thead><tbody>${
+    rows.map((v) => `<tr><td><span class="badge ${VERDICT_CLASS[v.verdict] || "b-undet"}">${esc(VERDICT_LABEL[v.verdict] || v.verdict)}</span></td>
+    <td><div class="mono">${esc(v.file || "—")}</div><div class="mono muted">${esc(v.header || ("hunk " + (v.hunk ?? "—")))}</div></td>
+    <td>${esc(v.reason || "")}${v.missing ? `<div class="muted">未判定原因：${esc(v.missing)}</div>` : ""}</td>
+    <td class="mono">${esc((v.report_item_refs || []).join("、") || "—")}</td></tr>`).join("")
+  }</tbody></table>` : `<p class="muted">该筛选下暂无 verdict。</p>`;
+  el.innerHTML = `
+    <div class="stat-row">
+      <div class="stat ${c.risk ? "hot" : ""}"><div class="num">${esc(c.risk)}</div><div class="lbl">风险</div></div>
+      <div class="stat ok"><div class="num">${esc(c.not_risk)}</div><div class="lbl">无风险</div></div>
+      <div class="stat warn"><div class="num">${esc(c.undetermined)}</div><div class="lbl">未判定</div></div>
+    </div>
+    ${statsLine}${limHTML}
+    <div class="filter-row">${filters}</div>
+    ${body}`;
+  el.querySelectorAll("[data-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => { reviewFilter = btn.dataset.filter; renderReviewSection(); });
+  });
 }
 
 // ---- gate ----

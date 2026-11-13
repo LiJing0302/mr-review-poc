@@ -216,12 +216,27 @@ todo，本节不做分批。
   gate 流程）；关时不带，一路跑完。开关状态记在 status.json 的
   `require_approval` 里，运行详情展示（开启/关闭），流水线里的审批
   关卡节点也据此显示“将启用”或“已关闭”。
+- **AI 评审结论可视化（`GET /api/runs/<id>/review`）**：详情页“AI
+  评审结论”区块读 review.json：汇总卡片（风险 / 无风险 / 未判定三
+  个数，risk>0 时红色醒目）、limitations 非空时在顶部单独提示（前
+  3 条展开、其余折叠；模型超时致未判定一眼可见）、verdict 清单默认
+  按 risk → 未判定 → 无风险排序、可按 verdict 筛选（全部 / 风险 /
+  无风险 / 未判定），每条显示文件 + hunk header、verdict 徽标、
+  reason、missing（未判定原因）与引用的报告条目 id；附 stats（模型
+  调用次数、耗时、定点核对次数）。列表页每行显示结论计数（“1 风险 ·
+  3 通过 · 0 未判定”，无结论显示“—”）。接口读不到 review.json 时
+  返回 available=false（200，不报错）；CLI 运行的 review.json 若在
+  status.json 记录的 --output-dir 里，也能读到。评审员判断逻辑、
+  事实引擎、gate、创建入口均未动。
 - **测试**：`tests/test_review4_registry.py`（10 个）、
   `tests/test_review4_gate.py`（14 个，含关卡批准/拒绝的 Runner 端
   到端）、`tests/test_review4_serve.py`（6 个，线程内起服务 +
   http.client）、`tests/test_review4_create.py`（SHA 解析与提取、
-  base/head 推导、创建接口、关卡开关透传）。全量 227 个通过（基线
-  203 + 新增 24）。
+  base/head 推导、创建接口、关卡开关透传）、
+  `tests/test_review4_review_api.py`（review 接口：有结论、无
+  review.json、损坏的 review.json、CLI output-dir 回退、列表结论
+  计数；fixture review.json，无模型调用）。全量 234 个通过（基线
+  227 + 新增 7）。
 - **Mac 上跑**（python3.12）：
   - 测试：`python3.12 -m pytest tests/test_review4_*.py -q`
     （无 pytest 时用 `python3.12 -m unittest discover -s tests -p "test_review4_*.py"`，
