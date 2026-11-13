@@ -9,6 +9,15 @@ disk, never in logs, never in API responses, never in the prompt
 bundle, and never in the merged models config (that file only carries
 an env-var reference like ``$REVIEW4_CUSTOM_KEY_<provider_id>``).
 
+Built-in providers can be edited too, through "overrides": a partial
+record (only the fields the user changed) stored in the same
+``custom_models.json`` under ``"overrides"`` — ``examples/models.json``
+and every other repo file are never written. The effective provider is
+builtin + override; "恢复默认" deletes the override record (and the
+memory key). The same memory-key rules apply: a key typed in the
+dashboard lives only in ``_keys`` and reaches a review child only
+through its environment.
+
 At review launch the server builds a merged models.json (base config
 + the one custom provider) into the run's own registry directory and
 starts the runner with ``--models-config`` pointing at it. The key
@@ -106,6 +115,35 @@ def validate_env_var_name(value) -> str:
     return text
 
 
+def _normalise_model_list(value) -> list[str]:
+    """A model list from the API: a list, or a comma-separated string."""
+    if isinstance(value, str):
+        items = [m.strip() for m in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        items = [str(m).strip() for m in value]
+    else:
+        raise ValueError("模型名必须是字符串或用逗号分隔的多个模型名")
+    items = [m for m in items if m]
+    if not items:
+        raise ValueError("模型名不能为空")
+    return items
+
+
+def _defaults_of(provider: dict) -> dict:
+    """The four editable fields of a provider dict, in store shape."""
+    api_key = provider.get("apiKey") if isinstance(provider, dict) else None
+    models = provider.get("models") if isinstance(provider, dict) else None
+    return {
+        "base_url": provider.get("baseUrl") if isinstance(provider, dict) else None,
+        "api": provider.get("api") if isinstance(provider, dict) else None,
+        "models": [m.get("id") for m in models
+                   if isinstance(m, dict) and m.get("id")]
+                  if isinstance(models, list) else [],
+        "key_env_var": api_key[1:] if isinstance(api_key, str)
+                        and api_key.startswith("$") else None,
+    }
+
+
 def load_base_config(path=None) -> dict:
     """The base models.json (built-in providers). Raises RuntimeError
     with a Chinese message when it is missing or malformed."""
@@ -143,6 +181,7 @@ class CustomModelStore:
     def __init__(self, runs_root=None):
         self.path = custom_models_path(runs_root)
         self._providers: dict[str, dict] = {}
+        self._overrides: dict[str, dict] = {}
         self._keys: dict[str, str] = {}
         self._load()
 
@@ -159,7 +198,7 @@ class CustomModelStore:
             return
         providers = data.get("providers") if isinstance(data, dict) else None
         if not isinstance(providers, dict):
-            return
+            providers = {}
         for pid, rec in providers.items():
             if isinstance(rec, dict) and isinstance(rec.get("base_url"), str) \
                     and isinstance(rec.get("models"), list) and rec["models"]:
@@ -171,10 +210,28 @@ class CustomModelStore:
                     "key_env_var": rec.get("key_env_var") or None,
                     "created_at": rec.get("created_at"),
                 }
+        # Built-in overrides: partial records, only known fields kept.
+        overrides = data.get("overrides") if isinstance(data, dict) else None
+        if isinstance(overrides, dict):
+            for pid, rec in overrides.items():
+                if not isinstance(rec, dict):
+                    continue
+                clean: dict = {}
+                if isinstance(rec.get("base_url"), str):
+                    clean["base_url"] = rec["base_url"]
+                if isinstance(rec.get("api"), str):
+                    clean["api"] = rec["api"]
+                if isinstance(rec.get("models"), list) and rec["models"]:
+                    clean["models"] = [str(m) for m in rec["models"]]
+                if isinstance(rec.get("key_env_var"), str):
+                    clean["key_env_var"] = rec["key_env_var"]
+                if clean:
+                    self._overrides[pid] = clean
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        runtime.write_json(self.path, {"providers": self._providers})
+        runtime.write_json(self.path, {"providers": self._providers,
+                                       "overrides": self._overrides})
 
     # -- records ----------------------------------------------------------
 
@@ -225,39 +282,231 @@ class CustomModelStore:
         self._keys.pop(provider_id, None)
         self._save()
 
-    def set_key(self, provider_id: str, key: str) -> None:
-        """Store (or replace) a memory-only key for a custom provider."""
-        if provider_id not in self._providers:
+    # -- built-in overrides ----------------------------------------------
+
+    def list_overrides(self) -> list[dict]:
+        """Persisted override records, sorted by provider id."""
+        return [{"provider_id": pid, **dict(r)}
+                for pid, r in sorted(self._overrides.items())]
+
+    def get_override(self, provider_id: str) -> dict | None:
+        rec = self._overrides.get(provider_id)
+        return dict(rec) if rec else None
+
+    def has_override(self, provider_id: str) -> bool:
+        return bool(self._overrides.get(provider_id))
+
+    def effective_provider(self, provider_id: str,
+                           base_config: dict) -> dict | None:
+        """A built-in provider merged with its override (deep copy).
+
+        Model entries keep their extra fields (maxTokens,
+        contextWindow, samplingParams, ...) when the model id is
+        still listed; a newly added model id gets a plain entry.
+        Returns None when the provider is not a built-in.
+        """
+        builtin = builtin_providers(base_config).get(provider_id)
+        if builtin is None:
+            return None
+        eff = json.loads(json.dumps(builtin, ensure_ascii=False))
+        ov = self._overrides.get(provider_id) or {}
+        if "base_url" in ov:
+            eff["baseUrl"] = ov["base_url"]
+        if "api" in ov:
+            eff["api"] = ov["api"]
+        if "models" in ov:
+            old = eff.get("models") or []
+            by_id = {m.get("id"): m for m in old if isinstance(m, dict)}
+            eff["models"] = [dict(by_id[mid]) if mid in by_id else {"id": mid}
+                             for mid in ov["models"]]
+        if "key_env_var" in ov:
+            eff["apiKey"] = f"${ov['key_env_var']}"
+        return eff
+
+    def overridden_fields(self, provider_id: str,
+                          base_config: dict) -> list[str]:
+        """Editable fields whose effective value differs from the
+        built-in default (used for the '已覆盖' markers)."""
+        builtin = builtin_providers(base_config).get(provider_id)
+        if builtin is None:
+            return []
+        eff = self.effective_provider(provider_id, base_config)
+        d0, d1 = _defaults_of(builtin), _defaults_of(eff)
+        return [f for f in ("base_url", "api", "models", "key_env_var")
+                if d0.get(f) != d1.get(f)]
+
+    def _prune_override(self, provider_id: str, base_config: dict) -> None:
+        """Drop override fields equal to the built-in default, and drop
+        the record entirely when nothing is overridden (so '恢复默认'
+        has a clear meaning: the record exists iff something differs).
+        """
+        record = self._overrides.get(provider_id)
+        if not record:
+            return
+        builtin = builtin_providers(base_config).get(provider_id)
+        if builtin is not None:
+            defaults = _defaults_of(builtin)
+            for field in ("base_url", "api", "models", "key_env_var"):
+                if field in record and record[field] == defaults.get(field):
+                    del record[field]
+        real = [f for f in ("base_url", "api", "models", "key_env_var")
+                if f in record]
+        if real:
+            record["updated_at"] = runtime.now()
+        else:
+            self._overrides.pop(provider_id, None)
+
+    def set_override(self, provider_id: str, base_config: dict, *,
+                     base_url=None, api=None, models=None,
+                     key_env_var=None, key=None) -> dict:
+        """Edit a built-in provider. Only fields that differ from the
+        built-in default are kept in the override record.
+
+        Each field: None = leave unchanged, "" = clear this override
+        field (back to the built-in default). ``key`` (non-empty) is
+        stored in memory only. Returns the public provider info.
+        """
+        builtin = builtin_providers(base_config).get(provider_id)
+        if builtin is None:
+            raise ValueError(f"只能编辑内置 provider：{provider_id!r}")
+        record = dict(self._overrides.get(provider_id) or {})
+        if base_url is not None:
+            if base_url == "":
+                record.pop("base_url", None)
+            else:
+                record["base_url"] = validate_base_url(base_url)
+        if api is not None:
+            if api == "":
+                record.pop("api", None)
+            else:
+                record["api"] = validate_api_kind(api)
+        if models is not None:
+            if models == "" or models == []:
+                record.pop("models", None)
+            else:
+                record["models"] = _normalise_model_list(models)
+        if key_env_var is not None:
+            if key_env_var == "":
+                record.pop("key_env_var", None)
+            else:
+                record["key_env_var"] = validate_env_var_name(key_env_var)
+        secret = key.strip() if isinstance(key, str) else ""
+        if secret:
+            self._keys[provider_id] = secret
+        self._overrides[provider_id] = record
+        self._prune_override(provider_id, base_config)
+        self._save()
+        return self.public_provider_info(provider_id, base_config)
+
+    def update_custom(self, provider_id: str, *, base_url=None, api=None,
+                      models=None, key_env_var=None, key=None) -> dict:
+        """Edit a custom provider's own record (no override involved).
+
+        None = leave unchanged; key (non-empty) is stored in memory
+        only. Returns the public provider info.
+        """
+        rec = self._providers.get(provider_id)
+        if rec is None:
             raise ValueError(f"未知的自定义模型：{provider_id!r}")
+        if base_url is not None:
+            rec["base_url"] = validate_base_url(base_url)
+        if api is not None:
+            rec["api"] = validate_api_kind(api)
+        if models is not None:
+            rec["models"] = _normalise_model_list(models)
+        if key_env_var is not None:
+            rec["key_env_var"] = validate_env_var_name(key_env_var) or None
+        secret = key.strip() if isinstance(key, str) else ""
+        if secret:
+            self._keys[provider_id] = secret
+        self._save()
+        return self.public_info(provider_id)
+
+    def clear_override(self, provider_id: str) -> None:
+        """'恢复默认': drop the override record and the memory key."""
+        if provider_id not in self._overrides:
+            raise ValueError(f"该 provider 没有覆盖记录，无需恢复：{provider_id!r}")
+        del self._overrides[provider_id]
+        self._keys.pop(provider_id, None)
+        self._save()
+
+    def set_key(self, provider_id: str, key: str, base_config=None) -> None:
+        """Store (or replace) a memory-only key for any known provider
+        (custom or built-in). Unknown ids are rejected."""
+        if provider_id not in self._providers and \
+                provider_id not in builtin_providers(base_config):
+            raise ValueError(f"未知的 provider：{provider_id!r}")
         secret = key.strip() if isinstance(key, str) else ""
         if not secret:
             raise ValueError("key 不能为空")
         self._keys[provider_id] = secret
 
-    def set_key_env_var(self, provider_id: str, name: str) -> dict:
-        """Point a custom provider at an env var (persisted, no secret)."""
-        if provider_id not in self._providers:
-            raise ValueError(f"未知的自定义模型：{provider_id!r}")
+    def set_key_env_var(self, provider_id: str, name: str,
+                        base_config=None) -> dict:
+        """Point a provider at an env var (persisted, no secret).
+
+        Custom providers: the record's key_env_var. Built-ins: an
+        override field. Returns the updated record / public info.
+        """
         env_name = validate_env_var_name(name)
         if not env_name:
             raise ValueError("环境变量名不能为空")
-        self._providers[provider_id]["key_env_var"] = env_name
-        self._save()
-        return dict(self._providers[provider_id])
+        if provider_id in self._providers:
+            self._providers[provider_id]["key_env_var"] = env_name
+            self._save()
+            return dict(self._providers[provider_id])
+        if provider_id in builtin_providers(base_config):
+            record = dict(self._overrides.get(provider_id) or {})
+            record["key_env_var"] = env_name
+            self._overrides[provider_id] = record
+            self._prune_override(provider_id, base_config)
+            self._save()
+            return self.public_provider_info(provider_id, base_config)
+        raise ValueError(f"未知的 provider：{provider_id!r}")
 
     # -- key resolution -----------------------------------------------------
 
-    def key_source(self, provider_id: str) -> tuple[str, str | None]:
-        """("memory"|"env"|"none", env var name or None)."""
+    def _effective_env_var(self, provider_id: str,
+                           base_config=None) -> str | None:
+        """The env var name a provider's key comes from (override wins
+        over the built-in apiKey $VAR; custom records as before)."""
+        ov = self._overrides.get(provider_id) or {}
+        if ov.get("key_env_var"):
+            return ov["key_env_var"]
+        builtin = builtin_providers(base_config).get(provider_id)
+        if builtin:
+            api_key = builtin.get("apiKey")
+            if isinstance(api_key, str) and api_key.startswith("$"):
+                return api_key[1:]
+        rec = self._providers.get(provider_id)
+        if rec:
+            return rec.get("key_env_var")
+        return None
+
+    def key_source(self, provider_id: str,
+                   base_config=None) -> tuple[str, str | None]:
+        """("memory"|"env"|"none", env var name or None).
+
+        Priority: memory key > env var (override or built-in default).
+        "env" is reported even when the var is currently unset — the
+        caller (resolve_key / public info) decides whether that counts
+        as usable.
+        """
         if provider_id in self._keys:
             return "memory", key_env_var(provider_id)
-        rec = self._providers.get(provider_id)
-        if rec and rec.get("key_env_var"):
-            return "env", rec["key_env_var"]
+        if provider_id in self._providers:
+            rec = self._providers[provider_id]
+            if rec.get("key_env_var"):
+                return "env", rec["key_env_var"]
+            return "none", None
+        var = self._effective_env_var(provider_id, base_config)
+        if var:
+            return "env", var
         return "none", None
 
-    def resolve_key(self, provider_id: str) -> tuple[str, dict | None, str]:
-        """Resolve how a run gets this provider's key.
+    def resolve_key(self, provider_id: str,
+                    base_config=None) -> tuple[str, dict | None, str]:
+        """Resolve how a run gets this provider's key (custom or built-in).
 
         Returns (env_var_name, env_extra, source). ``env_extra`` is
         ``{var: key}`` for a memory key (pass it to the child env) and
@@ -265,47 +514,67 @@ class CustomModelStore:
         Raises ValueError with a Chinese message when no usable key
         is available — the caller turns it into a 400.
         """
-        if provider_id not in self._providers:
-            raise ValueError(f"未知的自定义模型：{provider_id!r}")
-        source, var_name = self.key_source(provider_id)
+        if provider_id not in self._providers and \
+                provider_id not in builtin_providers(base_config):
+            raise ValueError(f"未知的 provider：{provider_id!r}")
+        source, var_name = self.key_source(provider_id, base_config)
         if source == "memory":
             return var_name, {var_name: self._keys[provider_id]}, "memory"
         if source == "env":
             if not os.environ.get(var_name):
                 raise ValueError(
-                    f"环境变量 {var_name} 未设置：请在启动 serve 的 shell 里 "
-                    f"export {var_name}，或重新输入 key")
+                    f"环境变量 {var_name} 未设置：请在模型管理里输入 key，"
+                    f"或在启动 serve 的 shell 里 export {var_name}，"
+                    f"或提供环境变量名")
             return var_name, None, "env"
+        if provider_id in self._providers:
+            raise ValueError(
+                "该自定义模型未设置 key：请在创建评审时输入 key，或提供环境变量名")
         raise ValueError(
-            "该自定义模型未设置 key：请在创建评审时输入 key，或提供环境变量名")
+            "该内置模型未设置 key：请在模型管理里输入 key，或提供环境变量名")
 
     # -- merged config ------------------------------------------------------
 
     def merged_config(self, base_config: dict, provider_id: str) -> dict:
-        """Base config + this one custom provider.
+        """Base config + this one provider (custom, or an overridden
+        built-in).
 
         The provider's apiKey is only an env-var reference
         (``$<VAR>``); the merged dict never contains a key value.
-        Raises ValueError when the provider is unknown.
+        Raises ValueError when the provider is unknown, or when a
+        built-in has no override (no merged config is needed then).
         """
         record = self._providers.get(provider_id)
-        if record is None:
-            raise ValueError(f"未知的自定义模型：{provider_id!r}")
-        source, var_name = self.key_source(provider_id)
+        if record is not None:
+            source, var_name = self.key_source(provider_id)
+            if source == "none" or not var_name:
+                raise ValueError(
+                    "该自定义模型未设置 key：请在创建评审时输入 key，或提供环境变量名")
+            # key_source "env" is still mergeable even when the var is
+            # unset right now: the file only carries the reference;
+            # resolve_key() decides launch-time usability.
+            merged = json.loads(json.dumps(base_config, ensure_ascii=False))
+            providers = merged.setdefault("providers", {})
+            providers[provider_id] = {
+                "baseUrl": record["base_url"],
+                "api": record["api"],
+                "apiKey": f"${var_name}",
+                "models": [{"id": m} for m in record["models"]],
+            }
+            return merged
+        if provider_id not in builtin_providers(base_config):
+            raise ValueError(f"未知的 provider：{provider_id!r}")
+        if not self.has_override(provider_id):
+            raise ValueError(
+                f"该内置 provider 没有覆盖，无需合并配置：{provider_id!r}")
+        source, var_name = self.key_source(provider_id, base_config)
         if source == "none" or not var_name:
             raise ValueError(
-                "该自定义模型未设置 key：请在创建评审时输入 key，或提供环境变量名")
-        # key_source "env" is still mergeable even when the var is
-        # unset right now: the file only carries the reference;
-        # resolve_key() decides launch-time usability.
+                "该内置模型未设置 key：请在模型管理里输入 key，或提供环境变量名")
         merged = json.loads(json.dumps(base_config, ensure_ascii=False))
-        providers = merged.setdefault("providers", {})
-        providers[provider_id] = {
-            "baseUrl": record["base_url"],
-            "api": record["api"],
-            "apiKey": f"${var_name}",
-            "models": [{"id": m} for m in record["models"]],
-        }
+        eff = self.effective_provider(provider_id, base_config)
+        eff["apiKey"] = f"${var_name}"
+        merged.setdefault("providers", {})[provider_id] = eff
         return merged
 
     # -- public (API-safe) info --------------------------------------------
@@ -324,7 +593,53 @@ class CustomModelStore:
             "custom": True,
             "key_configured": source != "none",
             "key_source": source,
-            "key_env_var": var_name,
+            # The configured env var name (what the edit form shows);
+            # key_source says where the key actually comes from.
+            "key_env_var": rec.get("key_env_var"),
+            "overridden": False,
+            "overridden_fields": [],
+            "defaults": None,
+        }
+
+    def public_provider_info(self, provider_id: str,
+                             base_config: dict) -> dict | None:
+        """API-safe record for a built-in provider: effective values
+        (builtin + override), which fields are overridden, the
+        built-in defaults, and the key status. Never contains a key.
+
+        key_source is "memory" when a memory key is set, "env" only
+        when the env var is actually set right now, else "none" — so
+        the create form can show the key fields whenever the model
+        currently has no usable key.
+        """
+        eff = self.effective_provider(provider_id, base_config)
+        if eff is None:
+            return None
+        source, var = self.key_source(provider_id, base_config)
+        if source == "memory":
+            configured, reported = True, "memory"
+        elif source == "env" and var and os.environ.get(var):
+            configured, reported = True, "env"
+        else:
+            configured, reported = False, "none"
+        fields = self.overridden_fields(provider_id, base_config)
+        builtin = builtin_providers(base_config)[provider_id]
+        return {
+            "provider": provider_id,
+            "base_url": eff.get("baseUrl"),
+            "api": eff.get("api"),
+            "models": [m.get("id") for m in (eff.get("models") or [])
+                       if isinstance(m, dict) and m.get("id")],
+            "custom": False,
+            "key_configured": configured,
+            "key_source": reported,
+            # The configured env var name (override or built-in
+            # default); key_source says where the key actually comes
+            # from. The memory key's synthetic $VAR never shows here.
+            "key_env_var": self._effective_env_var(provider_id, base_config),
+            "overridden": bool(fields),
+            "overridden_fields": fields,
+            "defaults": _defaults_of(builtin),
         }
 
 

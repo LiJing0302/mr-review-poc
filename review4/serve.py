@@ -25,9 +25,19 @@ JSON API:
   POST /api/runs/<id>/gate/approve     {"note": "..."} -> decision.json
   POST /api/runs/<id>/gate/reject      {"note": "..."} -> decision.json
   GET  /api/models                      model providers (built-in from
-                                        models.json + custom ones; no keys)
+                                        models.json + custom ones; no keys).
+                                        Built-ins report effective values
+                                        (builtin + override), which fields
+                                        are overridden, and the built-in
+                                        defaults.
   POST /api/models                      add a custom model (base_url,
                                         model, api, key and/or key env var)
+  PUT  /api/models/<provider>          edit a provider: a custom model's
+                                        own record, or a built-in's
+                                        override (base_url, models, api,
+                                        key, key env var; key is memory-only)
+  POST /api/models/<provider>/reset    drop a built-in's override and its
+                                        memory key ("恢复默认")
   DELETE /api/models/<provider>        delete a custom model (built-in
                                         providers cannot be deleted)
 """
@@ -312,9 +322,19 @@ class _Handler(BaseHTTPRequestHandler):
             return self._serve_create_run()
         if len(parts) == 2 and parts[0] == "api" and parts[1] == "models":
             return self._serve_add_model()
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "models" \
+                and parts[3] == "reset":
+            return self._serve_reset_model(parts[2])
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "runs" \
                 and parts[3] == "gate" and parts[4] in ("approve", "reject"):
             return self._serve_decide(parts[2], parts[4])
+        return self._send_json(404, {"error": f"unknown route {parsed.path}"})
+
+    def do_PUT(self):
+        parsed = urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "models":
+            return self._serve_edit_model(parts[2])
         return self._send_json(404, {"error": f"unknown route {parsed.path}"})
 
     def do_DELETE(self):
@@ -339,10 +359,14 @@ class _Handler(BaseHTTPRequestHandler):
     def _serve_models(self):
         """GET /api/models: built-in + custom providers (no keys ever).
 
-        Each entry: provider, base_url, api, models, custom,
-        key_configured, key_source ("memory"|"env"|"none"), key_env_var.
-        A broken base models.json degrades to builtins=[] with a
-        warning instead of failing the endpoint.
+        Built-ins report effective values (builtin + override), which
+        fields are overridden, and the built-in defaults; customs
+        report their own record. Each entry: provider, base_url, api,
+        models, custom, key_configured, key_source
+        ("memory"|"env"|"none"), key_env_var, overridden,
+        overridden_fields, defaults. A broken base models.json
+        degrades to builtins=[] with a warning instead of failing
+        the endpoint.
         """
         store = self.server.custom_models
         try:
@@ -352,8 +376,10 @@ class _Handler(BaseHTTPRequestHandler):
             base = {}
             warning = str(exc)
         providers = []
-        for pid, p in sorted(custom_mod.builtin_providers(base).items()):
-            providers.append(custom_mod.public_builtin_info(pid, p))
+        for pid in sorted(custom_mod.builtin_providers(base)):
+            info = store.public_provider_info(pid, base)
+            if info is not None:
+                providers.append(info)
         for rec in store.list_records():
             info = store.public_info(rec["provider_id"])
             if info is not None:
@@ -364,6 +390,64 @@ class _Handler(BaseHTTPRequestHandler):
         if warning:
             body["warning"] = warning
         return self._send_json(200, body)
+
+    def _serve_edit_model(self, provider_id: str):
+        """PUT /api/models/<provider>: edit a provider.
+
+        Body: {"base_url": "...", "models": ["..."] | "a, b",
+               "api": "openai-completions" | "openai-responses",
+               "key": "..." (optional, empty = keep),
+               "key_env_var": "..." (optional, empty = back to default)}.
+        Only fields present in the body are changed. Custom providers
+        edit their own record; built-ins get an override record (the
+        base models.json is never written). The key is kept in serve
+        memory only; the response never contains it.
+        """
+        body = self._read_json_body()
+        store = self.server.custom_models
+        try:
+            base = custom_mod.load_base_config()
+        except RuntimeError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        models = body.get("models")
+        if models is None and body.get("model") is not None:
+            models = body.get("model")
+        kwargs = {"base_url": body.get("base_url"), "api": body.get("api"),
+                  "models": models, "key_env_var": body.get("key_env_var"),
+                  "key": body.get("key")}
+        kwargs = {k: v for k, v in kwargs.items() if v is not None}
+        try:
+            if store.get(provider_id) is not None:
+                info = store.update_custom(provider_id, **kwargs)
+            elif provider_id in custom_mod.builtin_providers(base):
+                info = store.set_override(provider_id, base, **kwargs)
+            else:
+                return self._send_json(
+                    404, {"error": f"未知的 provider：{provider_id}"})
+        except ValueError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        return self._send_json(200, {"provider": info})
+
+    def _serve_reset_model(self, provider_id: str):
+        """POST /api/models/<provider>/reset: restore a built-in's
+        defaults (drop its override record and its memory key)."""
+        store = self.server.custom_models
+        try:
+            base = custom_mod.load_base_config()
+        except RuntimeError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        if store.get(provider_id) is not None:
+            return self._send_json(
+                400, {"error": f"自定义模型没有“恢复默认”，请用删除：{provider_id}"})
+        if provider_id not in custom_mod.builtin_providers(base):
+            return self._send_json(
+                404, {"error": f"未知的 provider：{provider_id}"})
+        try:
+            store.clear_override(provider_id)
+        except ValueError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        info = store.public_provider_info(provider_id, base)
+        return self._send_json(200, {"ok": True, "provider": info})
 
     def _serve_add_model(self):
         """POST /api/models: register a custom provider.
@@ -425,8 +509,12 @@ class _Handler(BaseHTTPRequestHandler):
         (inline, per-run) refresh the stored key source first; the key
         is then resolved, a merged models config is written into the
         run dir, and the spawn command gets --models-config plus the
-        key in the child env only. No key ever appears in the response,
-        the config file, or the command line.
+        key in the child env only. Built-in providers get the same
+        treatment: "key"/"key_env_var" refresh the memory key or the
+        override, the key is resolved (missing key = 400 here, not a
+        runner failure), and an overridden built-in also gets a merged
+        config. No key ever appears in the response, the config file,
+        or the command line.
         """
         body = self._read_json_body()
         mode = body.get("mode") or "merge"
@@ -462,15 +550,24 @@ class _Handler(BaseHTTPRequestHandler):
         except (ValueError, RuntimeError) as exc:
             return self._send_json(400, {"error": str(exc)})
 
-        # Custom model: resolve the key and build the merged config
-        # (base models.json + this one provider, apiKey as $VAR only).
-        # This happens before the run is registered, so a key error
-        # fails fast with 400 and leaves no stray "starting" run.
-        # Unknown providers pass through unchanged, exactly as before
-        # (the runner fails later with a clear error).
+        # Model key check + merged config. This happens before the run
+        # is registered, so a key error fails fast with 400 and leaves
+        # no stray "starting" run. Unknown providers pass through
+        # unchanged, exactly as before (the runner fails later with a
+        # clear error). Built-ins now get the same key check as custom
+        # models: a missing key is a 400 here, not a runner failure.
+        # An overridden built-in is launched like a custom model (a
+        # merged config in the run dir, apiKey as $VAR only, key in
+        # the child env only); an untouched built-in uses the base
+        # models.json as before.
         merged_config = None
         models_env_extra = None
-        custom = self.server.custom_models.get(provider)
+        try:
+            base_config = custom_mod.load_base_config()
+        except RuntimeError:
+            base_config = {}
+        store = self.server.custom_models
+        custom = store.get(provider)
         if custom is not None:
             if model not in custom["models"]:
                 return self._send_json(400, {"error": (
@@ -480,15 +577,35 @@ class _Handler(BaseHTTPRequestHandler):
                 inline_key = body.get("key")
                 inline_env = body.get("key_env_var")
                 if isinstance(inline_key, str) and inline_key.strip():
-                    self.server.custom_models.set_key(provider, inline_key)
+                    store.set_key(provider, inline_key)
                 elif isinstance(inline_env, str) and inline_env.strip():
-                    self.server.custom_models.set_key_env_var(
-                        provider, inline_env)
+                    store.set_key_env_var(provider, inline_env)
                 _env_var, models_env_extra, _source = \
-                    self.server.custom_models.resolve_key(provider)
+                    store.resolve_key(provider)
                 base_config = custom_mod.load_base_config()
-                merged_config = self.server.custom_models.merged_config(
-                    base_config, provider)
+                merged_config = store.merged_config(base_config, provider)
+            except (ValueError, RuntimeError) as exc:
+                return self._send_json(400, {"error": str(exc)})
+        elif provider in custom_mod.builtin_providers(base_config):
+            if model not in [m.get("id") for m in
+                             (store.effective_provider(provider, base_config)
+                              or {}).get("models") or []
+                             if isinstance(m, dict)]:
+                return self._send_json(400, {"error": (
+                    f"内置 provider {provider} 下没有模型 {model}，"
+                    "请检查模型名或在模型管理里编辑")})
+            try:
+                inline_key = body.get("key")
+                inline_env = body.get("key_env_var")
+                if isinstance(inline_key, str) and inline_key.strip():
+                    store.set_key(provider, inline_key, base_config)
+                elif isinstance(inline_env, str) and inline_env.strip():
+                    store.set_key_env_var(provider, inline_env, base_config)
+                _env_var, models_env_extra, _source = \
+                    store.resolve_key(provider, base_config)
+                if store.has_override(provider):
+                    merged_config = store.merged_config(
+                        base_config, provider)
             except (ValueError, RuntimeError) as exc:
                 return self._send_json(400, {"error": str(exc)})
 

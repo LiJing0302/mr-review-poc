@@ -7,6 +7,7 @@ replaced by a fake that records argv instead of launching a review.
 """
 import http.client
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -183,6 +185,15 @@ class TestCreateEndpoint(unittest.TestCase):
         self.merge, self.base, self.head = _make_merge_repo(self.repo)
         self.runs_root = root / "runs"
         self.calls = []
+        # The create endpoint now checks the built-in provider's key
+        # before spawning; these tests are about merge/base-head
+        # resolution, so give the default provider a fake key for the
+        # duration of the test (key checking itself is covered in
+        # test_review4_model_edit.py).
+        self._key_env = mock.patch.dict(
+            os.environ, {"SUOXIE_API_KEY": "test-key-create"})
+        self._key_env.start()
+        self.addCleanup(self._key_env.stop)
         self.server = create_server(0, self.runs_root, repo=self.repo)
         self.server.spawn_review = self._fake_spawn
         self.port = self.server.server_address[1]

@@ -126,10 +126,10 @@
       </div>
       <div id="create-key-fields" hidden style="margin-top:10px">
         <div class="row">
-          <label>key（该模型重启后未设置）<br><input id="create-key" type="password" placeholder="只存内存，不写盘" style="width:340px" autocomplete="off"></label>
+          <label>key（该模型目前未设置）<br><input id="create-key" type="password" placeholder="只存内存，不写盘" style="width:340px" autocomplete="off"></label>
           <label>或环境变量名<br><input id="create-key-env" type="text" placeholder="如 MY_MODEL_API_KEY（可选）" style="width:200px"></label>
         </div>
-        <p class="muted">这个自定义模型的 key 在 serve 重启后丢了：重新输入 key，或填一个 serve 环境里已有的变量名。</p>
+        <p class="muted">这个模型的 key 尚未设置：重新输入 key，或填一个 serve 环境里已有的变量名。</p>
       </div>
       <div class="row" style="margin-top:12px">
         <button id="btn-create">创建评审</button>
@@ -143,7 +143,26 @@
         <thead><tr><th>provider</th><th>模型</th><th>接口</th><th>base_url</th><th>key</th><th></th></tr></thead>
         <tbody id="model-rows"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
       </table>
-      <p class="muted">自定义模型保存在 ~/.cache/review4/custom_models.json（不含 key）；key 只在 serve 内存里，重启后需重新输入。内置 provider 来自 models.json，不能删除。</p>
+      <p class="muted">内置 provider 可以编辑：改 base_url、模型名、接口类型、key 或环境变量名，改动只写覆盖记录到 ~/.cache/review4/custom_models.json，不改 models.json；点“恢复默认”回到 models.json 原值。自定义模型保存在同一个文件里（不含 key），编辑改它自己的配置。key 只在 serve 内存里，重启后需重新输入。</p>
+      <div id="edit-model-form" hidden style="margin-top:12px;border-top:1px solid #e5e7eb;padding-top:12px">
+        <h3 style="margin:0 0 10px">编辑模型 <span id="edit-model-name" class="mono"></span></h3>
+        <div class="row">
+          <label>base_url <span id="edit-base-url-tag"></span><br><input id="edit-base-url" type="text" style="width:340px"></label>
+          <label>模型名（多个用逗号分隔） <span id="edit-models-tag"></span><br><input id="edit-models" type="text" style="width:340px"></label>
+          <label>接口类型 <span id="edit-api-tag"></span><br><select id="edit-api"><option value="openai-completions">completions</option><option value="openai-responses">responses</option></select></label>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <label>key（留空表示不改）<br><input id="edit-key" type="password" placeholder="只存内存，不写盘" style="width:340px" autocomplete="off"></label>
+          <label>环境变量名 <span id="edit-key-env-tag"></span><br><input id="edit-key-env" type="text" placeholder="留空表示用默认" style="width:200px"></label>
+        </div>
+        <p class="muted" id="edit-model-note"></p>
+        <div class="row" style="margin-top:8px">
+          <button id="btn-edit-save">保存</button>
+          <button class="secondary" id="btn-edit-cancel">取消</button>
+          <span id="edit-status" class="muted"></span>
+        </div>
+        <div id="edit-error" class="error" hidden style="margin-top:10px"></div>
+      </div>
     </div>
     <div class="card">
       <h2>运行列表</h2>
@@ -512,15 +531,19 @@ async function loadRunLog() {
 // ---- models ----
 let modelOptions = [];   // {provider, model, custom, key_source, key_env_var}
 let modelDefaults = {};  // {provider, model}
+let modelProviders = {}; // provider -> full /api/models entry (effective values)
+let editingProvider = null;
 async function loadModels() {
   try {
     const data = await api("/api/models");
     modelDefaults = data.defaults || {};
     modelOptions = [];
+    modelProviders = {};
     const sel = $("create-model-select");
     sel.innerHTML = "";
     const groups = { "内置": [], "自定义": [] };
     for (const p of (data.providers || [])) {
+      modelProviders[p.provider] = p;
       for (const m of (p.models || [])) {
         const opt = { provider: p.provider, model: m, custom: !!p.custom,
                       key_source: p.key_source, key_env_var: p.key_env_var };
@@ -537,7 +560,7 @@ async function loadModels() {
         const o = document.createElement("option");
         o.value = String(opt.index);
         o.textContent = opt.provider + " / " + opt.model +
-          (opt.custom && opt.key_source === "none" ? "（key 未设置）" : "");
+          (opt.key_source === "none" ? "（key 未设置）" : "");
         g.appendChild(o);
       }
       sel.appendChild(g);
@@ -561,14 +584,29 @@ function renderModelTable(providers) {
     const keyText = p.key_configured
       ? (p.key_source === "memory" ? "已设置（内存）"
          : "环境变量：" + (p.key_env_var || "")) : "未设置";
+    const ov = p.overridden
+      ? ` <span class="badge b-waiting">已覆盖：${esc((p.overridden_fields || []).join("、"))}</span>` : "";
+    const edit = `<button class="secondary" data-edit-model="${esc(p.provider)}">编辑</button>`;
+    const reset = (!p.custom && p.overridden)
+      ? ` <button class="secondary" data-reset-model="${esc(p.provider)}">恢复默认</button>` : "";
     const del = p.custom
-      ? `<button class="secondary" data-del-model="${esc(p.provider)}">删除</button>` : "";
-    return `<tr><td class="mono">${esc(p.provider)}${p.custom ? "（自定义）" : ""}</td>` +
+      ? ` <button class="secondary" data-del-model="${esc(p.provider)}">删除</button>` : "";
+    return `<tr><td class="mono">${esc(p.provider)}${p.custom ? "（自定义）" : ""}${ov}</td>` +
       `<td class="mono">${(p.models || []).map(esc).join("<br>")}</td>` +
       `<td>${esc(p.api || "")}</td><td class="mono">${esc(p.base_url || "")}</td>` +
-      `<td>${esc(keyText)}</td><td>${del}</td></tr>`;
+      `<td>${esc(keyText)}</td><td>${edit}${reset}${del}</td></tr>`;
   }).join("");
   $("model-rows").innerHTML = rows || `<tr><td colspan="6" class="muted">暂无模型。</td></tr>`;
+  $("model-rows").querySelectorAll("[data-edit-model]").forEach((b) =>
+    b.addEventListener("click", () => openEditModel(b.dataset.editModel)));
+  $("model-rows").querySelectorAll("[data-reset-model]").forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (!confirm("恢复默认会清掉 " + b.dataset.resetModel + " 的覆盖记录和内存 key，回到 models.json 原值。确定吗？")) return;
+      try {
+        await api("/api/models/" + encodeURIComponent(b.dataset.resetModel) + "/reset", { method: "POST" });
+        loadModels();
+      } catch (e) { showError(e.message); }
+    }));
   $("model-rows").querySelectorAll("[data-del-model]").forEach((b) =>
     b.addEventListener("click", async () => {
       if (!confirm("删除自定义模型 " + b.dataset.delModel + "？配置与内存 key 一并清除。")) return;
@@ -578,6 +616,69 @@ function renderModelTable(providers) {
       } catch (e) { showError(e.message); }
     }));
 }
+function fieldTag(info, field) {
+  if (!info || info.custom) return "";
+  const overridden = (info.overridden_fields || []).includes(field);
+  const d = (info.defaults || {})[field];
+  const defText = field === "models" ? (d || []).join(", ")
+    : (d == null || d === "" ? "—" : d);
+  return `<span class="muted">默认：${esc(defText)}</span>` +
+    (overridden ? ` <span class="badge b-waiting">已覆盖</span>` : "");
+}
+function openEditModel(pid) {
+  const info = modelProviders[pid];
+  if (!info) return;
+  editingProvider = pid;
+  $("edit-model-name").textContent = pid + (info.custom ? "（自定义）" : "（内置）");
+  $("edit-base-url").value = info.base_url || "";
+  $("edit-models").value = (info.models || []).join(", ");
+  $("edit-api").value = info.api || "openai-completions";
+  $("edit-key").value = "";
+  $("edit-key-env").value = info.key_env_var || "";
+  $("edit-base-url-tag").innerHTML = fieldTag(info, "base_url");
+  $("edit-models-tag").innerHTML = fieldTag(info, "models");
+  $("edit-api-tag").innerHTML = fieldTag(info, "api");
+  $("edit-key-env-tag").innerHTML = fieldTag(info, "key_env_var");
+  $("edit-model-note").textContent = info.custom
+    ? "自定义模型：保存后直接改它自己的配置；key 只存内存，服务重启后要重填。"
+    : "内置模型：保存后只写覆盖记录到 ~/.cache/review4/custom_models.json，不改 models.json；key 只存内存，服务重启后要重填。点“恢复默认”可清掉覆盖回到 models.json 原值。";
+  $("edit-error").hidden = true;
+  $("edit-status").textContent = "";
+  $("edit-model-form").hidden = false;
+  $("edit-model-form").scrollIntoView();
+}
+async function submitEditModel() {
+  const err = $("edit-error");
+  err.hidden = true; err.textContent = "";
+  $("edit-status").textContent = "保存中…";
+  $("btn-edit-save").disabled = true;
+  try {
+    if (!editingProvider) throw new Error("请先点某一行的“编辑”");
+    await api("/api/models/" + encodeURIComponent(editingProvider), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        base_url: $("edit-base-url").value.trim(),
+        models: $("edit-models").value.split(",").map((s) => s.trim()).filter(Boolean),
+        api: $("edit-api").value,
+        key: $("edit-key").value,
+        key_env_var: $("edit-key-env").value.trim(),
+      }),
+    });
+    $("edit-status").textContent = "已保存";
+    $("edit-model-form").hidden = true;
+    editingProvider = null;
+    await loadModels();
+  } catch (e) {
+    err.hidden = false; err.textContent = e.message;
+    $("edit-status").textContent = "";
+  } finally { $("btn-edit-save").disabled = false; }
+}
+$("btn-edit-save").addEventListener("click", submitEditModel);
+$("btn-edit-cancel").addEventListener("click", () => {
+  $("edit-model-form").hidden = true;
+  editingProvider = null;
+});
 function selectedModel() {
   const v = $("create-model-select").value;
   if (v === "custom") return null;
@@ -586,7 +687,7 @@ function selectedModel() {
 function syncModelSelect() {
   const opt = selectedModel();
   $("create-custom-fields").hidden = $("create-model-select").value !== "custom";
-  $("create-key-fields").hidden = !(opt && opt.custom && opt.key_source === "none");
+  $("create-key-fields").hidden = !(opt && opt.key_source === "none");
 }
 
 // ---- create a review ----
@@ -644,7 +745,7 @@ async function submitCreate() {
       require_approval: $("create-approval").checked,
     };
     if (sel !== "custom" && !$("create-key-fields").hidden) {
-      // Existing custom provider whose key was lost on restart:
+      // Existing provider (custom or built-in) whose key is not set:
       // re-enter it here; the server stores it in memory for this run.
       body.key = $("create-key").value;
       body.key_env_var = $("create-key-env").value.trim();

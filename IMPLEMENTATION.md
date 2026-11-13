@@ -255,9 +255,10 @@ todo，本节不做分批。
   引擎本身的耗时省不掉。`--require-approval` 下运行会一直等到有人
   在 dashboard 点批准/拒绝（或 Ctrl-C）；不要对无人值守的批量任务
   开这个选项。Dashboard 只绑本机回环地址，不做鉴权，不要把它暴露
-  到公网。创建入口不校验模型 key 是否存在：key 没设时评审子进程启
-  动后很快失败，watcher 把运行标为失败，runner.log 里有明确报错。
-  serve 重启不会杀掉已在跑的评审子进程（子进程继续跑，登记状态照
+  到公网。创建入口现在会校验已知 provider（内置与自定义）的 key：
+  没设时直接返回中文 400，不建运行；只有未知 provider 仍直通，评审
+  子进程启动后很快失败，watcher 把运行标为失败，runner.log 里有明
+  确报错。serve 重启不会杀掉已在跑的评审子进程（子进程继续跑，登记状态照
   常更新）。
 
 - **模型切换（2026-11-13，`review4/custom_models.py` + serve `/api/models`）**：
@@ -284,8 +285,8 @@ todo，本节不做分批。
     如 `$REVIEW4_CUSTOM_KEY_<provider_id>`），写到该 run 自己的登记
     目录 `models.json`（临时文件，不进仓库），启动命令加
     `--models-config` 指向它。已有 provider 走原有 models.json，不变。
-    未知 provider 仍直通（runner 之后再失败），创建接口不对内置
-    provider 做 models.json 校验。
+    未知 provider 仍直通（runner 之后再失败）。内置 provider 的 key
+    检查与覆盖后合并配置见下一条“内置模型编辑”。
   - **模型管理**：dashboard 上“模型”区域列出全部 provider（内置 +
     自定义，含接口、base_url、key 状态）；自定义的可删除（删配置，内
     存里的 key 一并清掉），内置的不能删（400）。key 丢了的自定义模型
@@ -306,3 +307,34 @@ todo，本节不做分批。
     环境变量来源要求变量在启动 serve 的 shell 里已 export（dashboard
     上只填变量名，不替你设值）。删除自定义模型不影响已在跑的评审子
     进程（它手里已有合并配置与环境 key）。
+- **内置模型编辑（2026-11-13，`review4/custom_models.py` 覆盖记录 + serve
+  `PUT /api/models/<provider>` / `POST /api/models/<provider>/reset`）**：
+  模型列表每一行（内置的也有）都有“编辑”按钮，表单预填当前生效值
+  （base_url、模型名、接口类型、key、环境变量名），每项旁标内置默认
+  值、被覆盖过的项打“已覆盖”标记；key 是 password 输入框，空着表示
+  不改。编辑内置 provider 时非密钥字段以“覆盖记录”存到同一个
+  `custom_models.json` 的 `overrides` 区（只存与内置默认值不同的字段），
+  **绝不改写 examples/models.json 或仓库里的任何文件**；编辑自定义模型
+  时直接改它自己的存储记录。`GET /api/models` 返回每个 provider 的生
+  效值、哪些字段被覆盖过、内置默认值、key 状态。被编辑过的内置行有
+  “恢复默认”按钮：清掉覆盖记录和内存 key，回到 models.json 原值。
+  key 照旧只进 serve 进程内存（优先级：内存 key > 环境变量，名字取
+  覆盖记录或 models.json 默认）；服务重启后内存 key 丢失，创建评审时
+  出现补填 key 的输入框（内置模型也一样）。创建评审时内置 provider
+  也要过 key 检查：没有可用 key 返回中文 400，不再让 runner 之后再
+  失败；被覆盖过的内置 provider 走与自定义模型相同的合并配置机制
+  （合并配置写到 run 登记目录，apiKey 只写 `$REVIEW4_CUSTOM_KEY_<id>`
+  这类引用，key 只通过子进程环境变量传），没被覆盖过的走原有
+  models.json。模型条目改动时保留原有模型项的 maxTokens /
+  contextWindow 等附加字段，新增模型 id 得到普通条目。
+  - **测试**：`tests/test_review4_model_edit.py`（26 个：store 层 11
+    个——覆盖合并、模型条目字段保留、只存与默认值不同的字段、恢复默
+    认、内置 key 内存存储与重启丢失、环境变量来源、合并配置只含 $VAR
+    引用、自定义编辑；接口层 15 个——列表生效值与覆盖标记、编辑内置/
+    自定义、恢复默认、创建时内置无 key 报错/有 key 直通/覆盖后走合并
+    配置、API 永不回显 key、首页含编辑 UI）。受影响的旧测试
+    （custom_models、serve、create、review_api、trigger）共 105 个通
+    过；按用户要求没跑集成测试和全量测试。改动中修过 3 处实现 bug：
+    一次编辑辅助函数吃掉了 `load_base_config` 的定义行、一次覆盖记录
+    写回漏了、一次 `updated_at` 导致空覆盖记录删不掉；另把旧 create
+    测试改成自带假 SUOXIE_API_KEY（新 key 检查是任务要求的预期行为）。
