@@ -1,0 +1,667 @@
+"""Tests for review4.model_adapter and review4.reviewer (stdlib unittest).
+
+Model tests use a local mock HTTP server (same pattern as
+tests/test_pipeline.py: BaseHTTPRequestHandler simulating a provider).
+No real model API is called. Reviewer tests use MockAdapter.
+"""
+import hashlib
+import json
+import os
+import sys
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from review4 import diffparse, model_adapter, reviewer, schemas
+
+
+# ---------------------------------------------------------------- mock provider
+
+class _MockProviderHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            payload = {}
+        self.server.requests.append(
+            (self.path, payload, dict(self.headers.items())))
+        if getattr(self.server, "fail_with", None):
+            status, body = self.server.fail_with
+            data = body.encode() if isinstance(body, str) else body
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        reply = self._next_reply()
+        if self.path.endswith("/chat/completions"):
+            self._reply_completions(reply)
+        elif self.path.endswith("/responses"):
+            self._reply_responses(reply)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def _next_reply(self):
+        replies = self.server.replies
+        if replies:
+            return replies.pop(0)
+        return {"content": "", "tool_calls": [], "usage": {}}
+
+    def _tool_calls_json(self, reply):
+        return [{"id": tc.get("id", f"call-{i}"), "type": "function",
+                 "function": {"name": tc.get("name", ""),
+                              "arguments": json.dumps(tc.get("arguments") or {},
+                                                     ensure_ascii=False)}}
+                for i, tc in enumerate(reply.get("tool_calls") or [])]
+
+    def _send(self, body: bytes, ctype: str):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _reply_completions(self, reply):
+        content = reply.get("content")
+        tool_calls = self._tool_calls_json(reply)
+        if getattr(self.server, "sse", False):
+            delta = {}
+            if content is not None:
+                delta["content"] = content
+            if tool_calls:
+                delta["tool_calls"] = [
+                    dict(tc, index=i) for i, tc in enumerate(tool_calls)]
+            chunk = {"id": "test", "object": "chat.completion.chunk", "created": 1,
+                     "model": "fake",
+                     "choices": [{"index": 0, "delta": delta,
+                                  "finish_reason": "tool_calls" if tool_calls else "stop"}]}
+            body = ("data: " + json.dumps(chunk, ensure_ascii=False)
+                    + "\n\ndata: [DONE]\n\n").encode()
+            self._send(body, "text/event-stream")
+            return
+        msg = {}
+        if content is not None:
+            msg["content"] = content
+        if tool_calls:
+            msg["tool_calls"] = tool_calls
+        body = json.dumps(
+            {"id": "test", "object": "chat.completion", "created": 1, "model": "fake",
+             "choices": [{"index": 0, "message": msg,
+                          "finish_reason": "tool_calls" if tool_calls else "stop"}],
+             "usage": reply.get("usage") or {}}, ensure_ascii=False).encode()
+        self._send(body, "application/json")
+
+    def _reply_responses(self, reply):
+        output = []
+        content = reply.get("content")
+        if content is not None:
+            output.append({"type": "message", "role": "assistant",
+                           "content": [{"type": "output_text", "text": content}]})
+        for i, tc in enumerate(reply.get("tool_calls") or []):
+            output.append({"type": "function_call",
+                           "call_id": tc.get("id", f"call-{i}"),
+                           "name": tc.get("name", ""),
+                           "arguments": json.dumps(tc.get("arguments") or {},
+                                                  ensure_ascii=False)})
+        body = json.dumps({"id": "resp-1", "object": "response", "model": "fake",
+                           "output": output, "usage": reply.get("usage") or {}},
+                          ensure_ascii=False).encode()
+        self._send(body, "application/json")
+
+
+def _start_server(**attrs):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _MockProviderHandler)
+    server.requests = []
+    server.replies = []
+    server.sse = False
+    server.fail_with = None
+    for k, v in attrs.items():
+        setattr(server, k, v)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _adapter_for(server, api="openai-completions", **overrides):
+    kwargs = {"provider": "mock", "model": "fake",
+              "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1",
+              "api": api, "api_key": "fake", "max_tokens": 8192}
+    kwargs.update(overrides)
+    cfg = model_adapter.ModelConfig(**kwargs)
+    return model_adapter.ModelAdapter(cfg)
+
+
+# ---------------------------------------------------------------- model adapter
+
+class TestModelAdapterCompletions(unittest.TestCase):
+    def setUp(self):
+        self.server = _start_server()
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.server_close)
+
+    def test_json_basic_and_payload(self):
+        self.server.replies = [{"content": "hello",
+                                "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                                          "total_tokens": 15}}]
+        ad = _adapter_for(self.server)
+        content, tool_calls, usage = ad.call([{"role": "user", "content": "hi"}])
+        self.assertEqual(content, "hello")
+        self.assertEqual(tool_calls, [])
+        self.assertEqual(usage["total_tokens"], 15)
+        path, payload, headers = self.server.requests[0]
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertEqual(payload["model"], "fake")
+        self.assertEqual(payload["messages"], [{"role": "user", "content": "hi"}])
+        self.assertIs(payload["stream"], False)
+        self.assertEqual(payload["max_tokens"], 8192)
+        self.assertEqual(headers.get("Authorization"), "Bearer fake")
+
+    def test_max_tokens_field_compat(self):
+        self.server.replies = [{"content": "ok"}]
+        ad = _adapter_for(self.server, max_tokens_field="max_completion_tokens")
+        ad.call([{"role": "user", "content": "hi"}])
+        payload = self.server.requests[0][1]
+        self.assertEqual(payload["max_completion_tokens"], 8192)
+        self.assertNotIn("max_tokens", payload)
+
+    def test_no_max_tokens_when_unset(self):
+        self.server.replies = [{"content": "ok"}]
+        ad = _adapter_for(self.server, max_tokens=None)
+        ad.call([{"role": "user", "content": "hi"}])
+        payload = self.server.requests[0][1]
+        self.assertNotIn("max_tokens", payload)
+        self.assertNotIn("max_completion_tokens", payload)
+
+    def test_sampling_params_merged(self):
+        self.server.replies = [{"content": "ok"}]
+        ad = _adapter_for(self.server, sampling_params={
+            "temperature": 0.5,
+            "chat_template_kwargs": {"enable_thinking": True}})
+        ad.call([{"role": "user", "content": "hi"}])
+        payload = self.server.requests[0][1]
+        self.assertEqual(payload["temperature"], 0.5)
+        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": True})
+
+    def test_tools_returned_and_sent(self):
+        self.server.replies = [{"content": None,
+                                "tool_calls": [{"id": "c1", "name": "get_report_page",
+                                                "arguments": {"page": 2}}]}]
+        ad = _adapter_for(self.server)
+        tools = [{"type": "function",
+                  "function": {"name": "get_report_page", "description": "d",
+                               "parameters": {"type": "object",
+                                            "properties": {"page": {"type": "integer"}}}}}]
+        content, tool_calls, _ = ad.call([{"role": "user", "content": "hi"}], tools=tools)
+        self.assertIsNone(content)
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(tool_calls[0]["name"], "get_report_page")
+        self.assertEqual(tool_calls[0]["arguments"], {"page": 2})
+        self.assertEqual(tool_calls[0]["id"], "c1")
+        self.assertEqual(self.server.requests[0][1]["tools"], tools)
+
+    def test_sse_fallback(self):
+        self.server.sse = True
+        self.server.replies = [{"content": "hel",
+                                "tool_calls": [{"id": "c9", "name": "spot_check",
+                                                "arguments": {"anchor": "U-001"}}]}]
+        ad = _adapter_for(self.server)
+        content, tool_calls, _ = ad.call([{"role": "user", "content": "hi"}])
+        self.assertEqual(content, "hel")
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(tool_calls[0]["name"], "spot_check")
+        self.assertEqual(tool_calls[0]["arguments"], {"anchor": "U-001"})
+
+    def test_response_format_passthrough_and_wrap(self):
+        self.server.replies = [{"content": "{}"}, {"content": "{}"}]
+        ad = _adapter_for(self.server)
+        fmt = {"type": "json_schema",
+               "json_schema": {"name": "review_verdicts", "schema": {"type": "object"}}}
+        ad.call([{"role": "user", "content": "hi"}], response_format=fmt)
+        self.assertEqual(self.server.requests[0][1]["response_format"], fmt)
+        ad.call([{"role": "user", "content": "hi"}],
+                response_format={"name": "x", "schema": {"type": "object"}})
+        self.assertEqual(self.server.requests[1][1]["response_format"],
+                         {"type": "json_schema",
+                          "json_schema": {"name": "x", "schema": {"type": "object"}}})
+
+    def test_http_error(self):
+        self.server.fail_with = (500, '{"error": "boom"}')
+        ad = _adapter_for(self.server)
+        with self.assertRaises(model_adapter.ModelAdapterError) as cm:
+            ad.call([{"role": "user", "content": "hi"}])
+        self.assertIn("500", str(cm.exception))
+
+
+class TestModelAdapterResponses(unittest.TestCase):
+    def setUp(self):
+        self.server = _start_server()
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(self.server.server_close)
+
+    def test_basic_and_payload(self):
+        self.server.replies = [{"content": "done",
+                                "usage": {"prompt_tokens": 3, "completion_tokens": 2}}]
+        ad = _adapter_for(self.server, api="openai-responses",
+                          sampling_params={"temperature": 0.7,
+                                           "chat_template_kwargs": {"enable_thinking": True}})
+        content, tool_calls, usage = ad.call([{"role": "user", "content": "hi"}])
+        self.assertEqual(content, "done")
+        self.assertEqual(tool_calls, [])
+        self.assertEqual(usage["completion_tokens"], 2)
+        path, payload, _ = self.server.requests[0]
+        self.assertEqual(path, "/v1/responses")
+        self.assertEqual(payload["input"], [{"role": "user", "content": "hi"}])
+        self.assertEqual(payload["max_output_tokens"], 8192)
+        self.assertEqual(payload["temperature"], 0.7)
+        self.assertNotIn("chat_template_kwargs", payload)
+
+    def test_function_call_and_tool_conversion(self):
+        self.server.replies = [{"content": None,
+                                "tool_calls": [{"id": "fc1", "name": "spot_check",
+                                                "arguments": {"anchor": "U-001", "kind": "rg"}}]}]
+        ad = _adapter_for(self.server, api="openai-responses")
+        tools = [{"type": "function",
+                  "function": {"name": "spot_check", "description": "d",
+                               "parameters": {"type": "object"}}}]
+        content, tool_calls, _ = ad.call([{"role": "user", "content": "hi"}], tools=tools)
+        self.assertIsNone(content)
+        self.assertEqual(tool_calls[0]["name"], "spot_check")
+        self.assertEqual(tool_calls[0]["arguments"], {"anchor": "U-001", "kind": "rg"})
+        self.assertEqual(tool_calls[0]["id"], "fc1")
+        sent_tools = self.server.requests[0][1]["tools"]
+        self.assertEqual(sent_tools, [{"type": "function", "name": "spot_check",
+                                       "description": "d",
+                                       "parameters": {"type": "object"}}])
+
+    def test_response_format_converted_to_text_format(self):
+        self.server.replies = [{"content": "{}"}]
+        ad = _adapter_for(self.server, api="openai-responses")
+        ad.call([{"role": "user", "content": "hi"}],
+                response_format={"type": "json_schema",
+                                 "json_schema": {"name": "review_verdicts",
+                                                 "schema": {"type": "object"}}})
+        self.assertEqual(self.server.requests[0][1]["text"],
+                         {"format": {"type": "json_schema", "name": "review_verdicts",
+                                     "schema": {"type": "object"}}})
+
+    def test_chat_history_converted_to_responses_input(self):
+        self.server.replies = [{"content": "ok"}]
+        ad = _adapter_for(self.server, api="openai-responses")
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "get_report_page",
+                                          "arguments": json.dumps({"page": 2})}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "page 2 text"},
+        ]
+        ad.call(messages)
+        sent = self.server.requests[0][1]["input"]
+        kinds = [(x.get("type") or x.get("role")) for x in sent]
+        self.assertEqual(kinds, ["system", "user", "function_call", "function_call_output"])
+        self.assertEqual(sent[2]["name"], "get_report_page")
+        self.assertEqual(sent[3]["call_id"], "c1")
+        self.assertEqual(sent[3]["output"], "page 2 text")
+
+
+class TestModelConfig(unittest.TestCase):
+    def test_resolve_api_key(self):
+        os.environ["REVIEW4_TEST_KEY"] = "secret-1"
+        try:
+            self.assertEqual(model_adapter.resolve_api_key("$REVIEW4_TEST_KEY"), "secret-1")
+            self.assertEqual(model_adapter.resolve_api_key("plain"), "plain")
+            with self.assertRaises(ValueError):
+                model_adapter.resolve_api_key("$REVIEW4_TEST_KEY_MISSING")
+        finally:
+            del os.environ["REVIEW4_TEST_KEY"]
+
+    def test_resolve_model_and_config_file(self):
+        cfg = model_adapter.load_models_config(
+            str(Path(__file__).resolve().parents[1] / "examples" / "models.json"))
+        os.environ["SUOXIE_API_KEY"] = "sx-test"
+        os.environ["HAIER_MODEL_API_KEY"] = "haier-test"
+        os.environ["DASHSCOPE_API_KEY"] = "ds-test"
+        try:
+            m = model_adapter.resolve_model(cfg, "suoxie", "gpt-6.1-terra")
+            self.assertEqual(m.api, "openai-responses")
+            self.assertEqual(m.api_key, "sx-test")
+            self.assertTrue(m.supports_structured_output)
+            q = model_adapter.resolve_model(cfg, "haier-internal", "Qwen3.8-27B")
+            self.assertEqual(q.api, "openai-completions")
+            self.assertEqual(q.max_tokens_field, "max_tokens")
+            self.assertEqual(q.sampling_params["top_p"], 0.95)
+            with self.assertRaises(ValueError):
+                model_adapter.resolve_model(cfg, "nope", "gpt-6.1-terra")
+            with self.assertRaises(ValueError):
+                model_adapter.resolve_model(cfg, "suoxie", "nope")
+        finally:
+            for k in ("SUOXIE_API_KEY", "HAIER_MODEL_API_KEY", "DASHSCOPE_API_KEY"):
+                del os.environ[k]
+
+    def test_mock_adapter(self):
+        mock = model_adapter.MockAdapter([
+            {"content": "first", "usage": {"prompt_tokens": 1}},
+            {"tool_calls": [{"name": "get_report_page", "arguments": {"page": 2}}]},
+        ])
+        content, tc, usage = mock.call([{"role": "user", "content": "hi"}])
+        self.assertEqual(content, "first")
+        self.assertEqual(usage, {"prompt_tokens": 1})
+        _, tc2, _ = mock.call([{"role": "user", "content": "hi"}])
+        self.assertEqual(tc2[0]["name"], "get_report_page")
+        self.assertEqual(tc2[0]["arguments"], {"page": 2})
+        self.assertEqual(len(mock.calls), 2)
+        with self.assertRaises(RuntimeError):
+            mock.call([{"role": "user", "content": "hi"}])
+
+
+# ---------------------------------------------------------------- reviewer fixtures
+
+DIFF = """diff --git a/src/chat.ts b/src/chat.ts
+index 1111111..2222222 100644
+--- a/src/chat.ts
++++ b/src/chat.ts
+@@ -1,3 +1,4 @@
+ import { store } from './store';
++import { retry } from './retry';
+ export function sendMessage(msg: string) {
+-  store.send(msg);
++  store.send(msg, { retry: true });
+ }
+@@ -10,2 +11,3 @@ export function sendMessage(msg: string) {
+ export function clearHistory() {
++  store.clear();
+   return;
+ }
+"""
+
+
+def _report_dict():
+    r = schemas.ImpactReport(
+        header={"snapshot_sha": "a" * 40,
+                "diff_sha": hashlib.sha256(DIFF.encode()).hexdigest(),
+                "base_sha": "c" * 40, "head_sha": "d" * 40,
+                "engine_version": schemas.ENGINE_VERSION,
+                "module_versions": {}, "generated_at": "2026-11-13T00:00:00+00:00",
+                "partial": False},
+        items=[
+            schemas.ReportItem(id="R-001", module="impact_graph", kind="caller",
+                               file="src/chat.ts", line=42, symbol="sendMessage",
+                               summary="sendMessage called by ChatScreen",
+                               source="codegraph callers sendMessage --json",
+                               confidence="confirmed", cost_tokens=120),
+            schemas.ReportItem(id="R-002", module="typecheck", kind="type_break",
+                               file="src/chat.ts", line=10, symbol="sendMessage",
+                               summary="sendMessage signature changed",
+                               source="tsc --noEmit",
+                               confidence="confirmed", cost_tokens=80),
+        ],
+        unknown=[schemas.UnknownItem(id="U-001", category="dynamic_dispatch",
+                                     description="dynamic route name",
+                                     affected_files=["src/nav.ts"])],
+        stats={"impact_graph": schemas.ModuleStat(status="done", ms=10, items=1)},
+    )
+    return r.to_dict()
+
+
+def _verdicts_json(undetermined_hunk=None):
+    v1 = {"id": "V-001",
+          "hunk_ref": {"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@ "},
+          "report_item_refs": ["R-001"], "verdict": "risk", "scope": "introduced",
+          "reason": "retry default flips behaviour", "missing": None}
+    v2 = {"id": "V-002",
+          "hunk_ref": {"file": "src/chat.ts", "hunk": 2,
+                       "header": "@@ -10,2 +11,3 @@ export function sendMessage(msg: string) {"},
+          "report_item_refs": ["R-002"], "verdict": "not_risk", "scope": "introduced",
+          "reason": "clearHistory addition is safe", "missing": None}
+    if undetermined_hunk == 1:
+        v1["verdict"] = "undetermined"
+        v1["missing"] = "need to see the nav table"
+    if undetermined_hunk == 2:
+        v2["verdict"] = "undetermined"
+        v2["missing"] = "need to see the nav table"
+    return json.dumps({"verdicts": [v1, v2]}, ensure_ascii=False)
+
+
+def _fake_get_page(report, page_size=1):
+    calls = []
+
+    def _get(page):
+        calls.append(page)
+        items = report["items"]
+        start = (page - 1) * page_size
+        count = max(1, (len(items) + page_size - 1) // page_size)
+        return {"items": items[start:start + page_size], "page": page,
+                "page_count": count}
+    _get.calls = calls
+    return _get
+
+
+def _fake_spot_check(output="line 42: sendMessage called here", ok=True):
+    calls = []
+
+    def _check(request):
+        calls.append(dict(request))
+        return {"ok": ok, "output": output, "error": None if ok else "read failed"}
+    _check.calls = calls
+    return _check
+
+
+# ---------------------------------------------------------------- reviewer
+
+class TestReviewer(unittest.TestCase):
+    def test_prompt_contains_definitions(self):
+        mock = model_adapter.MockAdapter([])
+        rev = reviewer.Reviewer(mock)
+        msgs = rev.build_prompt(DIFF, {"items": _report_dict()["items"],
+                                       "unknown": _report_dict()["unknown"],
+                                       "page": 1, "page_count": 1},
+                                "fix retry", "rule: no direct store access")
+        text = "\n".join(m["content"] for m in msgs)
+        for word in ("risk", "not_risk", "undetermined", "introduced", "triggered",
+                     "expanded", "preexisting_unaffected", "out_of_scope"):
+            self.assertIn(word, text)
+        self.assertIn("意图", text)
+        self.assertIn("时序", text)
+        self.assertIn("跨文件", text)
+        self.assertIn("只引用报告里有的条目编号", text)
+        self.assertIn("R-001", text)
+        self.assertIn("U-001", text)
+        self.assertIn("fix retry", text)
+        self.assertIn("store.send(msg, { retry: true })", text)
+        self.assertIn("每 MR 最多 10 次", text)
+
+    def test_happy_path_no_tools_no_callbacks(self):
+        mock = model_adapter.MockAdapter([
+            {"content": _verdicts_json(),
+             "usage": {"prompt_tokens": 100, "completion_tokens": 50}}])
+        rev = reviewer.Reviewer(mock)  # no spot_check, no get_page: no repo access
+        out = rev.review(DIFF, _report_dict(), "fix retry")
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertEqual(out["verdicts"][0]["verdict"], "risk")
+        self.assertEqual(out["verdicts"][1]["verdict"], "not_risk")
+        self.assertFalse(out["header"]["partial"])
+        self.assertEqual(out["header"]["diff_sha"],
+                         hashlib.sha256(DIFF.encode()).hexdigest())
+        self.assertEqual(out["header"]["report_sha"],
+                         schemas.canonical_sha256(_report_dict()))
+        self.assertEqual(out["stats"]["model_requests"], 1)
+        self.assertEqual(out["stats"]["tokens_in"], 100)
+        self.assertEqual(out["stats"]["tokens_out"], 50)
+        self.assertEqual(out["stats"]["spot_checks_used"], 0)
+
+    def test_tool_loop_get_page(self):
+        report = _report_dict()
+        get_page = _fake_get_page(report, page_size=1)
+        mock = model_adapter.MockAdapter([
+            {"tool_calls": [{"name": "get_report_page", "arguments": {"page": 2}}]},
+            {"content": _verdicts_json()},
+        ])
+        rev = reviewer.Reviewer(mock, get_page=get_page)
+        out = rev.review(DIFF, report)
+        self.assertEqual(get_page.calls, [1, 2])  # 1 = initial prompt, 2 = tool call
+        self.assertEqual(len(out["verdicts"]), 2)
+        # The tool result handed to the model contains the page-2 item.
+        tool_msg = mock.calls[1]["messages"][-1]
+        self.assertEqual(tool_msg["role"], "tool")
+        self.assertIn("R-002", tool_msg["content"])
+
+    def test_spot_check_anchor_unknown(self):
+        report = _report_dict()
+        check = _fake_spot_check()
+        mock = model_adapter.MockAdapter([
+            {"tool_calls": [{"name": "spot_check",
+                             "arguments": {"anchor": "U-001", "kind": "read",
+                                           "path": "src/nav.ts"}}]},
+            {"content": _verdicts_json(undetermined_hunk=2)},
+        ])
+        rev = reviewer.Reviewer(mock, spot_check=check)
+        out = rev.review(DIFF, report)
+        self.assertEqual(len(check.calls), 1)
+        self.assertEqual(check.calls[0]["anchor"], "U-001")
+        self.assertEqual(out["stats"]["spot_checks_used"], 1)
+        und = [v for v in out["verdicts"] if v["verdict"] == "undetermined"]
+        self.assertEqual(len(und), 1)
+        self.assertEqual(und[0]["missing"], "need to see the nav table")
+        self.assertEqual(schemas.validate_review(out, report), [])
+
+    def test_spot_check_hunk_anchor(self):
+        check = _fake_spot_check()
+        mock = model_adapter.MockAdapter([
+            {"tool_calls": [{"name": "spot_check",
+                             "arguments": {"anchor": "hunk:src/chat.ts:1",
+                                           "kind": "rg", "pattern": "sendMessage"}}]},
+            {"content": _verdicts_json()},
+        ])
+        rev = reviewer.Reviewer(mock, spot_check=check)
+        rev.review(DIFF, _report_dict())
+        self.assertEqual(len(check.calls), 1)
+        self.assertEqual(check.calls[0]["kind"], "rg")
+
+    def test_spot_check_bad_anchor_rejected(self):
+        check = _fake_spot_check()
+        mock = model_adapter.MockAdapter([
+            {"tool_calls": [{"name": "spot_check",
+                             "arguments": {"anchor": "U-999", "kind": "read",
+                                           "path": "src/nav.ts"}}]},
+            {"content": _verdicts_json()},
+        ])
+        rev = reviewer.Reviewer(mock, spot_check=check)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(check.calls), 0)
+        self.assertEqual(out["stats"]["spot_checks_used"], 0)
+        tool_msg = mock.calls[1]["messages"][-1]
+        self.assertIn("not an unknown item id", tool_msg["content"])
+        self.assertEqual(len(out["verdicts"]), 2)
+
+    def test_spot_check_budget(self):
+        check = _fake_spot_check()
+        calls = [{"tool_calls": [{"name": "spot_check",
+                                  "arguments": {"anchor": "U-001", "kind": "read",
+                                                "path": "src/nav.ts"}}]}] * 3
+        calls.append({"content": _verdicts_json()})
+        mock = model_adapter.MockAdapter(calls)
+        rev = reviewer.Reviewer(mock, spot_check=check, max_spot_checks=2)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(check.calls), 2)
+        self.assertEqual(out["stats"]["spot_checks_used"], 2)
+        third_result = mock.calls[3]["messages"][-1]["content"]
+        self.assertIn("budget exhausted", third_result)
+        self.assertEqual(len(out["verdicts"]), 2)
+
+    def test_budget_exhaustion_marks_undetermined(self):
+        mock = model_adapter.MockAdapter([
+            {"tool_calls": [{"name": "get_report_page", "arguments": {"page": 2}}]},
+            {"tool_calls": [{"name": "get_report_page", "arguments": {"page": 2}}]},
+        ])
+        rev = reviewer.Reviewer(mock, get_page=_fake_get_page(_report_dict()),
+                                max_requests=2)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertTrue(all(v["verdict"] == "undetermined" for v in out["verdicts"]))
+        self.assertTrue(all(v["missing"] == "reviewer budget" for v in out["verdicts"]))
+        self.assertTrue(out["header"]["partial"])
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+
+    def test_final_json_parse_and_repair(self):
+        mock = model_adapter.MockAdapter([
+            {"content": "not json at all"},
+            {"content": _verdicts_json()},
+        ])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertEqual(out["stats"]["model_requests"], 2)
+        repair = mock.calls[1]
+        self.assertIsNone(repair["tools"])
+        self.assertEqual(repair["response_format"]["json_schema"]["name"],
+                         "review_verdicts")
+        self.assertIn("只输出最终判断清单", repair["messages"][-1]["content"])
+
+    def test_repair_failure_marks_undetermined(self):
+        mock = model_adapter.MockAdapter([
+            {"content": "garbage"},
+            {"content": "still garbage"},
+        ])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertTrue(all(v["verdict"] == "undetermined" for v in out["verdicts"]))
+        self.assertTrue(all(v["missing"] == "model output unparseable"
+                            for v in out["verdicts"]))
+
+    def test_undetermined_missing_filled(self):
+        data = json.loads(_verdicts_json())
+        data["verdicts"][0]["verdict"] = "undetermined"
+        data["verdicts"][0]["missing"] = None
+        mock = model_adapter.MockAdapter([{"content": json.dumps(data)}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+        self.assertTrue(out["verdicts"][0]["missing"])
+
+    def test_hunk_coverage_fills_missing_hunk(self):
+        data = json.loads(_verdicts_json())
+        mock = model_adapter.MockAdapter(
+            [{"content": json.dumps({"verdicts": [data["verdicts"][0]]})}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        filler = [v for v in out["verdicts"] if v["hunk_ref"]["hunk"] == 2][0]
+        self.assertEqual(filler["verdict"], "undetermined")
+        self.assertEqual(filler["missing"], "no verdict from model")
+
+    def test_bad_citation_dropped_and_hunk_filled(self):
+        data = json.loads(_verdicts_json())
+        data["verdicts"][0]["report_item_refs"] = ["R-999"]
+        mock = model_adapter.MockAdapter([{"content": json.dumps(data)}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        h1 = [v for v in out["verdicts"] if v["hunk_ref"]["hunk"] == 1][0]
+        self.assertEqual(h1["verdict"], "undetermined")
+        self.assertTrue(any("R-999" in lim for lim in out["limitations"]))
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+
+    def test_try_parse_verdicts_variants(self):
+        self.assertEqual(
+            reviewer.Reviewer._try_parse_verdicts("```json\n" + _verdicts_json() + "\n```"),
+            json.loads(_verdicts_json())["verdicts"])
+        self.assertEqual(
+            reviewer.Reviewer._try_parse_verdicts(
+                json.dumps(json.loads(_verdicts_json())["verdicts"])),
+            json.loads(_verdicts_json())["verdicts"])
+        self.assertIsNone(reviewer.Reviewer._try_parse_verdicts("no json here"))
+        self.assertIsNone(reviewer.Reviewer._try_parse_verdicts(""))
+
+
+if __name__ == "__main__":
+    unittest.main()

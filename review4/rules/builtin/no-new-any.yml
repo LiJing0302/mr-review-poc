@@ -1,0 +1,14 @@
+# 禁止新增的 any（项目级约定）。
+#
+# 与 ESLint 的 @typescript-eslint/no-explicit-any 有重叠，是有意为之：这条
+# 是项目级约定（可按仓库覆盖、进规则评测），ESLint 是工具链检查。any 会让
+# 类型断裂点检查失效——tsc 过了，但语义变了。命中所有 any 类型注解（参数、
+# 变量、数组、泛型、as 断言）；叫 any 的变量名不命中。
+id: no-new-any
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "不要新增 any 类型"
+pattern:
+  kind: predefined_type
+  regex: ^any$

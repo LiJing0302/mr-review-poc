@@ -1,0 +1,12 @@
+# 组件里不直接读 AsyncStorage（RN/TS 约定）。
+#
+# 直接调用 AsyncStorage 会把持久化细节散落在组件里：换存储实现、加加密、
+# 加缓存都要全仓改，且单元测试要 mock 原生模块。请走 storage 封装
+# （集中读写、统一 key 管理）。封装层本身被命中时由评审员判 not_risk。
+id: no-direct-async-storage
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "不要直接调用 AsyncStorage，请走 storage 封装"
+pattern:
+  pattern: AsyncStorage.$METHOD($$$ARGS)

@@ -1,0 +1,23 @@
+# 新增 fetch 调用必须带 timeout/signal（RN/TS 约定）。
+#
+# 没有取消或超时机制的请求会在页面卸载、网络异常时挂住：占着连接、回调
+# 回来时可能 setState 已卸载的组件。单参 fetch、options 里没有 signal 也
+# 没有 timeout 的都命中；options 是变量时静态无法确认，也命中（写明“未确认”，
+# 由评审员判断）。带 signal（简写或 signal: x）或 timeout 的不命中。
+id: fetch-requires-signal
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "fetch 调用未确认带 AbortSignal 或 timeout，请确认请求可取消或有超时"
+pattern:
+  any:
+    - pattern: fetch($URL)
+    - pattern: fetch($URL, $OPTS)
+      not:
+        has:
+          kind: arguments
+          has:
+            kind: object
+            any:
+              - has: {kind: pair, has: {kind: property_identifier, regex: ^(signal|timeout)$}}
+              - has: {kind: shorthand_property_identifier, regex: ^(signal|timeout)$}

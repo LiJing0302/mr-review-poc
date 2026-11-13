@@ -1,0 +1,23 @@
+# 导航路由名不要用字符串拼接（RN/TS 约定）。
+#
+# 动态拼出来的路由名（'Detail' + id、`Detail/${id}`）走不到路由表的静态
+# 对照：改名、删路由、拼错都发现不了，且图查询也追不到这条边。类型化
+# 路由参数（或常量路由名）才能被确定性检查。
+# 只命中第一参数是二元表达式或带插值的模板字符串的 navigate/push/replace；
+# 变量路由名、常量字符串、第二参数里的计算不命中（静态无法判定，留给评审员）。
+id: no-string-route-navigation
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "导航路由名不要用字符串拼接，请用类型化路由参数"
+pattern:
+  all:
+    - any:
+        - pattern: $NAV.navigate($ROUTE)
+        - pattern: $NAV.push($ROUTE)
+        - pattern: $NAV.replace($ROUTE)
+    - has:
+        kind: arguments
+        any:
+          - has: {kind: binary_expression}
+          - has: {kind: template_string, has: {kind: template_substitution}}

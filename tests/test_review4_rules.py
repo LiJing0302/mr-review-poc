@@ -1,0 +1,437 @@
+"""Tests for review4.rules (rule engine, Phase 3).
+
+Rule execution tests use temp dirs for both rules and code snippets; they do
+not depend on the fixture repo. ast-grep is resolved by the engine
+(PATH, ~/.local/bin, or npx fallback); the missing-binary case is tested by
+injecting a nonexistent command.
+"""
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from review4.rules import BUILTIN_RULES_DIR, load_rules, run_rules, run_rules_module
+
+BUILTIN_IDS = {
+    "no-string-route-navigation",
+    "fetch-requires-signal",
+    "no-direct-async-storage",
+    "subscribe-return-discarded",
+    "no-new-any",
+}
+
+NAV_CODE = """export function a(navigation: any, id: string) {
+  navigation.navigate('Detail' + id);
+}
+export function b(navigation: any, id: string) {
+  navigation.navigate(`Detail/${id}`);
+}
+export function c(navigation: any) {
+  navigation.navigate('Home');
+}
+export function d(navigation: any, name: string) {
+  navigation.navigate(name);
+}
+export function e(navigation: any, x: number) {
+  navigation.navigate('Detail', { id: x + 1 });
+}
+export function f(navigation: any, id: string) {
+  navigation.push('Detail' + id);
+}
+"""
+
+FETCH_CODE = """export async function a(url: string) {
+  return fetch(url);
+}
+export async function b(url: string) {
+  return fetch(url, { headers: {} });
+}
+export async function c(url: string, opts: any) {
+  return fetch(url, opts);
+}
+export async function d(url: string, signal: AbortSignal) {
+  return fetch(url, { signal });
+}
+export async function e(url: string, ctrl: AbortController) {
+  return fetch(url, { signal: ctrl.signal });
+}
+export async function f(url: string) {
+  return fetch(url, { timeout: 5000 });
+}
+export async function g(url: string, signal: AbortSignal) {
+  return fetch(url, { headers: {}, signal });
+}
+export async function h(url: string, signal: AbortSignal) {
+  return fetch(url, { signal, headers: {} });
+}
+"""
+
+STORAGE_CODE = """import AsyncStorage from '@react-native-async-storage/async-storage';
+export async function a() {
+  return AsyncStorage.getItem('k');
+}
+export async function b() {
+  await AsyncStorage.setItem('k', 'v');
+}
+export async function c() {
+  await AsyncStorage.clear();
+}
+export async function d(storage: any) {
+  return storage.getItem('k');
+}
+"""
+
+SUBSCRIBE_CODE = """export function a(store: any, fn: any) {
+  store.subscribe(fn);
+}
+export function b(store: any, fn: any) {
+  const unsub = store.subscribe(fn);
+  return unsub;
+}
+export function c(store: any, fn: any) {
+  return store.subscribe(fn);
+}
+export function d(store: any, fn: any, useEffect: any) {
+  useEffect(() => store.subscribe(fn), []);
+}
+export function e(store: any, fn: any, useEffect: any) {
+  useEffect(() => { store.subscribe(fn); }, []);
+}
+"""
+
+ANY_CODE = """export function a(x: any) { return x; }
+export function b(x: string) { return x; }
+export const c: any = 1;
+export const d: any[] = [];
+export const e: Record<string, any> = {};
+export const f = 1 as any;
+export const any = 1;
+export function g(x: number) { return x; }
+"""
+
+TSX_CODE = """export function Screen(navigation: any, id: string) {
+  navigation.navigate('Detail' + id);
+  return null;
+}
+"""
+
+ALL_CODE = """import AsyncStorage from '@react-native-async-storage/async-storage';
+export async function load(navigation: Nav, url: string, store: Store, fn: () => void) {
+  navigation.navigate('Detail' + 'x');
+  await fetch(url);
+  await AsyncStorage.getItem('k');
+  store.subscribe(fn);
+  const v: any = 1;
+  return v;
+}
+"""
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class RulesTestBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.snap = self.root / "snap"
+        self.snap.mkdir()
+        self.rules_dir = self.root / "rules"
+        self.rules_dir.mkdir()
+
+    def _code(self, name: str, text: str) -> str:
+        _write(self.snap / name, text)
+        return name
+
+    def _rule_file(self, name: str, text: str) -> Path:
+        return _write(self.rules_dir / name, text)
+
+    def _check_rule(self, rule_id: str, code: str, filename: str = "t.ts"):
+        """Run one builtin rule (copied into the temp rules dir) over a snippet.
+
+        Returns the items produced by that rule only (other builtin rules may
+        also match the snippet; they are filtered out by source).
+        """
+        shutil.copy(BUILTIN_RULES_DIR / f"{rule_id}.yml",
+                    self.rules_dir / f"{rule_id}.yml")
+        self._code(filename, code)
+        items, unknown, status = run_rules(self.snap, [filename], self.rules_dir)
+        self.assertEqual(status, "done", f"rule {rule_id} run status")
+        self.assertEqual(unknown, [])
+        return [it for it in items if it.source == f"rule {rule_id}"]
+
+    @staticmethod
+    def _lines(items):
+        return sorted(it.line for it in items)
+
+
+class TestLoadRules(RulesTestBase):
+    def test_builtin_rules_load(self):
+        loaded = load_rules(None)
+        self.assertEqual({r.id for r in loaded.rules}, BUILTIN_IDS)
+        self.assertEqual(loaded.found_any, True)
+        for r in loaded.rules:
+            self.assertEqual(r.scope, "global")
+            self.assertTrue(r.pattern)
+
+    def test_scope_override_repo_beats_team_beats_global(self):
+        for scope, msg in (("global", "global message"), ("team", "team message"),
+                           ("repo", "repo message")):
+            self._rule_file(f"x-{scope}.yml", f"""id: x-rule
+scope: {scope}
+severity: warning
+message: "{msg}"
+pattern:
+  pattern: fetch($URL)
+""")
+        loaded = load_rules(self.rules_dir)
+        winners = [r for r in loaded.rules if r.id == "x-rule"]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(winners[0].scope, "repo")
+        self.assertEqual(winners[0].message, "repo message")
+        self.assertTrue(any("x-rule" in e and "warning" in e for e in loaded.errors))
+
+    def test_project_rule_beats_builtin_at_same_scope(self):
+        self._rule_file("override.yml", """id: no-new-any
+scope: global
+severity: error
+message: "overridden message"
+pattern:
+  kind: predefined_type
+  regex: ^any$
+""")
+        loaded = load_rules(self.rules_dir)
+        winners = [r for r in loaded.rules if r.id == "no-new-any"]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(winners[0].message, "overridden message")
+        self.assertEqual(winners[0].severity, "error")
+
+    def test_extends_inherits_pattern_and_overrides_message(self):
+        self._rule_file("base.yml", """id: base-fetch
+scope: global
+severity: warning
+message: "base message"
+abstract: true
+pattern:
+  pattern: fetch($URL)
+""")
+        self._rule_file("child.yml", """id: fetch-child
+scope: repo
+severity: error
+message: "child message"
+extends: base.yml
+""")
+        loaded = load_rules(self.rules_dir)
+        by_id = {r.id: r for r in loaded.rules}
+        self.assertNotIn("base-fetch", by_id)  # abstract: never a runnable rule
+        child = by_id["fetch-child"]
+        self.assertEqual(child.scope, "repo")
+        self.assertEqual(child.severity, "error")
+        self.assertEqual(child.message, "child message")
+        self.assertEqual(child.pattern, {"pattern": "fetch($URL)"})
+
+    def test_extends_missing_target(self):
+        self._rule_file("child.yml", """id: orphan
+scope: repo
+message: "orphan"
+extends: nope.yml
+pattern:
+  pattern: fetch($URL)
+""")
+        loaded = load_rules(self.rules_dir)
+        self.assertNotIn("orphan", {r.id for r in loaded.rules})
+        self.assertTrue(any("extends" in e and "nope.yml" in e for e in loaded.errors))
+
+    def test_extends_cycle(self):
+        self._rule_file("a.yml", """id: cyc-a
+scope: global
+message: "a"
+extends: b.yml
+pattern:
+  pattern: fetch($URL)
+""")
+        self._rule_file("b.yml", """id: cyc-b
+scope: global
+message: "b"
+extends: a.yml
+pattern:
+  pattern: fetch($URL)
+""")
+        loaded = load_rules(self.rules_dir)
+        self.assertNotIn("cyc-a", {r.id for r in loaded.rules})
+        self.assertNotIn("cyc-b", {r.id for r in loaded.rules})
+        self.assertTrue(any("cycle" in e for e in loaded.errors))
+
+    def test_invalid_yaml_does_not_block_other_rules(self):
+        self._rule_file("bad.yml", "id: [unclosed\n  scope: global\n")
+        self._rule_file("good.yml", """id: good-rule
+scope: global
+message: "good"
+pattern:
+  pattern: fetch($URL)
+""")
+        loaded = load_rules(self.rules_dir)
+        self.assertIn("good-rule", {r.id for r in loaded.rules})
+        self.assertTrue(any("bad.yml" in e for e in loaded.errors))
+
+    def test_missing_required_fields(self):
+        self._rule_file("no-id.yml", """scope: global
+message: "x"
+pattern:
+  pattern: fetch($URL)
+""")
+        self._rule_file("no-pattern.yml", """id: no-pat
+scope: global
+message: "x"
+""")
+        self._rule_file("no-message.yml", """id: no-msg
+scope: global
+pattern:
+  pattern: fetch($URL)
+""")
+        loaded = load_rules(self.rules_dir)
+        ids = {r.id for r in loaded.rules}
+        self.assertNotIn("no-pat", ids)
+        self.assertNotIn("no-msg", ids)
+        self.assertEqual(len(loaded.errors), 3)
+
+    def test_rules_dir_as_single_file(self):
+        single = self._rule_file("only.yml", """id: single-rule
+scope: team
+message: "single"
+pattern:
+  pattern: fetch($URL)
+""")
+        loaded = load_rules(single)
+        self.assertIn("single-rule", {r.id for r in loaded.rules})
+
+    def test_missing_rules_dir_falls_back_to_builtin(self):
+        loaded = load_rules(self.root / "does-not-exist")
+        self.assertEqual({r.id for r in loaded.rules}, BUILTIN_IDS)
+        self.assertTrue(any("not found" in e for e in loaded.errors))
+
+
+class TestBuiltinRules(RulesTestBase):
+    def test_navigation_string_concat_hit_and_miss(self):
+        items = self._check_rule("no-string-route-navigation", NAV_CODE)
+        self.assertEqual(self._lines(items), [2, 5, 17])
+
+    def test_navigation_tsx(self):
+        items = self._check_rule("no-string-route-navigation", TSX_CODE, "screen.tsx")
+        self.assertEqual(self._lines(items), [2])
+
+    def test_fetch_requires_signal_hit_and_miss(self):
+        items = self._check_rule("fetch-requires-signal", FETCH_CODE)
+        self.assertEqual(self._lines(items), [2, 5, 8])
+
+    def test_async_storage_hit_and_miss(self):
+        items = self._check_rule("no-direct-async-storage", STORAGE_CODE)
+        self.assertEqual(self._lines(items), [3, 6, 9])
+
+    def test_subscribe_return_discarded_hit_and_miss(self):
+        items = self._check_rule("subscribe-return-discarded", SUBSCRIBE_CODE)
+        self.assertEqual(self._lines(items), [2, 15])
+
+    def test_no_new_any_hit_and_miss(self):
+        items = self._check_rule("no-new-any", ANY_CODE)
+        self.assertEqual(self._lines(items), [1, 3, 4, 5, 6])
+
+    def test_all_builtin_rules_together(self):
+        self._code("all.ts", ALL_CODE)
+        items, unknown, status = run_rules(self.snap, ["all.ts"], None)
+        self.assertEqual(status, "done")
+        self.assertEqual(unknown, [])
+        by_rule = {}
+        for it in items:
+            by_rule.setdefault(it.source, []).append(it.line)
+        self.assertEqual(set(by_rule), {f"rule {i}" for i in BUILTIN_IDS})
+        self.assertEqual(by_rule["rule no-string-route-navigation"], [3])
+        self.assertEqual(by_rule["rule fetch-requires-signal"], [4])
+        self.assertEqual(by_rule["rule no-direct-async-storage"], [5])
+        self.assertEqual(by_rule["rule subscribe-return-discarded"], [6])
+        self.assertEqual(by_rule["rule no-new-any"], [7])
+
+
+class TestRunRules(RulesTestBase):
+    def test_ast_grep_missing_returns_skipped(self):
+        self._code("t.ts", "export const x = fetch('/a');\n")
+        items, unknown, status = run_rules(
+            self.snap, ["t.ts"], None, ast_grep_cmd=["/nonexistent/ast-grep"])
+        self.assertEqual((items, unknown, status), ([], [], "skipped"))
+
+    def test_no_scannable_files(self):
+        self._code("README.md", "# hi\n")
+        items, unknown, status = run_rules(self.snap, ["README.md"], None)
+        self.assertEqual((items, unknown, status), ([], [], "done"))
+
+    def test_empty_changed_files(self):
+        items, unknown, status = run_rules(self.snap, [], None)
+        self.assertEqual((items, unknown, status), ([], [], "done"))
+
+    def test_missing_changed_file_skipped(self):
+        items, unknown, status = run_rules(self.snap, ["gone.ts"], None)
+        self.assertEqual((items, unknown, status), ([], [], "done"))
+
+    def test_item_shape(self):
+        items = self._check_rule("fetch-requires-signal", FETCH_CODE)
+        hit = [it for it in items if it.line == 2][0]
+        self.assertEqual(hit.module, "rules")
+        self.assertEqual(hit.kind, "rule_hit")
+        self.assertEqual(hit.confidence, "confirmed")
+        self.assertEqual(hit.source, "rule fetch-requires-signal")
+        self.assertEqual(hit.file, "t.ts")
+        self.assertIsNone(hit.symbol)
+        self.assertTrue(hit.id.startswith("rules-fetch-requires-signal-"))
+        self.assertGreaterEqual(hit.cost_tokens, 1)
+        self.assertIn("fetch", hit.summary)
+        ids = [it.id for it in items]
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_run_rules_module_shape(self):
+        self._code("t.ts", "export const x = fetch('/a');\n")
+        mod = run_rules_module(self.snap, ["t.ts"], None)
+        self.assertEqual(set(mod), {"module", "status", "items", "unknown", "ms", "error"})
+        self.assertEqual(mod["module"], "rules")
+        self.assertEqual(mod["status"], "done")
+        self.assertEqual(mod["unknown"], [])
+        self.assertGreaterEqual(mod["ms"], 0)
+        self.assertIsNone(mod["error"])
+        self.assertEqual(len(mod["items"]), 1)
+
+    def test_bad_rule_file_does_not_block_other_rules(self):
+        self._rule_file("bad.yml", "id: [unclosed\n  scope: global\n")
+        self._rule_file("good.yml", """id: good-rule
+scope: global
+message: "good"
+pattern:
+  pattern: fetch($URL)
+""")
+        self._code("t.ts", "export const x = fetch('/a');\n")
+        items, unknown, status = run_rules(self.snap, ["t.ts"], self.rules_dir)
+        self.assertEqual(status, "done")
+        # The builtin fetch rule also matches fetch('/a'); the point is the
+        # good project rule still runs despite the broken file next to it.
+        self.assertEqual(sorted(it.source for it in items),
+                         ["rule fetch-requires-signal", "rule good-rule"])
+        self.assertEqual([it.line for it in items
+                          if it.source == "rule good-rule"], [1])
+        mod = run_rules_module(self.snap, ["t.ts"], self.rules_dir)
+        self.assertIsNotNone(mod["error"])
+        self.assertIn("bad.yml", mod["error"])
+
+    def test_missing_rules_dir_falls_back_to_builtin(self):
+        self._code("t.ts", "export const x = fetch('/a');\n")
+        items, unknown, status = run_rules(self.snap, ["t.ts"], self.root / "nope")
+        self.assertEqual(status, "done")
+        self.assertEqual([it.source for it in items], ["rule fetch-requires-signal"])
+
+
+if __name__ == "__main__":
+    unittest.main()

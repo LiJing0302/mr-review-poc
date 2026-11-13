@@ -1,0 +1,1 @@
+{"devDependencies":{"@colbymchenry/codegraph":"^1.6.2","@typescript-eslint/eslint-plugin":"^8.0.0","@typescript-eslint/parser":"^8.0.0","eslint":"^9.0.0","typescript":"^5.9.0"},"name":"tiny-repo","private":true,"scripts":{"lint":"eslint src","typecheck":"tsc --noEmit"},"type":"commonjs","version":"0.1.0"}

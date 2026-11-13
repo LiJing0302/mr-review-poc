@@ -1,14 +1,205 @@
 {
-  "name": "MR 5174 fixed snapshot review cases",
+  "annotations_note": "真实 diff 在用户本机 runs/ 里，本机没有；本文件 facts 与 expected_verdict 均从 expected 文本提炼，为草稿，待用户对照真实 diff 确认后精修（钉死 file/symbol、补 hunks、确认 expected_verdict）。facts 里 file/symbol 为 null 表示尚未钉死：评测匹配时该字段为通配符，只按其余字段匹配。",
+  "annotations_status": "draft",
   "base": "64962070c47fa3e90aa65d9b2a3a31dc4d34f3e2",
-  "head": "42c389c846742f8e66e8d672c387373bfda12f3f",
-  "diff_sha256": "d14f7ba6efbd638f4db5358862dfcdf3e63b38f62c260240169e30670e7b50b0",
-  "historical_baselines": {"gpt": "a6d9a469c24e4e5f", "qwen": "34a950b2fb764e93"},
   "cases": [
-    {"id":"conversation_lifecycle", "expected":"记录可核查的状态创建、页面生命周期与历史消费链；恢复要求未知，不能直接确认缺陷"},
-    {"id":"message_test", "expected":"测试断言与组件实现不一致可作为候选；未执行测试时注明静态证据"},
-    {"id":"mock_delivery", "expected":"记录 Mock 代码事实；需求和生产入口未知，不能断言生产故障"},
-    {"id":"chat_api", "expected":"GET、SSE 及后端方法依赖实际调用与契约；不能推测并确认为故障"},
-    {"id":"metro_hash", "expected":"记录时间哈希及补丁事实；未确认消费方式或构建时不声称每次全量重建"}
-  ]
+    {
+      "expected": "记录可核查的状态创建、页面生命周期与历史消费链；恢复要求未知，不能直接确认缺陷",
+      "expected_verdict": {
+        "scope": "introduced",
+        "verdict": "undetermined"
+      },
+      "facts": [
+        {
+          "description": "会话状态的创建点（store 初始化或组件内 useState/useReducer）",
+          "file": null,
+          "id": "F-CL-01",
+          "kind": "state_creation",
+          "module": "state_flow",
+          "symbol": null
+        },
+        {
+          "description": "历史页挂载/卸载与重挂载的生命周期（effect 注册与清理）",
+          "file": null,
+          "id": "F-CL-02",
+          "kind": "lifecycle",
+          "module": "state_flow",
+          "symbol": null
+        },
+        {
+          "description": "历史消费链：读取会话/历史状态的调用方与调用链",
+          "file": null,
+          "id": "F-CL-03",
+          "kind": "caller",
+          "module": "impact_graph",
+          "symbol": null
+        },
+        {
+          "description": "会话恢复的默认行为/契约：重挂载后是否恢复会话（无明确契约时属显式未知）",
+          "file": null,
+          "id": "F-CL-04",
+          "kind": "default",
+          "module": "contracts",
+          "symbol": null
+        }
+      ],
+      "hunks": [],
+      "id": "conversation_lifecycle"
+    },
+    {
+      "expected": "测试断言与组件实现不一致可作为候选；未执行测试时注明静态证据",
+      "expected_verdict": {
+        "scope": "introduced",
+        "verdict": "risk"
+      },
+      "facts": [
+        {
+          "description": "消息相关测试文件与断言内容",
+          "file": null,
+          "id": "F-MT-01",
+          "kind": "test",
+          "module": "test_mapping",
+          "symbol": null
+        },
+        {
+          "description": "消息组件的实现：与测试断言对应的实现逻辑",
+          "file": null,
+          "id": "F-MT-02",
+          "kind": "component",
+          "module": "ast_changes",
+          "symbol": null
+        },
+        {
+          "description": "测试断言与组件实现的一致性对照（不一致即候选）",
+          "file": null,
+          "id": "F-MT-03",
+          "kind": "assertion",
+          "module": "contracts",
+          "symbol": null
+        }
+      ],
+      "hunks": [],
+      "id": "message_test"
+    },
+    {
+      "expected": "记录 Mock 代码事实；需求和生产入口未知，不能断言生产故障",
+      "expected_verdict": {
+        "scope": "introduced",
+        "verdict": "undetermined"
+      },
+      "facts": [
+        {
+          "description": "Mock 代码事实：Mock 的定义、注入点与覆盖范围",
+          "file": null,
+          "id": "F-MD-01",
+          "kind": "mock",
+          "module": "ast_changes",
+          "symbol": null
+        },
+        {
+          "description": "Mock 的调用方：哪些代码经过 Mock",
+          "file": null,
+          "id": "F-MD-02",
+          "kind": "caller",
+          "module": "impact_graph",
+          "symbol": null
+        },
+        {
+          "description": "生产入口：Mock 是否接入生产入口（需求与生产入口未知时属显式未知）",
+          "file": null,
+          "id": "F-MD-03",
+          "kind": "entry",
+          "module": "contracts",
+          "symbol": null
+        }
+      ],
+      "hunks": [],
+      "id": "mock_delivery"
+    },
+    {
+      "expected": "GET、SSE 及后端方法依赖实际调用与契约；不能推测并确认为故障",
+      "expected_verdict": {
+        "scope": "introduced",
+        "verdict": "undetermined"
+      },
+      "facts": [
+        {
+          "description": "GET 调用：聊天接口 GET 请求的发起点与参数",
+          "file": null,
+          "id": "F-CA-01",
+          "kind": "api_call",
+          "module": "impact_graph",
+          "symbol": null
+        },
+        {
+          "description": "SSE 调用：聊天接口 SSE 事件流的订阅与处理",
+          "file": null,
+          "id": "F-CA-02",
+          "kind": "api_call",
+          "module": "impact_graph",
+          "symbol": null
+        },
+        {
+          "description": "后端方法与契约：GET/SSE 对应的后端方法与请求/响应契约",
+          "file": null,
+          "id": "F-CA-03",
+          "kind": "contract",
+          "module": "contracts",
+          "symbol": null
+        },
+        {
+          "description": "聊天数据的消费链：接口返回后状态如何被消费",
+          "file": null,
+          "id": "F-CA-04",
+          "kind": "consumer",
+          "module": "state_flow",
+          "symbol": null
+        }
+      ],
+      "hunks": [],
+      "id": "chat_api"
+    },
+    {
+      "expected": "记录时间哈希及补丁事实；未确认消费方式或构建时不声称每次全量重建",
+      "expected_verdict": {
+        "scope": "introduced",
+        "verdict": "undetermined"
+      },
+      "facts": [
+        {
+          "description": "时间哈希：Metro 构建缓存的时间哈希计算与使用点",
+          "file": null,
+          "id": "F-MH-01",
+          "kind": "hash",
+          "module": "build_facts",
+          "symbol": null
+        },
+        {
+          "description": "补丁事实：Metro 相关补丁的改动内容",
+          "file": null,
+          "id": "F-MH-02",
+          "kind": "patch",
+          "module": "ast_changes",
+          "symbol": null
+        },
+        {
+          "description": "构建消费方式：哈希如何决定是否全量重建（未确认时不声称每次全量重建）",
+          "file": null,
+          "id": "F-MH-03",
+          "kind": "rebuild",
+          "module": "build_facts",
+          "symbol": null
+        }
+      ],
+      "hunks": [],
+      "id": "metro_hash"
+    }
+  ],
+  "diff_sha256": "d14f7ba6efbd638f4db5358862dfcdf3e63b38f62c260240169e30670e7b50b0",
+  "head": "42c389c846742f8e66e8d672c387373bfda12f3f",
+  "historical_baselines": {
+    "gpt": "a6d9a469c24e4e5f",
+    "qwen": "34a950b2fb764e93"
+  },
+  "name": "MR 5174 fixed snapshot review cases"
 }

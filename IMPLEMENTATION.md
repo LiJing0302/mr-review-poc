@@ -1,0 +1,135 @@
+# 理想方案实现说明（review-4）
+
+协议：`review-4-fact-engine`，schema 版本 `4.0.0`。
+架构文档：`ARCHITECTURE-IDEAL-20261113.md`。
+本文件是实现层面的说明：模块布局、接口、关键决策、测试策略、落地顺序。
+
+## 0. 与现有实现的关系
+
+- **复用（基础设施，非被推翻的架构）：**`planner_input.prepare()`（diff 解析与分页）、`runtime.write_json`/`digest`/`now`（原子写、摘要、时间）。这些是纯函数，与多 agent 架构无关。
+- **不复用（被推翻的机制）：**`multi_exploration.py`（多 agent 探索）、`task_evidence.py`（EvidenceStore）、`verify_review.py`（worker 校验）、`exploration_protocol.py`、`extensions/*`（Pi 扩展与 MCP 接线）、`clue_aggregation.py`/`risk_aggregation.py`（worker 聚合）。新包 `review4/` 不 import 它们。
+- **替换：**`review.py` 的入口由 `review4/run.py` 替代（新 CLI，见 §5）；`review_eval.py` 由 `review4/eval.py` 替代（两层评测，见 §4）；`review.json` 的 schema 变了（见 §2），工作台需在 Phase 4 适配新 schema。
+- **模型调用不经过 Pi。**评审员由运行器直接调模型 API 做 tool loop（见 §3）。Pi 是开发工具，不是流水线组件。模型接入（网关、凭据、models.json 配置格式）不变。
+
+## 1. 模块布局
+
+```
+review4/
+  __init__.py          # 协议名、版本
+  schemas.py           # ImpactReport / Review / RunRecord（dataclass + 校验）
+  diffparse.py         # diff 解析 + hunk 台账（wrap planner_input.prepare）
+  snapshot.py          # worktree 冻结 + 预检
+  fact_engine.py       # FactEngine.retrieve()：唯一检索入口
+  modules/
+    __init__.py        # 模块注册表
+    base.py            # ModuleResult、ModuleContext、共享解析
+    ast_changes.py     # 模块 1：AST 变更清单
+    typecheck.py       # 模块 2：tsc 类型断裂点
+    lint.py            # 模块 3：ESLint 改动行（Phase 3）
+    impact_graph.py    # 模块 4：影响图（CodeGraph CLI）
+    state_flow.py      # 模块 5：状态读写清单（Phase 3）
+    contracts.py       # 模块 6：契约差（Phase 3）
+    routes_keys.py     # 模块 7：路由表与字符串键对照（Phase 3）
+    build_facts.py     # 模块 8：模块与构建事实（Phase 3）
+    test_mapping.py    # 模块 9：测试映射（codegraph affected）
+  rules/
+    __init__.py
+    engine.py          # 规则引擎（加载三级作用域规则，跑 ast-grep）
+    builtin/           # 起始规则集（从 agent_definitions 与 MallApp 约定提炼）
+  report.py            # 报告生成：排序、token 预算装包、分页、未知清单
+  model_adapter.py     # 读 models.json；openai-completions + openai-responses；mock 模式
+  reviewer.py          # 评审员：prompt + tool loop + 定点核对 + 预算
+  assembler.py         # 去重、引用校验、归属校验、完整性检查、写 review.json
+  eval.py              # 两层评测：事实召回 + 判断准确率；图准确率；放行门
+  trigger.py           # 触发器：CLI（--repo/--base/--head/--diff）；jihulab 拉 MR 是后续项
+  runner.py            # 运行器：按顺序调各段、执行预算、写 run.json
+  run.py               # CLI 入口：review4 run ...
+tests/
+  test_review4_*.py    # unittest，python3 -m unittest discover -s tests -p "test_review4_*.py"
+  fixtures/
+    tiny_repo/         # 合成 TS 夹具仓库（Fact Engine 测试用；含 package.json、tsconfig、若干源文件与测试）
+    mr_5174_review_cases.json  # 扩展版：每 case 加 facts[]（草稿，待人工确认）与 expected_verdict（草稿）
+```
+
+## 2. 数据契约（见 review4/schemas.py）
+
+- **ImpactReport**：header（snapshot_sha、diff_sha、base_sha、head_sha、engine_version、module_versions、generated_at、partial）；items[]（id、module、kind、file、line、symbol、summary、source、confidence[confirmed/heuristic]、cost_tokens）；unknown[]（id、category、description、affected_files、affected_symbols、impact_estimate[low/medium/high]）；limitations[]；stats（每模块 status/ms/items）。
+- **Review**（review.json）：header（snapshot_sha、diff_sha、report_sha、partial）；verdicts[]（id、hunk_ref{file,hunk,header,page}、report_item_refs[]、verdict[risk/not_risk/undetermined]、scope[introduced/triggered/expanded/preexisting_unaffected/out_of_scope]、reason、missing）；limitations[]；stats（model_requests、tokens_in/out、duration_ms、spot_checks_used）。
+- **RunRecord**（run.json）：run_id、started_at、ended_at、snapshot、stages[]（name/status/ms）、fact_queries[]（module/query/rows/ms）、model_requests[]、spot_checks[]、verification{}。跑完冻结。
+- **模块接口：**`ModuleResult(module, status[done/skipped/failed/unknown], items[], unknown[], ms, error)`；`ModuleContext(snapshot_dir, diff, shared, rules, config, log)`。`shared` 是只建一次的 AST/符号表。
+- **事实匹配（评测用）：**标注的事实是 pattern（module、file、symbol、kind）；评测检查报告里是否存在匹配的 item。pattern 由人工精修，见 §4。
+
+## 3. 关键决策（与 v3/现有实现不同的地方）
+
+1. **评审员不经过 Pi。**运行器直接调模型 API 做 tool loop。理由：评审员只要 2 个工具（`get_report_page`、定点核对的读文件/rg），且预算执行与核对代执行必须由运行器控制；经 Pi 要多一层扩展与 MCP 接线，且 Pi 的工具面不受运行器硬约束。模型接入（网关、凭据、models.json）不变。
+2. **评审员的工具面只有 2 个。**`get_report_page`（取报告分页，选择，不是收集）与定点核对（读文件/rg，≤10 次，必须锚定未知清单条目或 undetermined 判断，不许调图、不许调搜索）。其余一切由事实引擎算好。
+3. **报告 token 预算起始值 30k，估计方法 chars/3（保守），可校准。**超预算分页，取页计入评审员预算。
+4. **Phase 1 只做 5 个模块**（AST 清单、tsc、影响图、测试映射、未知清单扫描）；其余模块以“skipped（Phase 3）”状态占位，报告如实列出，不假装已算。
+5. **图查询走 CodeGraph CLI，不走 MCP。**`query/callers/callees/impact/affected --json`。MCP 是给模型用的接口，事实引擎是程序。
+6. **规则引擎用 ast-grep。**规则是结构模式 + 简单断言，三级作用域，全局 → 团队 → 仓库，仓库覆盖团队，团队覆盖全局。
+7. **评测的事实匹配是 pattern 匹配，不是字符串匹配。**不许用字符串包含去判“事实在不在”，那是旧 eval 明确不做的事。
+
+## 4. 评测（Phase 0 先行）
+
+- **标注 schema（扩展版 fixture）：**每 case 有 `facts[]`（每 fact：id、module、file、symbol、kind、description）与 `expected_verdict`（verdict + scope，草稿）。`expected`（自然语言期望）保留，作为人工阅读的依据。
+- **事实召回 = 报告里匹配到的 facts / 标注 facts 总数。**匹配按 pattern（module、file、symbol、kind）。二值，不许模糊匹配。
+- **判断准确率 = 评审员 verdict 与 expected_verdict 一致的 cases / 已判断的 cases。**`undetermined` 单独计，不算对也不算错。
+- **图准确率（Phase 4）：**对编译器生成的调用图（tsc/编译器 API 或 scip）量精确率/召回率。
+- **放行门（Phase 4）：**事实引擎或评审员的任何改动，先在标注集上 A/B 对照，改善须超过 95% bootstrap 区间，否则不合入。
+- **!5174 的 facts 是草稿。**真实 diff 在用户本机 runs/ 里，本机没有；facts 从 `expected` 文本提炼，标为 draft，待用户对照真实 diff 确认。评测代码本身是完整的，跑起来就有数；数的可信度取决于标注质量。
+
+## 5. 触发与部署
+
+- **触发器（Phase 4）：**`review4 run --repo <path> --base <sha> --head <sha> [--diff <file>] [--mr-description <file>] --provider <p> --model <m> --output-dir <dir>`。`--diff` 给定则直接用它，不跑 git diff。jihulab API 拉 MR（取 base/head SHA 与描述）是后续项，需 jihulab 凭据，本机没有，不在本期做。
+- **部署（Phase 4）：**Dockerfile（python:3.12-slim + node；装 codegraph、typescript、eslint、ast-grep）。容器内只读仓库、无外网（模型调用走宿主网关或容器内网关配置）。本机能验证 Dockerfile 语法与镜像构建（若有 docker），不能验证服务器部署。
+- **工作台：**Phase 4 适配新 review.json（verdicts 渲染）。本期不改 dashboard。
+
+## 6. 测试策略
+
+- **unittest（stdlib），不引入新依赖。**核心包只用 Python 标准库；外部工具（tsc、eslint、codegraph、ast-grep、git）走 subprocess。
+- **夹具仓库 `tests/fixtures/tiny_repo/`：**合成 TS 仓库（组件、store、路由、测试各一两个文件 + package.json + tsconfig + eslint 配置），是 git 仓库（供快照测试用）。Fact Engine 的模块测试都跑它。
+- **模型测试用 mock provider：**沿用 test_pipeline.py 的模式（本地 HTTP server 模拟 provider），不调真实 API（本机无 key）。
+- **每模块有测试；每阶段有验收（见 ARCHITECTURE-IDEAL §11）。**
+- **本机可验证：**schema 校验、diff 解析、报告生成、组装校验、评测计算、规则引擎、触发器 CLI（用夹具仓库）、Fact Engine 模块（用夹具仓库 + 本机装的 tsc/eslint/codegraph/ast-grep）。
+- **需 Mac 验证（本机没有）：**Pi 不相关（已不用）；真实 MallApp 仓库上的运行；真实模型（DeepSeek/Qwen/gpt）的评审员输出；!5174/!5262 复现（diff 在用户本机 runs/）；容器部署到服务器。
+
+
+## 7. 落地顺序（与 ARCHITECTURE-IDEAL §11 一致）
+
+- Phase 0：评测适配器 + !5174 标注（草稿 facts）→ 验收：一次漏报能定位到“报告缺事实”还是“判错了”。
+- Phase 1：事实引擎最小可用（5 模块 + 报告生成）→ 验收：!5174 上事实召回可算；报告有界；召回 <70% 停下重想。
+- Phase 2：评审员 + 组装校验 + !5262 复现 → 验收：无关问题判 out_of_scope；逐 hunk 覆盖可查。
+- Phase 3：规则引擎 + 剩余模块 + 排序信号回放校准 → 验收：排序信号有数字。
+- Phase 4：图准确率基准 + 放行门 + 触发器 CLI + 容器部署 + 工作台适配 → 验收：隔离（模型无仓库访问权限）与触发器可用。
+
+## 8. 集成接线（2026-11-13 已落地）
+
+- **规则引擎接入事实引擎**：`FactEngine.retrieve()` 在注册表模块跑完后调
+  `run_rules_module(worktree, changed_files, rules_dir)`，结果记为 `rules`
+  模块（stats 有 `rules`，items 参与统一 R-xxx 编号与排序；`rules` 不是
+  Phase 1 模块，不影响 `partial`；失败/跳过记入 limitations）。项目规则
+  目录默认 `<快照>/.review/rules`（存在时），否则只用内置规则。
+- **Runner 支持两种快照**：默认仍是 git archive 的 manifest dict（兼容旧
+  测试）；`real_snapshot_fn` 用 `review4.snapshot.create_snapshot` 建真实
+  worktree，返回 Snapshot 对象，Runner 转 manifest 记 run.json，跑完调
+  `remove_snapshot` 清理（worktree 注册不残留）。引擎收到的是 Snapshot
+  对象，旧 fake 仍收到 dict。
+- **评审员按次接线**：Runner 在评审员阶段前按本次 report/snapshot 设置
+  `reviewer.get_page`（`report.get_report_page`，每页 20 条）和
+  `reviewer.spot_check`（`run_spot_check`：路径禁出快照，read/rg 输出各
+  截断 4000 字符，rg 最多 50 行；rg 不可用时回落 grep）。
+- **Assembler 传 hunk 台账**：Runner 把 `packet.hunk_refs()` 传给
+  `assembler.assemble(report, review, hunk_refs)`（不支持该参数的旧 fake
+  仍按两参调用），完整性检查真正跑起来；`Assembler` 对象包装见
+  `review4/assembler.py`。
+- **触发器自动构建真实组件**：`run_review()` 未注入组件时调
+  `build_components(provider, model, models_config, rules_dir)` 生成
+  FactEngine + ModelAdapter/Reviewer + Assembler + 真实快照；CLI 新增
+  `--models-config`（默认 `examples/models.json`）、`--rules-dir`。
+  注入 fake 时不读 models 配置。
+- **与 main 同步**：分支基点为 main 当前 HEAD（2026-11-13 09:48 CST
+  `9584ded`，在拉取基点 `8c45edf` 之后的新提交，主要改了
+  planner_input/runtime/review_eval）；本地已同步这三个文件及新增的
+  `model_capabilities.json`，review4 全量测试在其上通过。`planner_input`
+  新版给 hunk 加了 `id`、给 packet 加了 `limitations`，`prepare()` 返回
+  是超集，`diffparse` 不受影响。

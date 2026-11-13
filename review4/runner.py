@@ -1,0 +1,412 @@
+"""Runner for review-4: snapshot -> FactEngine -> Reviewer -> Assembler.
+
+Dependency injection: engine/reviewer/assembler are passed to the
+constructor, duck-typed to the interfaces in IMPLEMENTATION.md section 2:
+
+  engine.retrieve(diff_packet, snapshot) -> ImpactReport (or dict)
+  reviewer.review(diff_text, report, mr_description) -> Review (or dict)
+  assembler.assemble(report, review) -> (review, actions)
+
+The snapshot step is injectable too (snapshot_fn); the default is a
+minimal git-archive snapshot, used until review4.snapshot lands.
+
+The runner owns stage order, stage timing, budget enforcement and the
+run artifacts (report.json, review.json, run.json). It never calls a
+model API itself. Budgets are starting values, to be calibrated by shadow
+counting (v3 section 7); the runner records compliance, it does not
+pretend the numbers are final.
+"""
+from __future__ import annotations
+
+import inspect
+import io
+import secrets
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+# runtime.py lives at the repo root (reused infrastructure).
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+import runtime  # noqa: E402
+
+from . import diffparse, schemas  # noqa: E402
+from .schemas import RunRecord  # noqa: E402
+
+
+class RunnerTimeoutError(RuntimeError):
+    """The run exceeded the wall-clock budget before a later stage."""
+
+
+@dataclass
+class RunnerBudget:
+    # Starting values; calibrate by shadow counting before hardening (v3 §7).
+    max_model_requests: int = 40      # v2 Agent 1 request threshold
+    max_tokens_in: int = 200_000
+    max_tokens_out: int = 50_000
+    max_duration_seconds: int = 1800  # 30 min, v2 global limit
+    max_spot_checks: int = 10         # v3 §4.3 starting value
+
+
+def _git(repo, args, timeout=120):
+    proc = subprocess.run(["git", "-C", str(repo), *args],
+                          capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"git {' '.join(args)} failed in {repo}: {proc.stderr.strip()}")
+    return proc
+
+
+def default_snapshot(*, repo, base, head, snapshot_dir):
+    """Minimal snapshot until review4.snapshot lands.
+
+    Verifies the repo and both SHAs, records clean status, and extracts the
+    head tree with `git archive` (no worktree registration, no repo
+    mutation). Returns the snapshot manifest dict.
+
+    The snapshot directory is transient: the runner removes it when the run
+    ends. Reproducibility comes from (repo, head_sha) in the manifest, not
+    from the directory path.
+    """
+    repo = Path(repo)
+    _git(repo, ["rev-parse", "--git-dir"])  # raises unless a git repo
+    for sha in (base, head):
+        _git(repo, ["cat-file", "-e", f"{sha}^{{commit}}"])
+    status = _git(repo, ["status", "--porcelain"])
+    clean = status.stdout.strip() == ""
+    snapshot_dir = Path(snapshot_dir)
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(["git", "-C", str(repo), "archive", head],
+                          capture_output=True, timeout=300)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"git archive {head} failed in {repo}: "
+            f"{proc.stderr.decode(errors='replace').strip()}")
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout)) as tf:
+        tf.extractall(snapshot_dir, filter="data")
+    return {"repo": str(repo), "base_sha": base, "head_sha": head,
+            "snapshot_sha": head, "snapshot_dir": str(snapshot_dir),
+            "clean": clean}
+
+
+def snapshot_manifest(snapshot) -> dict:
+    """Manifest dict for run.json, from either snapshot shape.
+
+    The default snapshot_fn returns a manifest dict already; the real
+    snapshot_fn returns a review4.snapshot.Snapshot object, which is
+    converted here (its worktree was validated clean at creation).
+    """
+    if hasattr(snapshot, "worktree_path"):
+        return {"repo": str(snapshot.repo_path), "base_sha": snapshot.base_sha,
+                "head_sha": snapshot.head_sha, "snapshot_sha": snapshot.head_sha,
+                "snapshot_dir": str(snapshot.worktree_path), "clean": True,
+                "preflight": dict(getattr(snapshot, "preflight", None) or {}),
+                "limitations": list(getattr(snapshot, "limitations", None) or [])}
+    return dict(snapshot)
+
+
+def real_snapshot_fn(*, repo, base, head, snapshot_dir):
+    """Snapshot_fn that freezes a real worktree (review4.snapshot).
+
+    The worktree lives under the runner's snapshot_dir so the runner's
+    cleanup (remove_snapshot, called before the tempdir exits) removes
+    both the worktree registration and the directory.
+    """
+    from .snapshot import create_snapshot
+
+    return create_snapshot(str(repo), head_sha=head, base_sha=base,
+                           worktree_parent=str(snapshot_dir))
+
+
+def run_spot_check(snapshot_dir, request) -> dict:
+    """Execute one reviewer spot check against the frozen snapshot.
+
+    request: {"anchor", "kind" ("read"|"rg"), "path"?, "pattern"?,
+    "start_line"?, "end_line"?}. Returns {"ok", "output", "error"}.
+    Paths are confined to the snapshot: anything escaping it is refused.
+    Output is bounded (4000 chars); rg matches are capped at 50 lines.
+    """
+    kind = (request or {}).get("kind")
+    base = Path(snapshot_dir).resolve()
+    try:
+        if kind == "read":
+            rel = (request or {}).get("path")
+            if not rel:
+                return {"ok": False, "output": "", "error": "read requires path"}
+            target = (base / rel).resolve()
+            if not target.is_relative_to(base):
+                return {"ok": False, "output": "",
+                        "error": f"path escapes snapshot: {rel!r}"}
+            if not target.is_file():
+                return {"ok": False, "output": "",
+                        "error": f"not a file in snapshot: {rel!r}"}
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            start = (request or {}).get("start_line") or 1
+            end = (request or {}).get("end_line") or len(lines)
+            start = max(1, int(start))
+            end = max(start, min(int(end), len(lines)))
+            return {"ok": True,
+                    "output": "\n".join(lines[start - 1:end])[:4000], "error": None}
+        if kind == "rg":
+            pattern = (request or {}).get("pattern")
+            if not pattern:
+                return {"ok": False, "output": "", "error": "rg requires pattern"}
+            rel = (request or {}).get("path")
+            scope = base if not rel else (base / rel).resolve()
+            if not scope.is_relative_to(base):
+                return {"ok": False, "output": "",
+                        "error": f"path escapes snapshot: {rel!r}"}
+            try:
+                proc = subprocess.run(
+                    ["rg", "--no-heading", "-n", "--max-count", "50",
+                     pattern, str(scope)],
+                    capture_output=True, text=True, timeout=30)
+            except FileNotFoundError:
+                proc = subprocess.run(
+                    ["grep", "-rn", "--", pattern, str(scope)],
+                    capture_output=True, text=True, timeout=30)
+            if proc.returncode == 1:
+                return {"ok": True, "output": "", "error": None}
+            if proc.returncode != 0:
+                return {"ok": False, "output": "",
+                        "error": (proc.stderr or "").strip()[:300]
+                        or f"search failed (exit {proc.returncode})"}
+            return {"ok": True, "output": proc.stdout[:4000], "error": None}
+    except (OSError, ValueError) as e:
+        return {"ok": False, "output": "", "error": f"{type(e).__name__}: {e}"}
+    return {"ok": False, "output": "", "error": f"unknown spot check kind {kind!r}"}
+
+
+class Runner:
+    def __init__(self, engine, reviewer, assembler, budget=None, snapshot_fn=None):
+        self.engine = engine
+        self.reviewer = reviewer
+        self.assembler = assembler
+        self.budget = budget or RunnerBudget()
+        self.snapshot_fn = snapshot_fn or default_snapshot
+
+    # ------------------------------------------------------------ internals
+
+    def _stage(self, record, name, fn):
+        started = time.monotonic()
+        try:
+            result = fn()
+        except BaseException as exc:
+            record.stages.append({"name": name, "status": "failed",
+                                  "ms": int((time.monotonic() - started) * 1000),
+                                  "error": f"{type(exc).__name__}: {exc}"})
+            raise
+        record.stages.append({"name": name, "status": "completed",
+                              "ms": int((time.monotonic() - started) * 1000)})
+        return result
+
+    def _check_duration(self, started):
+        elapsed = time.monotonic() - started
+        if elapsed > self.budget.max_duration_seconds:
+            raise RunnerTimeoutError(
+                f"run exceeded max_duration_seconds="
+                f"{self.budget.max_duration_seconds} (elapsed {elapsed:.1f}s)")
+
+    def _run_engine(self, packet, snapshot):
+        result = self.engine.retrieve(packet, snapshot)
+        report = result.to_dict() if hasattr(result, "to_dict") else dict(result)
+        errors = schemas.validate_report(report)
+        if errors:
+            raise ValueError(
+                "FactEngine returned an invalid report: " + "; ".join(errors))
+        return report
+
+    def _fact_queries(self, report):
+        for attr in ("last_fact_queries", "fact_queries"):
+            queries = getattr(self.engine, attr, None)
+            if isinstance(queries, list) and all(isinstance(q, dict) for q in queries):
+                return [dict(q) for q in queries]
+        # Fall back to one summary entry per module, from report stats.
+        out = []
+        for module, stat in (report.get("stats") or {}).items():
+            if isinstance(stat, dict):
+                out.append({"module": module, "query": module,
+                            "rows": stat.get("items", 0), "ms": stat.get("ms", 0)})
+        return out
+
+    def _run_reviewer(self, diff_text, report, mr_description):
+        result = self.reviewer.review(diff_text, report, mr_description)
+        return result.to_dict() if hasattr(result, "to_dict") else dict(result)
+
+    def _reviewer_model_requests(self, review):
+        for attr in ("model_request_log", "model_requests"):
+            reqs = getattr(self.reviewer, attr, None)
+            if isinstance(reqs, list):
+                return [dict(x) for x in reqs if isinstance(x, dict)]
+        stats = review.get("stats", {}) if isinstance(review.get("stats"), dict) else {}
+        if stats:
+            return [{"summary": True,
+                     "model_requests": stats.get("model_requests"),
+                     "tokens_in": stats.get("tokens_in"),
+                     "tokens_out": stats.get("tokens_out"),
+                     "spot_checks_used": stats.get("spot_checks_used")}]
+        return []
+
+    def _reviewer_spot_checks(self):
+        for attr in ("spot_check_log", "spot_checks"):
+            checks = getattr(self.reviewer, attr, None)
+            if isinstance(checks, list):
+                return [dict(x) for x in checks if isinstance(x, dict)]
+        return []
+
+    def _check_budget(self, review):
+        stats = review.get("stats", {}) if isinstance(review.get("stats"), dict) else {}
+        exceeded = []
+        for key, limit in (("model_requests", self.budget.max_model_requests),
+                           ("tokens_in", self.budget.max_tokens_in),
+                           ("tokens_out", self.budget.max_tokens_out),
+                           ("spot_checks_used", self.budget.max_spot_checks)):
+            value = stats.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) \
+                    and value > limit:
+                exceeded.append(f"{key} {value} > {limit}")
+        return exceeded
+
+    def _run_assembler(self, report, review, hunk_refs=None):
+        try:
+            supports_refs = "hunk_refs" in inspect.signature(
+                self.assembler.assemble).parameters
+        except (TypeError, ValueError):
+            supports_refs = False
+        if supports_refs:
+            result = self.assembler.assemble(report, review, hunk_refs)
+        else:
+            result = self.assembler.assemble(report, review)
+        if not isinstance(result, tuple) or len(result) != 2:
+            raise ValueError("Assembler.assemble must return (review, actions)")
+        assembled, actions = result
+        assembled = assembled.to_dict() if hasattr(assembled, "to_dict") \
+            else dict(assembled)
+        if not isinstance(actions, list):
+            raise ValueError("Assembler.assemble must return actions as a list")
+        # Preserve structured actions (the real assembler returns dicts);
+        # only stringify non-dict entries.
+        return assembled, [dict(a) if isinstance(a, dict) else str(a)
+                           for a in actions]
+
+    # ------------------------------------------------------------ entry point
+
+    def run(self, *, repo, base, head, diff_text, mr_description=None,
+            output_dir, run_id=None, model_info=None):
+        """Run one review. Returns (review_dict, run_record_dict).
+
+        Writes report.json, review.json and run.json into output_dir
+        (atomically, via runtime.write_json). On stage failure, run.json is
+        still written with the failed stage recorded, then the error is
+        re-raised; review.json is only written on success.
+        """
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        run_id = run_id or secrets.token_hex(8)
+        started = time.monotonic()
+        record = RunRecord(run_id=run_id, started_at=runtime.now(), snapshot={})
+        if model_info:
+            # Recorded here until the real Reviewer writes model stats itself.
+            record.verification["model"] = dict(model_info)
+        snapshot_holder: dict = {}
+        cleaned = {"done": False}
+
+        def _cleanup_snapshot():
+            if cleaned["done"]:
+                return
+            cleaned["done"] = True
+            snap = snapshot_holder.get("snapshot")
+            if snap is not None and hasattr(snap, "worktree_path"):
+                try:
+                    from .snapshot import remove_snapshot as _remove
+
+                    _remove(snap)
+                except Exception:
+                    pass
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="review4-snapshot-") as tmp:
+                snapshot_dir = Path(tmp) / "snapshot"
+                snapshot_dir.mkdir()
+                snapshot = self._stage(
+                    record, "snapshot",
+                    lambda: self.snapshot_fn(repo=repo, base=base, head=head,
+                                             snapshot_dir=snapshot_dir))
+                snapshot_holder["snapshot"] = snapshot
+                record.snapshot = snapshot_manifest(snapshot)
+                packet = self._stage(
+                    record, "diff", lambda: diffparse.parse_diff(diff_text))
+                report_dict = self._stage(
+                    record, "engine",
+                    lambda: self._run_engine(packet, snapshot))
+                record.fact_queries = self._fact_queries(report_dict)
+                self._check_duration(started)
+                # Per-run reviewer wiring: paging over this report, and
+                # spot checks executed against this snapshot (path-checked).
+                # Only the real Reviewer uses these; fakes ignore them.
+                snap_dir = record.snapshot.get("snapshot_dir") or ""
+                try:
+                    from .report import get_report_page as _get_page
+
+                    self.reviewer.get_page = (
+                        lambda page, _r=report_dict: _get_page(_r, page, 20))
+                    self.reviewer.spot_check = (
+                        lambda req, _d=snap_dir: run_spot_check(_d, req))
+                except (AttributeError, TypeError):
+                    pass
+                review_dict = self._stage(
+                    record, "reviewer",
+                    lambda: self._run_reviewer(diff_text, report_dict, mr_description))
+                record.model_requests = self._reviewer_model_requests(review_dict)
+                record.spot_checks = self._reviewer_spot_checks()
+                self._check_duration(started)
+                assembled, actions = self._stage(
+                    record, "assembler",
+                    lambda: self._run_assembler(report_dict, review_dict,
+                                                packet.hunk_refs()))
+                _cleanup_snapshot()
+            # Post-checks (outside the snapshot tempdir; they need no repo).
+            errors = schemas.validate_review(assembled, report_dict)
+            record.verification["review_validation"] = errors
+            record.verification["assembler_actions"] = actions
+            exceeded = self._check_budget(review_dict)
+            record.verification["budget"] = {
+                "exceeded": exceeded,
+                "limits": {"max_model_requests": self.budget.max_model_requests,
+                           "max_tokens_in": self.budget.max_tokens_in,
+                           "max_tokens_out": self.budget.max_tokens_out,
+                           "max_duration_seconds": self.budget.max_duration_seconds,
+                           "max_spot_checks": self.budget.max_spot_checks}}
+            if errors or exceeded:
+                assembled = dict(assembled)
+                if errors:
+                    header = dict(assembled.get("header", {}))
+                    header["partial"] = True
+                    assembled["header"] = header
+                limitations = list(assembled.get("limitations", []))
+                if errors:
+                    limitations.append(
+                        "review validation failed: " + "; ".join(errors))
+                if exceeded:
+                    limitations.append("budget exceeded: " + "; ".join(exceeded))
+                assembled["limitations"] = limitations
+        except BaseException as exc:
+            _cleanup_snapshot()
+            record.ended_at = runtime.now()
+            record.verification["error"] = f"{type(exc).__name__}: {exc}"
+            try:
+                runtime.write_json(output_dir / "run.json", record.to_dict())
+            except OSError:
+                pass
+            raise
+        record.ended_at = runtime.now()
+        runtime.write_json(output_dir / "report.json", report_dict)
+        runtime.write_json(output_dir / "review.json", assembled)
+        runtime.write_json(output_dir / "run.json", record.to_dict())
+        return assembled, record.to_dict()

@@ -1,0 +1,415 @@
+"""Model access for review-4 (stdlib only).
+
+Reads models.json (same format as examples/models.json), resolves the API
+key from the environment, and calls the provider directly (no Pi):
+  - openai-completions: POST {baseUrl}/chat/completions
+  - openai-responses:   POST {baseUrl}/responses
+
+The reviewer sees one uniform interface: call() returns
+(content, tool_calls, usage) regardless of the underlying API.
+call() accepts OpenAI chat-style messages; for the responses API the
+adapter converts chat history (including tool calls / tool results) to
+Responses input items, and converts the response back.
+
+Structured output (response_format) and tools are never sent together:
+some gateways reject the combination, and the old pipeline's tests
+already assert structured calls carry no tools. The reviewer therefore
+uses response_format only on the final, tool-free call.
+
+MockAdapter returns canned replies from a preset script (tests only);
+it never touches the network.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+
+
+class ModelAdapterError(Exception):
+    """Raised on HTTP / network / malformed-response failures."""
+
+
+@dataclass
+class ModelConfig:
+    provider: str
+    model: str
+    base_url: str
+    api: str                      # openai-completions | openai-responses
+    api_key: str
+    max_tokens: int | None = None
+    max_tokens_field: str = "max_tokens"
+    sampling_params: dict = field(default_factory=dict)
+    context_window: int | None = None
+    supports_structured_output: bool = True
+
+
+def load_models_config(path) -> dict:
+    """Load a models.json file (same format as examples/models.json)."""
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def resolve_api_key(value) -> str:
+    """Resolve an apiKey value: "$NAME" is read from the environment."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("apiKey must be a non-empty string")
+    if value.startswith("$"):
+        name = value[1:]
+        resolved = os.environ.get(name)
+        if not resolved:
+            raise ValueError(f"environment variable {name} is not set (apiKey {value!r})")
+        return resolved
+    return value
+
+
+def resolve_model(config: dict, provider: str, model: str) -> ModelConfig:
+    """Pick a provider/model out of a loaded models.json dict."""
+    providers = config.get("providers") or {}
+    if provider not in providers:
+        raise ValueError(f"unknown provider {provider!r} (have: {sorted(providers)})")
+    p = providers[provider]
+    models = p.get("models") or []
+    entry = next((m for m in models if m.get("id") == model), None)
+    if entry is None:
+        raise ValueError(
+            f"unknown model {model!r} for provider {provider!r} "
+            f"(have: {[m.get('id') for m in models]})")
+    compat = entry.get("compat") or {}
+    sampling = dict(entry.get("samplingParams") or {})
+    return ModelConfig(
+        provider=provider,
+        model=model,
+        base_url=(p.get("baseUrl") or "").rstrip("/"),
+        api=p.get("api", "openai-completions"),
+        api_key=resolve_api_key(p.get("apiKey", "")),
+        max_tokens=entry.get("maxTokens"),
+        max_tokens_field=compat.get("maxTokensField", "max_tokens"),
+        sampling_params=sampling,
+        context_window=entry.get("contextWindow"),
+        supports_structured_output=bool(p.get("verificationStructuredOutput", True)),
+    )
+
+
+def _tool_to_completions(tool: dict) -> dict:
+    """Normalise a tool to OpenAI completions style.
+
+    Accepts completions style ({"type": "function", "function": {...}})
+    or flat style ({"type": "function", "name": ..., "parameters": ...}).
+    """
+    if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+        return tool
+    fn = {k: v for k, v in tool.items() if k != "type"}
+    return {"type": "function", "function": fn}
+
+
+def _tool_to_responses(tool: dict) -> dict:
+    """Normalise a tool to OpenAI responses style (flat, no "function" key)."""
+    fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+    out = {"type": "function"}
+    for k in ("name", "description", "parameters", "strict"):
+        if k in fn:
+            out[k] = fn[k]
+    return out
+
+
+def _chat_to_responses_input(messages: list) -> list:
+    """Convert OpenAI chat-style history to Responses API input items.
+
+    Assistant tool calls become function_call items; role=tool messages
+    become function_call_output items. Everything else passes through
+    as a message item.
+    """
+    out: list[dict] = []
+    for m in messages:
+        role = m.get("role")
+        if role == "tool":
+            out.append({"type": "function_call_output",
+                        "call_id": m.get("tool_call_id"),
+                        "output": m.get("content") or ""})
+            continue
+        tool_calls = m.get("tool_calls") or []
+        content = m.get("content")
+        if content:
+            out.append({"role": role, "content": content})
+        for tc in tool_calls:
+            fn = tc.get("function") or {}
+            args = fn.get("arguments")
+            if not isinstance(args, str):
+                args = json.dumps(args or {}, ensure_ascii=False)
+            out.append({"type": "function_call",
+                        "call_id": tc.get("id"),
+                        "name": fn.get("name"),
+                        "arguments": args})
+        if not content and not tool_calls:
+            out.append({"role": role, "content": ""})
+    return out
+
+
+def _normalise_tool_call(raw: dict) -> dict:
+    """Normalise one raw tool call to {"id", "name", "arguments", "arguments_raw"}."""
+    fn = raw.get("function") or {}
+    name = fn.get("name") or raw.get("name") or ""
+    args_raw = fn.get("arguments")
+    if args_raw is None:
+        args_raw = raw.get("arguments") or ""
+    if not isinstance(args_raw, str):
+        args_raw = json.dumps(args_raw, ensure_ascii=False)
+    try:
+        args = json.loads(args_raw) if args_raw else {}
+    except (ValueError, TypeError):
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+    return {"id": raw.get("id") or raw.get("call_id") or "",
+            "name": name, "arguments": args, "arguments_raw": args_raw}
+
+
+def _parse_completions_response(data: dict):
+    """Parse a non-streaming /chat/completions body."""
+    choices = data.get("choices") or []
+    if not choices:
+        raise ModelAdapterError("completions response has no choices")
+    msg = choices[0].get("message") or {}
+    content = msg.get("content")
+    tool_calls = [_normalise_tool_call(tc) for tc in (msg.get("tool_calls") or [])]
+    usage = data.get("usage") or {}
+    return content, tool_calls, usage
+
+
+def _parse_completions_sse(body: bytes):
+    """Parse a streaming /chat/completions body (SSE, data: {...} / [DONE]).
+
+    Fallback for gateways that stream despite stream:false. Tool-call
+    deltas are accumulated per index (arguments fragments concatenated).
+    """
+    content_parts: list[str] = []
+    calls: dict[int, dict] = {}
+    usage: dict = {}
+    text = body.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload in ("", "[DONE]"):
+            continue
+        try:
+            chunk = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            if isinstance(delta.get("content"), str):
+                content_parts.append(delta["content"])
+            for tc in delta.get("tool_calls") or []:
+                idx = tc.get("index", 0)
+                cur = calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                if tc.get("id"):
+                    cur["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    cur["name"] = fn["name"]
+                if isinstance(fn.get("arguments"), str):
+                    cur["arguments"] += fn["arguments"]
+    tool_calls = []
+    for idx in sorted(calls):
+        c = calls[idx]
+        tool_calls.append(_normalise_tool_call(
+            {"id": c["id"], "function": {"name": c["name"], "arguments": c["arguments"]}}))
+    return "".join(content_parts) or None, tool_calls, usage
+
+
+def _parse_responses_response(data: dict):
+    """Parse a /responses body (output items)."""
+    content_parts: list[str] = []
+    tool_calls: list[dict] = []
+    for item in data.get("output") or []:
+        if item.get("type") == "message":
+            for part in item.get("content") or []:
+                if part.get("type") == "output_text" and isinstance(part.get("text"), str):
+                    content_parts.append(part["text"])
+        elif item.get("type") == "function_call":
+            tool_calls.append(_normalise_tool_call({
+                "id": item.get("call_id"),
+                "function": {"name": item.get("name"),
+                             "arguments": item.get("arguments") or ""}}))
+    content = "".join(content_parts) or None
+    if content is None and isinstance(data.get("output_text"), str):
+        content = data["output_text"]
+    usage = data.get("usage") or {}
+    return content, tool_calls, usage
+
+
+class ModelAdapter:
+    """Direct HTTP client for one provider/model (no Pi, no MCP)."""
+
+    def __init__(self, config: ModelConfig):
+        if config.api not in ("openai-completions", "openai-responses"):
+            raise ValueError(f"unsupported api {config.api!r}")
+        if not config.base_url:
+            raise ValueError("base_url must be non-empty")
+        if not config.api_key:
+            raise ValueError("api_key must be non-empty")
+        self.config = config
+
+    @classmethod
+    def from_config(cls, path, provider: str, model: str) -> "ModelAdapter":
+        return cls(resolve_model(load_models_config(path), provider, model))
+
+    @property
+    def supports_structured_output(self) -> bool:
+        return self.config.supports_structured_output
+
+    # -- public ---------------------------------------------------------
+
+    def call(self, messages, tools=None, response_format=None, timeout=120):
+        """One model call.
+
+        Returns (content, tool_calls, usage):
+          content: str | None (assistant text, None when only tool calls)
+          tool_calls: [{"id", "name", "arguments": dict, "arguments_raw": str}]
+          usage: dict as returned by the provider (may be {})
+        Raises ModelAdapterError on HTTP / network / malformed responses.
+        """
+        if self.config.api == "openai-completions":
+            return self._call_completions(messages, tools, response_format, timeout)
+        return self._call_responses(messages, tools, response_format, timeout)
+
+    # -- completions ----------------------------------------------------
+
+    def _call_completions(self, messages, tools, response_format, timeout):
+        payload: dict = {"model": self.config.model, "messages": messages,
+                         "stream": False}
+        if self.config.max_tokens is not None:
+            payload[self.config.max_tokens_field] = self.config.max_tokens
+        for k, v in self.config.sampling_params.items():
+            payload.setdefault(k, v)
+        if tools:
+            payload["tools"] = [_tool_to_completions(t) for t in tools]
+        if response_format is not None:
+            payload["response_format"] = self._completions_response_format(response_format)
+        return self._post("/chat/completions", payload, timeout, _parse_completions_response,
+                          sse_fallback=_parse_completions_sse)
+
+    @staticmethod
+    def _completions_response_format(response_format: dict) -> dict:
+        if "type" in response_format:
+            return response_format
+        return {"type": "json_schema",
+                "json_schema": {"name": response_format.get("name", "response"),
+                                "schema": response_format.get("schema", response_format)}}
+
+    # -- responses ------------------------------------------------------
+
+    def _call_responses(self, messages, tools, response_format, timeout):
+        payload: dict = {"model": self.config.model,
+                         "input": _chat_to_responses_input(messages),
+                         "stream": False}
+        if self.config.max_tokens is not None:
+            payload["max_output_tokens"] = self.config.max_tokens
+        for k, v in self.config.sampling_params.items():
+            if k == "chat_template_kwargs":
+                continue  # not a responses-API field
+            payload.setdefault(k, v)
+        if tools:
+            payload["tools"] = [_tool_to_responses(t) for t in tools]
+        if response_format is not None:
+            payload["text"] = {"format": self._responses_text_format(response_format)}
+        return self._post("/responses", payload, timeout, _parse_responses_response)
+
+    @staticmethod
+    def _responses_text_format(response_format: dict) -> dict:
+        if response_format.get("type") == "json_schema":
+            js = response_format.get("json_schema") or {}
+            return {"type": "json_schema", "name": js.get("name", "response"),
+                    "schema": js.get("schema", {}),
+                    **({"strict": js["strict"]} if "strict" in js else {})}
+        if response_format.get("type") == "json_object":
+            return {"type": "json_object"}
+        # plain schema dict
+        return {"type": "json_schema", "name": response_format.get("name", "response"),
+                "schema": response_format.get("schema", response_format)}
+
+    # -- transport ------------------------------------------------------
+
+    def _post(self, path, payload, timeout, parse, sse_fallback=None):
+        url = self.config.base_url + path
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        req = urllib.request.Request(
+            url, data=body,
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {self.config.api_key}"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                ctype = resp.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", errors="replace")[:500]
+            raise ModelAdapterError(f"HTTP {e.code} from {url}: {detail}") from e
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise ModelAdapterError(f"request to {url} failed: {e}") from e
+        if sse_fallback is not None and "text/event-stream" in ctype:
+            return sse_fallback(raw)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError as e:
+            raise ModelAdapterError(
+                f"non-JSON response from {url}: {raw[:200]!r}") from e
+        if not isinstance(data, dict):
+            raise ModelAdapterError(f"unexpected response shape from {url}: {type(data)}")
+        if data.get("error"):
+            raise ModelAdapterError(f"provider error from {url}: {data['error']}")
+        return parse(data)
+
+
+class MockAdapter:
+    """Test double: returns canned replies from a preset script.
+
+    script: list of {"content": str|None, "tool_calls": [...], "usage": {...}}.
+    tool_calls entries are {"id"?, "name", "arguments": dict}.
+    Never touches the network. Raises RuntimeError when the script runs
+    out (a test bug, not a model error — never retried as one).
+    """
+
+    def __init__(self, script, repeat_last=False):
+        self.script = list(script)
+        self.repeat_last = repeat_last
+        self.calls: list[dict] = []   # (messages, tools, response_format)
+        self._index = 0
+
+    @property
+    def supports_structured_output(self) -> bool:
+        return True
+
+    def call(self, messages, tools=None, response_format=None, timeout=120):
+        self.calls.append({"messages": [dict(m) for m in messages],
+                           "tools": tools,
+                           "response_format": response_format,
+                           "timeout": timeout})
+        if self._index >= len(self.script):
+            if self.repeat_last and self.script:
+                reply = self.script[-1]
+            else:
+                raise RuntimeError(
+                    f"MockAdapter script exhausted after {len(self.script)} calls")
+        else:
+            reply = self.script[self._index]
+            self._index += 1
+        content = reply.get("content")
+        tool_calls = []
+        for i, tc in enumerate(reply.get("tool_calls") or []):
+            tool_calls.append({
+                "id": tc.get("id", f"mock-{self._index}-{i}"),
+                "name": tc.get("name", ""),
+                "arguments": dict(tc.get("arguments") or {}),
+                "arguments_raw": json.dumps(tc.get("arguments") or {},
+                                            ensure_ascii=False),
+            })
+        return content, tool_calls, dict(reply.get("usage") or {})

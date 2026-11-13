@@ -1,0 +1,16 @@
+# store.subscribe 的返回值（unsubscribe）不能丢弃（RN/TS 约定）。
+#
+# subscribe 返回取消订阅函数；返回值被丢弃意味着永远取消不了：组件卸载后
+# 回调继续跑，setState 已卸载组件、重复刷新、内存泄漏。只命中返回值被丢弃
+# 的裸语句调用（包括 useEffect 回调体里的裸调用）；赋值、return、useEffect
+# 箭头函数隐式返回（即 cleanup）都不命中。赋值后是否真正调用，静态无法判定，
+# 不命中，留给评审员。
+id: subscribe-return-discarded
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "store.subscribe 的返回值（unsubscribe）被丢弃，请在卸载时取消订阅"
+pattern:
+  all:
+    - pattern: $STORE.subscribe($FN)
+    - inside: {kind: expression_statement}

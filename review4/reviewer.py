@@ -1,0 +1,634 @@
+"""Reviewer: single model session that judges diff + report (stdlib only).
+
+The reviewer never touches the repository. Its only tools are:
+  - get_report_page: fetch a page of the (already computed) report.
+    Paging is selection, not collection.
+  - spot_check: a bounded, anchored read/rg, executed by the injected
+    callback (the runner runs it with path checks; the reviewer only asks).
+
+Hard constraints (enforced here, not in the prompt):
+  - at most max_spot_checks spot checks per MR (default 10);
+  - every spot check must anchor to an unknown-list item id (U-xxx) or a
+    diff hunk (hunk:<file>:<n>);
+  - at most max_requests model calls (default 20) and an overall time
+    budget; when the budget runs out, unjudged hunks become undetermined
+    (missing="reviewer budget").
+
+Structured output (response_format) is used only on the final, tool-free
+call: it is never sent together with tools (some gateways reject the
+combination, and the old pipeline already separates the two).
+"""
+from __future__ import annotations
+
+import json
+import time
+
+from . import diffparse, schemas
+from .model_adapter import ModelAdapterError
+
+VERDICTS = ("risk", "not_risk", "undetermined")
+SCOPES = ("introduced", "triggered", "expanded", "preexisting_unaffected", "out_of_scope")
+
+DEFAULT_MAX_SPOT_CHECKS = 10
+DEFAULT_MAX_REQUESTS = 20
+DEFAULT_TIMEOUT = 120
+DEFAULT_MAX_SECONDS = 600
+MAX_TOOL_RESULT_CHARS = 12000
+
+VERDICT_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "hunk_ref": {
+                        "type": "object",
+                        "properties": {
+                            "file": {"type": "string"},
+                            "hunk": {"type": "integer"},
+                            "header": {"type": "string"},
+                            "page": {"type": ["integer", "null"]},
+                        },
+                        "required": ["file", "hunk", "header"],
+                    },
+                    "report_item_refs": {"type": "array", "items": {"type": "string"}},
+                    "verdict": {"type": "string", "enum": list(VERDICTS)},
+                    "scope": {"type": "string", "enum": list(SCOPES)},
+                    "reason": {"type": "string"},
+                    "missing": {"type": ["string", "null"]},
+                },
+                "required": ["id", "hunk_ref", "verdict", "scope", "reason"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["verdicts"],
+    "additionalProperties": False,
+}
+
+TOOLS = [
+    {"type": "function",
+     "function": {
+         "name": "get_report_page",
+         "description": "取影响报告的某一页（第 page 页）。报告已按优先级排序分页；取页是选择，不是收集——页里的事实已经算好了，你只是选哪页看。",
+         "parameters": {"type": "object",
+                        "properties": {"page": {"type": "integer", "minimum": 1,
+                                               "description": "页码，从 1 开始"}},
+                        "required": ["page"], "additionalProperties": False}}},
+    {"type": "function",
+     "function": {
+         "name": "spot_check",
+         "description": "定点核对：读文件或 rg 搜索。必须锚定一个未知清单条目 id（如 U-001）或一个 hunk（如 hunk:src/chat.ts:1）。每 MR 最多 N 次（见系统提示）。不许调图、不许调搜索做收集。",
+         "parameters": {"type": "object",
+                        "properties": {
+                            "anchor": {"type": "string",
+                                      "description": "未知清单条目 id（如 U-001）或 hunk 锚点（如 hunk:src/chat.ts:1）"},
+                            "kind": {"type": "string", "enum": ["read", "rg"],
+                                    "description": "read=读文件，rg=搜索"},
+                            "path": {"type": "string",
+                                    "description": "仓库内相对路径（read 必填；rg 可选，缺省为全仓）"},
+                            "pattern": {"type": "string",
+                                       "description": "rg 的搜索模式（kind=rg 时必填）"},
+                            "start_line": {"type": "integer",
+                                         "description": "read 的起始行（1-based，可选）"},
+                            "end_line": {"type": "integer",
+                                       "description": "read 的结束行（可选）"},
+                        },
+                        "required": ["anchor", "kind"], "additionalProperties": False}}},
+]
+
+_SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合并请求（MR）的本次变更，只做判断，不做收集。
+
+# 你的任务
+输入是本次变更的 diff、一份程序算好的影响报告（事实清单）、MR 描述、仓库规则。逐 hunk、逐项判断：本次变更是否引入、触发或扩大了真实的逻辑与技术风险。只输出判断，不做调查。
+
+# AI 只做三类事
+1. 意图：这段逻辑是不是作者想要的行为（静态只能给出事实，判不判是缺陷要看意图）。
+2. 时序与竞态：stale 闭包、effect 顺序、重复刷新、竞态。
+3. 跨文件交互的语义：A 改动和 B 行为拼在一起是不是会坏。
+其余一律不归你：调用链、数据流枚举、契约对照、测试覆盖，都是报告里的事实，你只引用，不重新算。
+
+# verdict 定义
+- risk：本次变更引入/触发/扩大的真实风险。
+- not_risk：不是风险（行为符合意图、无实际影响、或已有防护）。
+- undetermined：判不了。必须写 missing：缺什么事实才能判。
+
+# scope 定义
+- introduced：本次变更引入的问题。
+- triggered：本次变更触发了既存问题（以前不跑这条路，现在跑了）。
+- expanded：本次变更扩大了既存问题的影响面。
+- preexisting_unaffected：既存问题，本次变更不受影响。
+- out_of_scope：与本次变更无关。
+规则：verdict=risk 时 scope 只能是 introduced/triggered/expanded；out_of_scope 或 preexisting_unaffected 不能是 risk。
+
+# 证据规则（硬性）
+- 每条判断必须引用报告条目编号（R-xxx）和 diff hunk（文件 + hunk 编号）。
+- 只引用报告里有的条目编号；不许引用报告里没有的东西；不许凭空编造文件、行号、调用关系。
+- 报告条目 confidence=heuristic 的是启发式事实，引用它判 risk 要谨慎；判不了就写 undetermined + missing。
+- 未知清单（U-xxx）里的是程序算不出来的东西：不要假装它不存在；判断每个未知重不重要，重要的写进 verdict 的 reason 或 missing。
+
+# 输出格式
+查完就判。最后一次回复只输出 JSON，不要任何解释、不要 markdown 围栏、不要多余文字：
+{"verdicts": [{"id": "V-001", "hunk_ref": {"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@"}, "report_item_refs": ["R-001"], "verdict": "risk", "scope": "introduced", "reason": "一两句话", "missing": null}]}
+- 每个 diff hunk 恰好一条 verdict（没有风险也要判 not_risk，不要漏）。
+- missing 只在 undetermined 时填，其他时候为 null。
+- id 从 V-001 开始顺序编号。
+
+# 工具
+你只有两个工具：
+1. get_report_page(page)：取报告的某一页。报告是分页的，当前在第 X 页、共 Y 页。取页是选择，不是收集——页里的事实已经算好了，你只是选哪页看。
+2. spot_check：定点核对（读文件 / rg 搜索）。硬约束：每 MR 最多 {max_spot_checks} 次；每次必须锚定一个未知清单条目 id（U-xxx）或一个 hunk（hunk:<文件>:<编号>）；不许调图、不许调搜索做收集；核对结果要写进对应 verdict 的 missing（如果是 undetermined）或 reason。
+没有锚点的核对会被拒绝；超预算的核对会被拒绝。不要反复核对同一个点。
+"""
+
+_FINAL_INSTRUCTION = (
+    "只输出最终判断清单的 JSON（{\"verdicts\": [...]})，不要任何解释、不要 markdown 围栏。"
+    "每个 diff hunk 恰好一条 verdict；只引用报告里有的条目编号；"
+    "undetermined 必须写 missing。"
+)
+
+
+def _render_items(items) -> str:
+    lines = []
+    for it in items or []:
+        lines.append(
+            f"- {it.get('id')} [{it.get('module')}/{it.get('kind')}, "
+            f"{it.get('confidence')}] {it.get('file') or ''}"
+            f"{':' + str(it['line']) if it.get('line') is not None else ''}"
+            f"{' ' + it['symbol'] if it.get('symbol') else ''} — {it.get('summary')}"
+            f" (source: {it.get('source')})")
+    return "\n".join(lines) if lines else "（本页无条目）"
+
+
+def _render_unknown(unknown) -> str:
+    lines = []
+    for u in unknown or []:
+        lines.append(
+            f"- {u.get('id')} [{u.get('category')}, 影响面 {u.get('impact_estimate')}] "
+            f"{u.get('description')}"
+            f"{'；影响文件：' + '、'.join(u['affected_files']) if u.get('affected_files') else ''}"
+            f"{'；影响符号：' + '、'.join(u['affected_symbols']) if u.get('affected_symbols') else ''}")
+    return "\n".join(lines) if lines else "（无）"
+
+
+class Reviewer:
+    """Single-model reviewer. Never reads the repository itself.
+
+    spot_check: callback(request: dict) -> {"ok": bool, "output": str, "error": str|None}.
+      request: {"anchor", "kind" ("read"|"rg"), "path"?, "pattern"?,
+                "start_line"?, "end_line"?}. Implemented by the runner
+      (path checks + bounded output); None means no spot checks.
+    get_page: callback(page: int) -> {"items": [...], "page": int, "page_count": int}.
+      Implemented by the runner (bound to report.get_report_page); None
+      means the whole report is the only page.
+    """
+
+    def __init__(self, model_adapter, spot_check=None, get_page=None,
+                 max_spot_checks=DEFAULT_MAX_SPOT_CHECKS,
+                 max_requests=DEFAULT_MAX_REQUESTS,
+                 timeout=DEFAULT_TIMEOUT,
+                 max_seconds=DEFAULT_MAX_SECONDS,
+                 structured_output=True):
+        self.model_adapter = model_adapter
+        self.spot_check = spot_check
+        self.get_page = get_page
+        self.max_spot_checks = max_spot_checks
+        self.max_requests = max_requests
+        self.timeout = timeout
+        self.max_seconds = max_seconds
+        self.structured_output = structured_output
+        self.spot_check_log: list[dict] = []
+        self.model_request_log: list[dict] = []
+        self.stats: dict = {}
+        self._last_call_attempts = 0
+        self._final_error: str | None = None
+
+    # -- prompt ---------------------------------------------------------
+
+    def build_prompt(self, diff, report_page, mr_description="", rules_text=""):
+        """Build OpenAI-style messages: [system, user].
+
+        report_page: {"items": [...], "unknown": [...], "page": int, "page_count": int}.
+        """
+        # NOTE: .replace, not .format — the prompt contains a literal JSON
+        # example whose braces must not be treated as placeholders.
+        system = _SYSTEM_PROMPT.replace("{max_spot_checks}",
+                                        str(self.max_spot_checks))
+        page = report_page.get("page", 1)
+        page_count = report_page.get("page_count", 1)
+        user = (
+            "# MR 描述\n" + (mr_description or "（无）") + "\n\n"
+            "# 仓库规则（判断上下文，不是工具）\n" + (rules_text or "（无）") + "\n\n"
+            "# Diff（本次变更）\n```diff\n" + diff + "\n```\n\n"
+            f"# 影响报告（第 {page} 页，共 {page_count} 页）\n"
+            + _render_items(report_page.get("items")) + "\n\n"
+            "# 未知清单（程序算不出来的东西）\n"
+            + _render_unknown(report_page.get("unknown")) + "\n"
+        )
+        return [{"role": "system", "content": system},
+                {"role": "user", "content": user}]
+
+    # -- main entry -----------------------------------------------------
+
+    def review(self, diff, report, mr_description="", rules_text=""):
+        """Run one review. Returns a Review dict (schemas.Review.to_dict())."""
+        started = time.monotonic()
+        packet = diffparse.parse_diff(diff)
+        hunks = packet.hunk_refs()
+        header = report.get("header") or {}
+        snapshot_sha = header.get("snapshot_sha") or ""
+        if not snapshot_sha:
+            raise ValueError("report header.snapshot_sha is required")
+        report_sha = schemas.canonical_sha256(report)
+
+        page, limitations = self._initial_page(report)
+        messages = self.build_prompt(diff, page, mr_description, rules_text)
+        self.spot_check_log = []
+        self.model_request_log = []
+        tokens_in = tokens_out = 0
+        requests = 0
+        gap_reason = None
+        verdicts_raw = None
+
+        while requests < self.max_requests and not self._time_up(started):
+            try:
+                content, tool_calls, usage = self._call_model(
+                    messages, tools=TOOLS)
+            except ModelAdapterError as e:
+                requests += self._last_call_attempts
+                gap_reason = f"model error: {str(e)[:200]}"
+                break
+            requests += self._last_call_attempts
+            tokens_in += int((usage or {}).get("prompt_tokens") or 0)
+            tokens_out += int((usage or {}).get("completion_tokens") or 0)
+            self.model_request_log.append(
+                {"n": requests, "tool_calls": len(tool_calls or []),
+                 "usage": dict(usage or {})})
+            messages.append(self._assistant_message(content, tool_calls))
+            if not tool_calls:
+                verdicts_raw = self._try_parse_verdicts(content or "")
+                if verdicts_raw is not None:
+                    break
+                # Text reply but not verdict JSON: one structured repair call.
+                break
+            for tc in tool_calls:
+                result = self._execute_tool(tc, report, hunks)
+                messages.append({"role": "tool", "tool_call_id": tc.get("id") or "",
+                                 "content": result})
+
+        if verdicts_raw is None and gap_reason is None:
+            if requests >= self.max_requests or self._time_up(started):
+                gap_reason = "reviewer budget"
+            else:
+                verdicts_raw, f_usage, f_attempts = self._final_structured_call(messages)
+                requests += f_attempts
+                tokens_in += int((f_usage or {}).get("prompt_tokens") or 0)
+                tokens_out += int((f_usage or {}).get("completion_tokens") or 0)
+                if verdicts_raw is None:
+                    if getattr(self, "_final_error", None):
+                        gap_reason = f"model error: {self._final_error[:200]}"
+                    else:
+                        gap_reason = "model output unparseable"
+
+        verdicts, dropped = self._normalize_verdicts(verdicts_raw, report, hunks)
+        for note in dropped:
+            limitations.append(note)
+        verdicts, gap_notes = self._fill_gaps(verdicts, hunks, gap_reason)
+        limitations.extend(gap_notes)
+
+        duration_ms = int((time.monotonic() - started) * 1000)
+        partial = bool(limitations) or bool(header.get("partial"))
+        review = schemas.Review(
+            header={"snapshot_sha": snapshot_sha, "diff_sha": packet.sha256,
+                    "report_sha": report_sha, "partial": partial},
+            verdicts=[schemas.Verdict(**v) for v in verdicts],
+            limitations=limitations,
+            stats={"model_requests": requests, "tokens_in": tokens_in,
+                   "tokens_out": tokens_out, "duration_ms": duration_ms,
+                   "spot_checks_used": len(self.spot_check_log)},
+        )
+        review_d = review.to_dict()
+        errors = schemas.validate_review(review_d, report)
+        if errors:
+            # Should not happen; never crash, mark partial instead.
+            review_d["header"]["partial"] = True
+            review_d["limitations"].extend(f"review self-check: {e}" for e in errors)
+        self.stats = dict(review_d["stats"])
+        return review_d
+
+    # -- helpers ----------------------------------------------------------
+
+    def _time_up(self, started) -> bool:
+        return (self.max_seconds is not None
+                and time.monotonic() - started >= self.max_seconds)
+
+    def _supports_structured(self) -> bool:
+        return bool(getattr(self.model_adapter, "supports_structured_output", True))
+
+    def _initial_page(self, report):
+        """Page 1 (via get_page) plus the full unknown list; falls back to
+        the whole report when there is no paging callback."""
+        unknown = list(report.get("unknown") or [])
+        limitations: list[str] = []
+        if self.get_page is None:
+            return {"items": list(report.get("items") or []), "unknown": unknown,
+                    "page": 1, "page_count": 1}, limitations
+        try:
+            page = self.get_page(1)
+        except Exception as e:  # noqa: BLE001 - paging failure must not crash review
+            limitations.append(f"get_report_page failed, fell back to full report: {e}")
+            return {"items": list(report.get("items") or []), "unknown": unknown,
+                    "page": 1, "page_count": 1}, limitations
+        page = dict(page)
+        page.setdefault("unknown", unknown)
+        return page, limitations
+
+    def _call_model(self, messages, tools=None, response_format=None):
+        """One logical model call (one retry on ModelAdapterError).
+
+        Returns (content, tool_calls, usage). The number of HTTP attempts
+        (1, or 2 when the first failed and the retry ran) is left in
+        self._last_call_attempts so the caller can count real requests.
+        Raises ModelAdapterError when both attempts fail.
+        """
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                result = self.model_adapter.call(
+                    messages, tools=tools, response_format=response_format,
+                    timeout=self.timeout)
+                self._last_call_attempts = attempts
+                return result
+            except ModelAdapterError:
+                if attempts >= 2:
+                    self._last_call_attempts = attempts
+                    raise
+
+    @staticmethod
+    def _assistant_message(content, tool_calls):
+        msg: dict = {"role": "assistant", "content": content or ""}
+        if tool_calls:
+            msg["tool_calls"] = [
+                {"id": tc.get("id") or "",
+                 "type": "function",
+                 "function": {"name": tc.get("name") or "",
+                              "arguments": tc.get("arguments_raw")
+                              or json.dumps(tc.get("arguments") or {},
+                                            ensure_ascii=False)}}
+                for tc in tool_calls]
+        return msg
+
+    def _final_structured_call(self, messages):
+        """The one repair: tool-free call, response_format when supported.
+
+        Returns (verdicts_or_None, usage, attempts). Attempts is 0 when the
+        call was skipped (budget already used up); the caller adds it to
+        the request count. On adapter failure, self._final_error holds the
+        message and the return is (None, {}, attempts).
+        """
+        self._final_error = None
+        fmt = None
+        if self.structured_output and self._supports_structured():
+            fmt = {"type": "json_schema",
+                   "json_schema": {"name": "review_verdicts",
+                                   "schema": VERDICT_JSON_SCHEMA}}
+        try:
+            content, _, usage = self._call_model(
+                messages + [{"role": "user", "content": _FINAL_INSTRUCTION}],
+                tools=None, response_format=fmt)
+        except ModelAdapterError as e:
+            self._final_error = str(e)
+            return None, {}, self._last_call_attempts
+        attempts = self._last_call_attempts
+        self.model_request_log.append(
+            {"n": "final", "tool_calls": 0, "usage": dict(usage or {}),
+             "final_structured": True})
+        return self._try_parse_verdicts(content or ""), usage or {}, attempts
+
+    # -- tool execution ---------------------------------------------------
+
+    def _execute_tool(self, tc, report, hunks):
+        name = tc.get("name") or ""
+        args = tc.get("arguments") or {}
+        if not isinstance(args, dict):
+            return json.dumps({"ok": False, "error": "tool arguments must be an object"},
+                              ensure_ascii=False)
+        if name == "get_report_page":
+            return self._tool_get_page(args)
+        if name == "spot_check":
+            return self._tool_spot_check(args, report, hunks)
+        return json.dumps({"ok": False, "error": f"unknown tool {name!r}"},
+                          ensure_ascii=False)
+
+    def _tool_get_page(self, args):
+        page = args.get("page")
+        if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+            return json.dumps({"ok": False, "error": "page must be a positive integer"},
+                              ensure_ascii=False)
+        if self.get_page is None:
+            return json.dumps({"ok": False,
+                               "error": "report paging is not available; the full report is already in the prompt"},
+                              ensure_ascii=False)
+        try:
+            result = self.get_page(page)
+        except Exception as e:  # noqa: BLE001 - tool errors are results, not crashes
+            return json.dumps({"ok": False, "error": f"get_report_page failed: {e}"},
+                              ensure_ascii=False)
+        items = result.get("items") or []
+        out = (f"# 影响报告（第 {result.get('page', page)} 页，共 "
+               f"{result.get('page_count', '?')} 页）\n" + _render_items(items))
+        return out[:MAX_TOOL_RESULT_CHARS]
+
+    def _tool_spot_check(self, args, report, hunks):
+        anchor = args.get("anchor")
+        kind = args.get("kind")
+        anchor_err = self._validate_anchor(anchor, report, hunks)
+        if anchor_err:
+            return json.dumps({"ok": False, "error": anchor_err}, ensure_ascii=False)
+        if kind not in ("read", "rg"):
+            return json.dumps({"ok": False, "error": "kind must be 'read' or 'rg'"},
+                              ensure_ascii=False)
+        if kind == "read" and not args.get("path"):
+            return json.dumps({"ok": False, "error": "read requires path"},
+                              ensure_ascii=False)
+        if kind == "rg" and not args.get("pattern"):
+            return json.dumps({"ok": False, "error": "rg requires pattern"},
+                              ensure_ascii=False)
+        if self.spot_check is None:
+            return json.dumps({"ok": False, "error": "spot checks are not available"},
+                              ensure_ascii=False)
+        if len(self.spot_check_log) >= self.max_spot_checks:
+            return json.dumps(
+                {"ok": False,
+                 "error": f"spot check budget exhausted (max {self.max_spot_checks})"},
+                ensure_ascii=False)
+        request = {"anchor": anchor, "kind": kind,
+                   "path": args.get("path"), "pattern": args.get("pattern"),
+                   "start_line": args.get("start_line"), "end_line": args.get("end_line")}
+        try:
+            result = self.spot_check(request) or {}
+        except Exception as e:  # noqa: BLE001 - tool errors are results, not crashes
+            result = {"ok": False, "error": f"spot check failed: {e}"}
+        entry = {"anchor": anchor, "kind": kind, "path": request["path"],
+                 "pattern": request["pattern"],
+                 "ok": bool(result.get("ok")),
+                 "output": (result.get("output") or "")[:4000],
+                 "error": result.get("error")}
+        self.spot_check_log.append(entry)
+        out = json.dumps({"ok": entry["ok"], "output": result.get("output") or "",
+                          "error": result.get("error")}, ensure_ascii=False)
+        return out[:MAX_TOOL_RESULT_CHARS]
+
+    @staticmethod
+    def _validate_anchor(anchor, report, hunks):
+        """Return an error string, or None when the anchor is valid."""
+        if not isinstance(anchor, str) or not anchor:
+            return "anchor is required: an unknown item id (U-xxx) or hunk:<file>:<n>"
+        unknown_ids = {u.get("id") for u in (report.get("unknown") or [])}
+        if anchor in unknown_ids:
+            return None
+        if anchor.startswith("hunk:"):
+            rest = anchor[len("hunk:"):]
+            file_part, _, num = rest.rpartition(":")
+            try:
+                n = int(num)
+            except ValueError:
+                return f"bad hunk anchor {anchor!r}: expected hunk:<file>:<n>"
+            if any(h["file"] == file_part and h["hunk"] == n for h in hunks):
+                return None
+            return f"hunk anchor {anchor!r} does not match any diff hunk"
+        return (f"anchor {anchor!r} is not an unknown item id and not a hunk anchor; "
+                "use U-xxx or hunk:<file>:<n>")
+
+    # -- verdict parsing / normalisation -----------------------------------
+
+    @staticmethod
+    def _try_parse_verdicts(text):
+        """Extract a verdict list from model text, or None when unparseable."""
+        if not isinstance(text, str) or not text.strip():
+            return None
+        candidate = text.strip()
+        if candidate.startswith("```"):
+            candidate = candidate.split("\n", 1)[-1]
+            if candidate.rstrip().endswith("```"):
+                candidate = candidate.rstrip()[:-3]
+        for start, end in (("{", "}"), ("[", "]")):
+            i = candidate.find(start)
+            j = candidate.rfind(end)
+            if i >= 0 and j > i:
+                try:
+                    parsed = json.loads(candidate[i:j + 1])
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and isinstance(parsed.get("verdicts"), list):
+                    return parsed["verdicts"]
+                if isinstance(parsed, list):
+                    return parsed
+        return None
+
+    def _normalize_verdicts(self, raw, report, hunks):
+        """Validate model verdicts; drop invalid ones. Returns (verdicts, dropped_notes)."""
+        verdicts: list[dict] = []
+        dropped: list[str] = []
+        if not isinstance(raw, list):
+            return verdicts, ["model returned no verdict list"]
+        report_ids = {x.get("id") for x in (report.get("items") or [])}
+        hunk_map = {(h["file"], h["hunk"]): h for h in hunks}
+        for i, item in enumerate(raw):
+            if not isinstance(item, dict):
+                dropped.append(f"verdicts[{i}] is not an object, dropped")
+                continue
+            hunk_ref = item.get("hunk_ref") or {}
+            if not isinstance(hunk_ref, dict) \
+                    or not isinstance(hunk_ref.get("file"), str) \
+                    or not isinstance(hunk_ref.get("hunk"), int) \
+                    or not isinstance(hunk_ref.get("header"), str):
+                dropped.append(f"verdicts[{i}] has a bad hunk_ref, dropped")
+                continue
+            key = (hunk_ref["file"], hunk_ref["hunk"])
+            if key not in hunk_map:
+                dropped.append(
+                    f"verdicts[{i}] cites hunk {hunk_ref['file']}:{hunk_ref['hunk']} "
+                    "not in the diff, dropped")
+                continue
+            verdict = item.get("verdict")
+            scope = item.get("scope")
+            if verdict not in VERDICTS:
+                dropped.append(f"verdicts[{i}] has bad verdict {verdict!r}, dropped")
+                continue
+            if scope not in SCOPES:
+                dropped.append(f"verdicts[{i}] has bad scope {scope!r}, dropped")
+                continue
+            if verdict == "risk" and scope in ("out_of_scope", "preexisting_unaffected"):
+                dropped.append(
+                    f"verdicts[{i}] risk cannot have scope {scope}, dropped")
+                continue
+            reason = item.get("reason")
+            if not isinstance(reason, str) or not reason:
+                dropped.append(f"verdicts[{i}] has an empty reason, dropped")
+                continue
+            refs = item.get("report_item_refs") or []
+            if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
+                dropped.append(f"verdicts[{i}] has bad report_item_refs, dropped")
+                continue
+            kept_refs = [r for r in refs if r in report_ids]
+            dropped_refs = [r for r in refs if r not in report_ids]
+            if dropped_refs:
+                dropped.append(
+                    f"verdicts[{i}] cites unknown report items {dropped_refs}, refs removed")
+            if refs and not kept_refs:
+                # Every citation was bogus: the verdict is ungrounded.
+                dropped.append(
+                    f"verdicts[{i}] cites only unknown report items, dropped")
+                continue
+            missing = item.get("missing")
+            if verdict == "undetermined":
+                if not isinstance(missing, str) or not missing:
+                    missing = self._default_missing(key)
+            else:
+                missing = None
+            verdicts.append({
+                "id": f"V-{len(verdicts) + 1:03d}",
+                "hunk_ref": {"file": hunk_ref["file"], "hunk": hunk_ref["hunk"],
+                             "header": hunk_ref["header"],
+                             "page": hunk_ref.get("page", hunk_map[key].get("page"))},
+                "report_item_refs": kept_refs,
+                "verdict": verdict, "scope": scope,
+                "reason": reason, "missing": missing,
+            })
+        return verdicts, dropped
+
+    def _default_missing(self, hunk_key):
+        """Fill missing for an undetermined verdict: prefer the spot-check
+        outcome for this hunk, else a plain statement."""
+        for entry in reversed(self.spot_check_log):
+            anchor = entry.get("anchor") or ""
+            if anchor.startswith("hunk:") and anchor.endswith(f":{hunk_key[1]}") \
+                    and hunk_key[0] in anchor:
+                out = (entry.get("output") or "")[:200]
+                return f"spot check {anchor}: {out}" if out else f"spot check {anchor}"
+        return "undetermined by model"
+
+    def _fill_gaps(self, verdicts, hunks, gap_reason):
+        """One undetermined verdict per hunk the model did not judge."""
+        covered = {(v["hunk_ref"]["file"], v["hunk_ref"]["hunk"]) for v in verdicts}
+        notes: list[str] = []
+        for h in hunks:
+            key = (h["file"], h["hunk"])
+            if key in covered:
+                continue
+            missing = gap_reason or "no verdict from model"
+            verdicts.append({
+                "id": f"V-{len(verdicts) + 1:03d}",
+                "hunk_ref": {"file": h["file"], "hunk": h["hunk"],
+                             "header": h["header"], "page": h.get("page")},
+                "report_item_refs": [], "verdict": "undetermined",
+                "scope": "introduced", "reason": "模型未对该 hunk 给出判断",
+                "missing": missing,
+            })
+            notes.append(f"hunk {h['file']}:{h['hunk']} unjudged ({missing})")
+        return verdicts, notes
