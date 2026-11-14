@@ -404,6 +404,9 @@ class BenchRunner:
         in the job, the review itself stands)."""
         work = self.qodo / "runs" / f"cal-{n}"
         work.mkdir(parents=True, exist_ok=True)
+        # Archive the previous run's results before this run overwrites
+        # them (bench.log is truncated on spawn, meta.json on every run).
+        runtime.archive_previous_run(work)
         self._set_job({"current_pr": n, "pr_started_at": runtime.now(),
                        "step": "review"})
         models_arg = self._models_arg(work, merged)

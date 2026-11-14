@@ -69,6 +69,39 @@ def write_json(path, value):
             os.unlink(temporary)
 
 
+_ARCHIVE_NAMES = ("meta.json", "report.json", "review.json", "run.json",
+                  "judge.json", "bench.log")
+
+
+def archive_previous_run(work):
+    """Copy a previous run's result files into history/<timestamp>/.
+
+    Called before a re-run overwrites them: bench.log is truncated on
+    spawn, meta.json is rewritten on every run (even failed ones), and
+    report/review/judge.json are replaced when the new run reaches those
+    stages. Without this, re-running a PR destroys the previous run's
+    results. Returns the archive dir, or None when there was nothing to
+    archive. The originals stay in place (the dashboard keeps showing
+    the latest); the repo + tarball cache and the run inputs (pr.json,
+    gt.json, pr.diff, models.json) are never archived.
+    """
+    import shutil
+    work = pathlib.Path(work)
+    existing = [name for name in _ARCHIVE_NAMES if (work / name).exists()]
+    if not existing:
+        return None
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = work / "history" / stamp
+    suffix = 2
+    while dest.exists():
+        dest = work / "history" / f"{stamp}-{suffix}"
+        suffix += 1
+    dest.mkdir(parents=True)
+    for name in existing:
+        shutil.copy2(work / name, dest / name)
+    return dest
+
+
 class AmbiguousJSONSource(ValueError):
     pass
 

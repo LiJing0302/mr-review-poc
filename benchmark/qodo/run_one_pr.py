@@ -324,6 +324,12 @@ def main():
             raise SystemExit(f"unknown arg {a!r}")
     work = QODO / "runs" / f"cal-{n}"
     work.mkdir(parents=True, exist_ok=True)
+    # Archive the previous run's results before this run overwrites them
+    # (bench.log is truncated on spawn, meta.json on every run). Covers
+    # the CLI/batch path; the dashboard path archives in bench.py too.
+    sys.path.insert(0, str(IMPL))
+    import runtime
+    runtime.archive_previous_run(work)
     meta_path = work / "meta.json"
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {"pr": n}
     t_all = time.monotonic()

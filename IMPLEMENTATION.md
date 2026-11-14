@@ -387,6 +387,19 @@ todo，本节不做分批。
       是镜像慢还是代理慢。注意：沙箱这边四个公开镜像站全不通/被拒
       （只有 codeload 能下，20MB/s），沙箱测不了镜像速度，须在 Mac 上
       实测。测试：tarball 测试加 3 个（共 10 个，含回落与全失败）。
+    - **重跑前先存档上一轮结果（2026-11-14 用户报 bug）**：重跑一个
+      PR 会把上一轮的结果冲掉——bench.log 每次开跑截断重写、meta.json
+      每次跑都重写（失败也写）、report/review/judge.json 新跑到哪步
+      覆盖到哪步。现每次开跑前先把上一轮的 meta/report/review/run/
+      judge.json + bench.log 拷一份到 `runs/cal-<N>/history/<时间>/`，
+      原文件不动（dashboard 继续读最新的一份）。仓库 + tarball 缓存
+      和 pr.json/gt.json/pr.diff/models.json 不参与存档。实现在
+      `runtime.archive_previous_run()`，dashboard 在 bench.py、命令行
+      在 run_one_pr.py main() 开头各调一次。测试：新增 4 个（runtime）+
+      1 个（bench 端到端，预置旧文件后开跑、断言进了 history/）。顺手修
+      了一个被存档暴露出来的旧测试竞态：test_run_single_then_busy_409
+      假定后台线程在两次 HTTP 请求间已 spawn，存档的磁盘 I/O 让它 4/5
+      失败，改成等 spawn 出现再取 calls[0]。
     - **包和仓库都留着（2026-11-14 用户决定）**：原来每次跑完
       `cleanup_repo` 删掉 repo + base.tar.gz，重跑必重新下 257MB 的包。
       现只清解压临时目录和 `.part` 文件，repo + tarball 留在

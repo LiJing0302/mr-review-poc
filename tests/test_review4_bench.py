@@ -293,6 +293,25 @@ class TestBenchRunner(unittest.TestCase):
         self.assertTrue(_wait_job_none(self.runner))
         self.assertIn("--retry-reviewer", self.calls[0]["argv"])
 
+    def test_start_single_archives_previous_run(self):
+        work = self.qodo / "runs" / "cal-3"
+        (work / "meta.json").write_text('{"pr": 3}', encoding="utf-8")
+        (work / "bench.log").write_text("old log", encoding="utf-8")
+        (work / "review.json").write_text("{}", encoding="utf-8")
+        self.runner.start_single(3, "suoxie", "gpt-6.1-terra")
+        self.assertTrue(_wait_job_none(self.runner))
+        histories = sorted((work / "history").iterdir())
+        self.assertEqual(len(histories), 1)
+        archived = histories[0]
+        self.assertEqual((archived / "meta.json").read_text(encoding="utf-8"),
+                         '{"pr": 3}')
+        self.assertEqual((archived / "bench.log").read_text(encoding="utf-8"),
+                         "old log")
+        self.assertTrue((archived / "review.json").is_file())
+        # Originals stay in place until the new run overwrites them.
+        self.assertTrue((work / "meta.json").is_file())
+        self.assertTrue((work / "bench.log").is_file())
+
     def test_start_single_retry_without_report_is_full_run(self):
         self.runner.start_single(3, "suoxie", "gpt-6.1-terra", retry=True)
         self.assertTrue(_wait_job_none(self.runner))
@@ -470,6 +489,13 @@ class TestBenchEndpoint(unittest.TestCase):
             "provider": "suoxie", "model": "gpt-6.1-terra"})
         self.assertEqual(status, 409, data)
         self.assertIn("运行", data["error"])
+        # The worker spawns in a background thread; wait for it instead
+        # of assuming it has already spawned (the pre-spawn archive
+        # step made this race fail most of the time).
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not calls:
+            time.sleep(0.02)
+        self.assertTrue(calls, "review child never spawned")
         calls[0]["proc"].release()
         self.assertTrue(_wait_job_none(self.server.bench))
 
