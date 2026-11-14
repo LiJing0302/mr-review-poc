@@ -86,7 +86,7 @@ def ensure_tools():
 def cleanup_repo(work):
     """Delete the extracted repo + tarball; keep review artifacts only."""
     import shutil
-    for name in ("repo", "base.tar.gz", "extract"):
+    for name in ("repo", "base.tar.gz", "base.tar.gz.part", "extract"):
         p = work / name
         if p.is_symlink() or p.is_file():
             p.unlink()
@@ -101,6 +101,42 @@ def run(cmd, cwd=None, timeout=600, check=True):
         raise RuntimeError(f"{' '.join(map(str, cmd))} failed rc={proc.returncode}: "
                            f"{proc.stdout[-500:]} {proc.stderr[-500:]}")
     return proc
+
+
+def _tarball_ok(path):
+    """True only if the whole gzip stream decompresses (catches truncation).
+
+    A truncated tarball still opens fine; only a full member read reaches
+    the missing end-of-stream marker, so getmembers() is the check.
+    """
+    try:
+        with tarfile.open(path, "r:gz") as tf:
+            tf.getmembers()
+        return True
+    except Exception:
+        return False
+
+
+def _download_tarball(url, dest, timeout=900):
+    """Download to a temp file and rename into place only on success.
+
+    Never write directly to dest: an interrupted download (or a curl that
+    exits 0 on a short file) must not leave a partial file that the next
+    run mistakes for a complete tarball. Seen 2026-11-14 on Mac: a 6.3MB
+    partial of the 257MB cal.com tarball was reused by existence check
+    only and died in extractall with EOFError.
+    """
+    tmp = dest.with_name(dest.name + ".part")
+    try:
+        run(["curl", "-sL", "--retry", "2", "--retry-all-errors",
+             url, "-o", str(tmp)], timeout=timeout)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    if not _tarball_ok(tmp):
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"downloaded tarball failed integrity check: {url}")
+    os.replace(tmp, dest)
 
 
 def retry_reviewer_only(work, repo, base, head, diff_text, reviewer, assembler):
@@ -244,16 +280,22 @@ def main():
         if not (repo / ".git").exists():
             t0 = time.monotonic()
             tarball = work / "base.tar.gz"
+            if tarball.exists() and not _tarball_ok(tarball):
+                # Stale partial from an interrupted earlier run: never
+                # trust existence alone (same class of bug as the repo
+                # guard above). Drop it and re-download.
+                log("tarball incomplete/corrupt, re-downloading")
+                tarball.unlink()
             if not tarball.exists():
-                run(["curl", "-sL",
-                     f"https://codeload.github.com/agentic-review-benchmarks/cal.com/tar.gz/{pr['base_sha']}",
-                     "-o", str(tarball)], timeout=900)
+                _download_tarball(
+                    f"https://codeload.github.com/agentic-review-benchmarks/cal.com/tar.gz/{pr['base_sha']}",
+                    tarball)
             meta["tarball_bytes"] = tarball.stat().st_size
             log(f"tarball {tarball.stat().st_size/1e6:.1f} MB")
             extract_dir = work / "extract"
             extract_dir.mkdir(exist_ok=True)
             with tarfile.open(tarball) as tf:
-                tf.extractall(extract_dir)
+                tf.extractall(extract_dir, filter="data")
             inner = next(extract_dir.iterdir())
             inner.rename(repo)
             extract_dir.rmdir()

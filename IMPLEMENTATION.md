@@ -379,6 +379,15 @@ todo，本节不做分批。
       （`{provider, model, key, key_env_var, skip_judged}`）、
       `GET /api/bench/<n>/log`。`serve.py` 的 `--qodo-dir` 可覆盖
       benchmark 数据目录（默认 `<repo>/benchmark/qodo`）。
+    - **tarball 下载加固（2026-11-14 Mac 实测教训）**：第一次下载中途断
+      了，只下了 6.3MB（总共 257MB），下次跑时脚本只看文件存在就直接
+      拿去解压，报 `EOFError: Compressed file ended before the
+      end-of-stream marker`。现下载先写 `base.tar.gz.part`、curl 成功后
+      再校验完整性（整流解压读成员表，截断包通不过）才原子改名；已存在
+      的旧包先校验、坏包删掉重下；curl 加 `--retry 2
+      --retry-all-errors`；`extractall` 加 `filter="data"`（消 Python
+      3.14 的 DeprecationWarning）。测试：新增 6 个
+      （`tests/test_review4_tarball.py`）。
     - **实现中修掉的旧 bug（创建评审也受益）**：内置 provider 用内
       存 key、但没有覆盖记录时，旧创建流程不产生合并配置——子进程
       env 里只有 `REVIEW4_CUSTOM_KEY_SUOXIE`，而 base 配置的 apiKey
