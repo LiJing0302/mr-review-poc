@@ -14,6 +14,15 @@ heuristic/dynamic/synthetic/inferred) is "heuristic".
 
 When codegraph is unavailable, or the index cannot be built, the module
 returns status=skipped with a reason; it never fabricates edges.
+
+Per-symbol cap: a ubiquitous symbol (e.g. RN ``styles``, referenced by
+nearly every component) can produce hundreds of impact items and drown
+the report (2026-11-13 layout MR: 713 of 753 items were ``styles``).
+At most ``MAX_IMPACT_PER_SYMBOL`` impact items are kept per symbol;
+the rest are dropped but counted, and one summary item per capped
+symbol records the omitted total, so the reviewer still sees the scale.
+Direct caller/callee edges are not capped (they are few and each is a
+concrete call site).
 """
 from __future__ import annotations
 
@@ -28,6 +37,8 @@ from .base import ModuleContext, ModuleResult, failed, log_query, run_cmd, skipp
 
 _HEURISTIC_RESOLVED_BY = {"heuristic", "dynamic", "synthetic", "inferred"}
 _CONFIDENCE_FLOOR = 0.8
+# Max impact items kept per changed symbol; the rest are counted, not shown.
+MAX_IMPACT_PER_SYMBOL = 5
 
 
 def _parse_json(text: str):
@@ -126,6 +137,9 @@ def run(ctx: ModuleContext) -> ModuleResult:
     items: list[ReportItem] = []
     seen: set[tuple] = set()
     failures: list[str] = []
+    impact_kept: dict[str, int] = {}
+    impact_dropped: dict[str, int] = {}
+    symbol_file: dict[str, str | None] = {}
 
     def add(kind: str, symbol: str, file: str | None, line: int | None,
             summary: str, source: str, confidence: str = "confirmed") -> None:
@@ -141,6 +155,7 @@ def run(ctx: ModuleContext) -> ModuleResult:
 
     for sym in changed:
         name = sym["name"]
+        symbol_file[name] = sym.get("file")
         # 1. query: does the symbol exist in the index?
         parsed, ms, err = _cg(ctx, codegraph, "query", name, "--json")
         log_query(ctx, module, f"codegraph query {name} --json",
@@ -198,8 +213,30 @@ def run(ctx: ModuleContext) -> ModuleResult:
             # Skip nodes already covered by a direct caller item.
             if any(i.file == f and i.line == line and i.kind == "caller" for i in items):
                 continue
+            # Per-symbol cap: keep the first MAX_IMPACT_PER_SYMBOL sites,
+            # count the rest (reported once per symbol below).
+            if impact_kept.get(name, 0) >= MAX_IMPACT_PER_SYMBOL:
+                impact_dropped[name] = impact_dropped.get(name, 0) + 1
+                continue
+            before = len(items)
             add("impact", name, f, line, summary,
                 f"codegraph impact {name} --json", confidence=conf)
+            if len(items) > before:
+                impact_kept[name] = impact_kept.get(name, 0) + 1
+
+    # One summary item per capped symbol, so the omitted total stays visible.
+    for name in sorted(impact_dropped):
+        dropped = impact_dropped[name]
+        if not dropped:
+            continue
+        items.append(ReportItem(id="", module=module, kind="impact",
+                                file=symbol_file.get(name), line=None,
+                                symbol=name,
+                                summary=(f"{name}: {dropped} further impact "
+                                         f"sites omitted (showing "
+                                         f"{MAX_IMPACT_PER_SYMBOL} per symbol)"),
+                                source="impact_graph cap",
+                                confidence="heuristic"))
 
     ms = int((time.monotonic() - started) * 1000)
     result = ModuleResult(module=module, status="done", items=items, ms=ms)

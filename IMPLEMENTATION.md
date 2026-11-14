@@ -533,3 +533,31 @@ todo，本节不做分批。
       （`main()` 里写盘包在 `if not dry_run:` 里），测试
       `DryRunDoesNotWriteTests` 覆盖（临时 QODO 目录 + 抓 stdout
       断言无 judge.json 且配对仍列出）。
+
+    - **四件顺手修的小项（2026-11-14，用户拍板修 3、4、1、2）**：
+      - **3. meta.json 成功后清旧 error**：`run_one_pr.py` 成功落盘
+        前 `meta.pop("error", None)`（meta.json 会被重跑重读，旧
+        error 不清会盖住成功结果；Mac cal-1/cal-2 实测留着 curl
+        rc=35 / gh api EOF）。测试：`tests/test_review4_run_one_pr.py`
+        的 `ClearStaleErrorTests` 用桩 `run_review` 跑通 `main()`，
+        断言成功后 meta.json 无 error、stage 为 review_done。
+      - **4. pr-meta 重试**：新增 `_fetch_pr_meta(n)`：网络类失败
+        （EOF/timeout/连接错误/5xx）重试 3 次、每次隔 5 秒，只在
+        404/401/403 时立即抛（重试帮不上忙）。cal-2 的 gh api EOF
+        就是这类抖动。测试：同文件 `FetchPrMetaTests`（EOF 两次后
+        成功、超时重试、404 与 401 只调一次、三次全败抛错）。
+      - **1. 规则引擎只扫新增行**：`run_rules` /
+        `run_rules_module` 加可选 `added_lines`（文件 → 新增行号
+        集合）；命中只保留落在新增行内的。FactEngine 从 diff 包算
+        出 map 传进去；不传时行为不变（老调用方与旧测试不受影响）。
+        2026-11-13 布局 MR 的 10 个 no-new-any 全是旧账，就是这
+        个过滤器要修的。测试：`tests/test_review4_rules.py` 的
+        `TestAddedLinesFilter`（只留新增行命中、不传时全留、文件
+        不在 map 里时无命中）。
+      - **2. 高频符号 impact 限流**：`impact_graph.py` 每符号最多
+        留 5 条 impact（`MAX_IMPACT_PER_SYMBOL`），多的只计数，并
+        给每个被限流的符号加一条 summary item（"N further impact
+        sites omitted"），总数不丢。直接 caller/callee 边不限流。
+        2026-11-13 布局 MR：753 条里 713 条是 `styles`。测试：
+        `tests/test_review4_impact_graph.py`（8 条 → 5+1 汇总、
+        3 条全留、恰好 5 条无汇总、限流按符号各自算）。

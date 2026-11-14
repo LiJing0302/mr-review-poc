@@ -455,7 +455,15 @@ def _dedup(seq: list) -> list:
 
 
 def _run_rules_detailed(snapshot_dir, changed_files, rules_dir=None,
-                        ast_grep_cmd=None) -> _RulesOutcome:
+                        ast_grep_cmd=None, added_lines=None) -> _RulesOutcome:
+    """Run all loaded rules over the changed files in a snapshot.
+
+    ``added_lines`` maps a repo-relative file to the set of its NEW (head)
+    line numbers from the diff. When given, a hit is kept only if its line
+    is in the set: rules are about what the MR newly introduces (e.g.
+    no-new-any must not report ``any`` that was already in the file).
+    When None, every hit is kept (legacy behaviour for direct callers).
+    """
     t0 = time.monotonic()
     snapshot = Path(snapshot_dir)
 
@@ -511,9 +519,12 @@ def _run_rules_detailed(snapshot_dir, changed_files, rules_dir=None,
                 continue
             for m in matches:
                 item = _match_to_item(rule, m, snapshot, n + 1)
-                if item is not None:
-                    items.append(item)
-                    n += 1
+                if item is None:
+                    continue
+                if added_lines is not None and item.line not in added_lines.get(item.file, set()):
+                    continue  # pre-existing line: not this MR's violation
+                items.append(item)
+                n += 1
     items.sort(key=lambda x: (x.file or "", x.line or 0, x.source))
     status = "failed" if invoked > 0 and failed_invocations == invoked else "done"
     return _RulesOutcome(items=items, unknown=[], status=status,
@@ -521,22 +532,25 @@ def _run_rules_detailed(snapshot_dir, changed_files, rules_dir=None,
 
 
 def run_rules(snapshot_dir, changed_files, rules_dir=None,
-              ast_grep_cmd=None) -> tuple[list[ReportItem], list[UnknownItem], str]:
+              ast_grep_cmd=None, added_lines=None) -> tuple[list[ReportItem], list[UnknownItem], str]:
     """Run the rules over the changed files in a snapshot.
 
     ``snapshot_dir`` is the frozen worktree; ``changed_files`` are
     repo-relative paths; ``rules_dir`` is the optional project rules dir
-    (``None`` means builtin rules only). Returns ``(items, unknown, status)``
-    with ``status`` in ``done | skipped | failed``. ``unknown`` is always
-    empty for now (see module docstring). ``ast_grep_cmd`` overrides the
-    ast-grep binary resolution (tests / explicit override).
+    (``None`` means builtin rules only). ``added_lines`` maps a file to
+    its new (head) line numbers; when given, only hits on added lines
+    are kept. Returns ``(items, unknown, status)`` with ``status`` in
+    ``done | skipped | failed``. ``unknown`` is always empty for now (see
+    module docstring). ``ast_grep_cmd`` overrides the ast-grep binary
+    resolution (tests / explicit override).
     """
-    outcome = _run_rules_detailed(snapshot_dir, changed_files, rules_dir, ast_grep_cmd)
+    outcome = _run_rules_detailed(snapshot_dir, changed_files, rules_dir,
+                                  ast_grep_cmd, added_lines)
     return outcome.items, outcome.unknown, outcome.status
 
 
 def run_rules_module(snapshot_dir, changed_files, rules_dir=None,
-                     ast_grep_cmd=None) -> dict:
+                     ast_grep_cmd=None, added_lines=None) -> dict:
     """Phase 3 integration point: the rules engine as a Fact Engine module.
 
     Returns a dict with exactly the fields of ``modules.base.ModuleResult``
@@ -545,7 +559,8 @@ def run_rules_module(snapshot_dir, changed_files, rules_dir=None,
     exists. ``error`` is None when nothing went wrong, else a ``"; "``-joined
     list of diagnostics (load warnings, per-rule failures, ast-grep problems).
     """
-    outcome = _run_rules_detailed(snapshot_dir, changed_files, rules_dir, ast_grep_cmd)
+    outcome = _run_rules_detailed(snapshot_dir, changed_files, rules_dir,
+                                  ast_grep_cmd, added_lines)
     return {
         "module": "rules",
         "status": outcome.status,

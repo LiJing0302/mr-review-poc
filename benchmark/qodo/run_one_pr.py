@@ -67,6 +67,56 @@ def _pr_meta_cmd(n):
     return ["gh", "api", f"repos/agentic-review-benchmarks/cal.com/pulls/{n}"]
 
 
+def _sleep(delay_s: float) -> None:
+    """Retry delay (module attribute so tests can replace it)."""
+    time.sleep(delay_s)
+
+
+_PR_META_ATTEMPTS = 3
+_PR_META_RETRY_DELAY_S = 5
+# Tokens that mark a PR-meta failure as retryable (network-class) vs
+# permanent (no such PR / bad credentials: retrying cannot help).
+_RETRYABLE_PR_META_TOKENS = ("eof", "timeout", "timed out", "connection",
+                             "reset by peer", "temporary failure",
+                             "502", "503", "504", "500")
+_NON_RETRYABLE_PR_META_TOKENS = ("404", "401", "403")
+
+
+def _is_retryable_pr_meta_error(exc: Exception) -> bool:
+    """True only for network-class failures of the PR-meta fetch.
+
+    The 2026-11-14 cal-2 failure was ``gh api ... failed rc=1: Get
+    "https://api.github.com/...": EOF`` -- a transient network cut, not
+    an account problem. A 404 (no such PR) or 401/403 (auth) fails the
+    same way every time, so retrying only burns minutes.
+    """
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return True
+    msg = str(exc).lower()
+    if any(t in msg for t in _NON_RETRYABLE_PR_META_TOKENS):
+        return False
+    return any(t in msg for t in _RETRYABLE_PR_META_TOKENS)
+
+
+def _fetch_pr_meta(n: int) -> dict:
+    """Fetch one PR's meta (base/head SHA, file stats), retrying network
+    failures up to ``_PR_META_ATTEMPTS`` times with a delay between
+    attempts. Permanent failures raise immediately."""
+    last_exc: Exception | None = None
+    for attempt in range(1, _PR_META_ATTEMPTS + 1):
+        try:
+            out = run(_pr_meta_cmd(n), timeout=120).stdout
+            return json.loads(out)
+        except Exception as e:  # noqa: BLE001 - classified below
+            last_exc = e
+            if not _is_retryable_pr_meta_error(e) or attempt == _PR_META_ATTEMPTS:
+                raise
+            log(f"pr-meta attempt {attempt}/{_PR_META_ATTEMPTS} failed "
+                f"({str(e)[:120]}), retrying in {_PR_META_RETRY_DELAY_S}s…")
+            _sleep(_PR_META_RETRY_DELAY_S)
+    raise last_exc  # pragma: no cover - loop always raises or returns
+
+
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
@@ -623,8 +673,7 @@ def main():
         # --- PR meta via gh_api ---
         pr_json = work / "pr.json"
         if not pr_json.exists():
-            out = run(_pr_meta_cmd(n), timeout=120).stdout
-            d = json.loads(out)
+            d = _fetch_pr_meta(n)
             pr_json.write_text(json.dumps(
                 {"base_sha": d["base"]["sha"], "head_sha": d["head"]["sha"],
                  "changed_files": d.get("changed_files"),
@@ -782,6 +831,11 @@ def main():
         meta["verdicts"] = len(review["verdicts"])
         meta["model_requests"] = review["stats"].get("model_requests")
         meta["spot_checks_used"] = review["stats"].get("spot_checks_used")
+        # A successful run must not keep an earlier failure's error:
+        # meta.json is re-read on re-runs, so a stale error would shadow
+        # a good result (seen on Mac cal-1/cal-2: curl rc=35 / gh api EOF
+        # left in place after the run later succeeded).
+        meta.pop("error", None)
         save_meta()
         log(f"REVIEW DONE in {meta['review_s']}s: items={meta['report_items']} "
             f"risk={meta['risk_verdicts']}/{meta['verdicts']} "

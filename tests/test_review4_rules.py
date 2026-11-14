@@ -433,5 +433,39 @@ pattern:
         self.assertEqual([it.source for it in items], ["rule fetch-requires-signal"])
 
 
+class TestAddedLinesFilter(RulesTestBase):
+    """Item 1: only hits on added lines are kept (2026-11-13 layout MR:
+    10 no-new-any hits, all pre-existing ``any`` outside the diff)."""
+
+    CODE = ("export function old(x: any) { return x; }\n"
+            "export function mid(x: number) { return x; }\n"
+            "export function added(x: any) { return x; }\n")
+
+    def test_only_added_line_hit_kept(self):
+        shutil.copy(BUILTIN_RULES_DIR / "no-new-any.yml",
+                    self.rules_dir / "no-new-any.yml")
+        self._code("t.ts", self.CODE)
+        items, _, status = run_rules(self.snap, ["t.ts"], self.rules_dir,
+                                     added_lines={"t.ts": {3}})
+        self.assertEqual(status, "done")
+        hits = [it for it in items if it.source == "rule no-new-any"]
+        self.assertEqual([it.line for it in hits], [3])
+
+    def test_no_added_lines_keeps_all_hits(self):
+        # added_lines=None is the legacy behaviour for direct callers.
+        items = self._check_rule("no-new-any", self.CODE)
+        self.assertEqual(self._lines(items), [1, 3])
+
+    def test_file_missing_from_map_yields_no_hits(self):
+        shutil.copy(BUILTIN_RULES_DIR / "no-new-any.yml",
+                    self.rules_dir / "no-new-any.yml")
+        self._code("t.ts", self.CODE)
+        items, _, status = run_rules(self.snap, ["t.ts"], self.rules_dir,
+                                     added_lines={"other.ts": {1}})
+        self.assertEqual(status, "done")
+        self.assertEqual([it for it in items
+                          if it.source == "rule no-new-any"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

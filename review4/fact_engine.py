@@ -168,9 +168,18 @@ class FactEngine:
                 if os.path.isdir(candidate):
                     rules_dir = candidate
             changed_files = [f.path for f in diff_packet.files if f.path]
+            # Rules only judge what the MR newly introduces: a hit on a
+            # pre-existing line is old debt, not this MR's violation
+            # (2026-11-13 layout MR: 10 no-new-any hits, all pre-existing).
+            added_lines = {
+                f.path: {line.new_no for h in f.hunks for line in h.added_lines()
+                         if line.new_no is not None}
+                for f in diff_packet.files if f.path
+            }
             rules_result = ModuleResult(**run_rules_module(
                 snapshot.worktree_path, changed_files, rules_dir=rules_dir,
-                ast_grep_cmd=self.config.get("ast_grep_cmd")))
+                ast_grep_cmd=self.config.get("ast_grep_cmd"),
+                added_lines=added_lines))
         except Exception as e:  # noqa: BLE001 - a module must never abort the run
             rules_result = ModuleResult(module="rules", status="failed",
                                         error=f"{type(e).__name__}: {e}")
