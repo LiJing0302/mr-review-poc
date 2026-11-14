@@ -321,5 +321,60 @@ class CandidatePairsTests(unittest.TestCase):
         self.assertEqual(judge_pilot.candidate_pairs(review, packet, issues), [])
 
 
+DRY_RUN_DIFF = """diff --git a/src/a.ts b/src/a.ts
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -10,6 +10,7 @@
+ ctx1
+ ctx2
+ ctx3
++  const x = 1;
+ ctx4
+ ctx5
+ ctx6
+"""
+
+
+class DryRunDoesNotWriteTests(unittest.TestCase):
+    """--dry-run lists candidate pairs only and must not touch judge.json
+    (before 2026-11-14 main() overwrote it with an unscored result)."""
+
+    def test_dry_run_writes_no_judge_json(self):
+        import io
+        import json
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            qodo = Path(tmp)
+            work = qodo / "runs" / "cal-1"
+            work.mkdir(parents=True)
+            (work / "review.json").write_text(json.dumps({
+                "verdicts": [_risk("V-001", "off-by-one in the loop bound",
+                                   "src/a.ts", 1)]}), encoding="utf-8")
+            (work / "report.json").write_text(json.dumps({"items": []}),
+                                              encoding="utf-8")
+            (work / "gt.json").write_text(json.dumps([{
+                "title": "off-by-one", "file_path": "src/a.ts",
+                "start_line": 12, "end_line": 13,
+                "description": "loop bound is off by one",
+                "rule_name": "logic",
+                "problematic_code_snippet": "for (let i = 0; i <= n; i++)"}]),
+                encoding="utf-8")
+            (work / "pr.diff").write_text(DRY_RUN_DIFF, encoding="utf-8")
+            old_qodo = judge_pilot.QODO
+            judge_pilot.QODO = qodo
+            self.addCleanup(setattr, judge_pilot, "QODO", old_qodo)
+            buf = io.StringIO()
+            with mock.patch.object(sys, "argv",
+                                  ["judge_pilot.py", "--dry-run", "--pr", "1"]), \
+                 mock.patch.object(sys, "stdout", buf):
+                judge_pilot.main()
+            # No judge.json written, and the pair was still listed.
+            self.assertFalse((work / "judge.json").exists())
+            self.assertIn("candidate_pairs=1", buf.getvalue())
+            self.assertIn("[location]", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

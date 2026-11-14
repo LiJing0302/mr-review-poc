@@ -385,8 +385,12 @@ def main():
             print(f"cal-{n}: SKIP ({e.filename} missing, review not done?)", flush=True)
             continue
         res["judge_s"] = round(time.monotonic() - t0, 1)
-        (QODO / "runs" / f"cal-{n}" / "judge.json").write_text(
-            json.dumps(res, ensure_ascii=False, indent=1))
+        if not dry_run:
+            # A dry run must not touch state: it lists candidate pairs
+            # only. (Before 2026-11-14 it overwrote judge.json with an
+            # unscored result, losing the per-PR judgements.)
+            (QODO / "runs" / f"cal-{n}" / "judge.json").write_text(
+                json.dumps(res, ensure_ascii=False, indent=1))
         if dry_run:
             print(f"cal-{n}: gt={res['gt_total']} risk={res['risk_count']} "
                   f"candidate_pairs={res['candidate_pairs']} "

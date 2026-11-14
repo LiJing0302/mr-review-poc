@@ -528,3 +528,8 @@ todo，本节不做分批。
       全语义配对、不跨文件、cal-7 无位置 GT 配对、位置配对仍工作、
       无共享标识符不配对）。注意：语义配对只影响判分（judge），
       不改变评审本身；要刷新分数只需重跑 judge，不用重跑评审。
+      另：`--dry-run` 本来会无条件覆盖写 judge.json（写没分数的
+      试运行版，丢判分明细），2026-11-14 已修成 dry-run 不写文件
+      （`main()` 里写盘包在 `if not dry_run:` 里），测试
+      `DryRunDoesNotWriteTests` 覆盖（临时 QODO 目录 + 抓 stdout
+      断言无 judge.json 且配对仍列出）。
