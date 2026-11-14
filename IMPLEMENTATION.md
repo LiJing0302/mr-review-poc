@@ -423,6 +423,12 @@ todo，本节不做分批。
       清元数据、建库+种子）。两个测试教训：本地 upload-pack 默认
       不认 filter（需开 `uploadpack.allowFilter`）；`cat-file -e`
       会触发懒加载，断言 blob 缺席须加 `GIT_NO_LAZY_FETCH=1`。
+    - **下载速度进日志（2026-11-14 用户要求）**：克隆共用仓库和
+      worktree 检出取 blob 时原本全程静默，只能干等。现两处都加了
+      心跳线程：每 15 秒看共用仓库 `objects/pack/tmp_pack_*` 长了
+      多少，打一行 `… X MB in Ys (Z KB/s)`，与 tarball 下载的心跳
+      同款格式；没取到字节时不打。测试：新增 3 个（无 pack 目录为
+      0、只计 tmp_pack_*、模拟增长出速度行）。
     - **包和仓库都留着（2026-11-14 用户决定）**：原来每次跑完
       `cleanup_repo` 删掉 repo + base.tar.gz，重跑必重新下 257MB 的包。
       现只清解压临时目录和 `.part` 文件，repo + tarball 留在

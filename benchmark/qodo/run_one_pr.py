@@ -169,6 +169,35 @@ def _git_origin_candidates():
     return urls
 
 
+def _pack_bytes(shared):
+    """Bytes of in-flight pack files in a repo (git writes tmp_pack_*
+    while receiving). 0 when nothing is being received."""
+    total = 0
+    try:
+        for p in (Path(shared) / "objects" / "pack").glob("tmp_pack_*"):
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return total
+
+
+def _watch_pack_growth(shared, stop, label, interval=15):
+    """Every `interval` seconds log how much the shared repo's in-flight
+    pack has grown (same shape as the tarball heartbeat): MB received
+    + average KB/s. Silent until the first bytes arrive."""
+    t0 = time.monotonic()
+    while not stop.wait(interval):
+        mb = _pack_bytes(shared) / 1e6
+        if mb <= 0:
+            continue
+        el = time.monotonic() - t0
+        log(f"{label}… {mb:.1f} MB in {el:.0f}s "
+            f"({mb / max(el, 1) * 1000:.0f} KB/s)")
+
+
 def _shared_has_commit(shared, sha):
     try:
         p = subprocess.run(
@@ -271,6 +300,11 @@ def _ensure_shared_repo():
         shutil.rmtree(shared_repo, ignore_errors=True)
     shared_dir.mkdir(parents=True, exist_ok=True)
     for url in _git_origin_candidates():
+        stop = threading.Event()
+        watcher = threading.Thread(target=_watch_pack_growth,
+                                   args=(shared_repo, stop, "cloning shared repo"),
+                                   daemon=True)
+        watcher.start()
         try:
             run(["git", "clone", "--bare", "--filter=blob:none",
                  url, str(shared_repo)], timeout=900)
@@ -280,6 +314,8 @@ def _ensure_shared_repo():
         except Exception as e:  # noqa: BLE001 - try the next candidate
             log(f"shared repo clone failed from {url.split('/')[2]}: {str(e)[:200]}")
             shutil.rmtree(shared_repo, ignore_errors=True)
+        finally:
+            stop.set()
     return None
 
 
@@ -296,9 +332,19 @@ def _build_repo_from_shared(shared, repo, base_sha, head_sha, diff_path):
     """Check out the real base commit as a linked worktree, apply the
     diff, commit as head. Returns (local_base, local_head). Raises on
     failure (caller falls back to the tarball path). The checkout
-    lazily fetches blobs that differ from the seeded tree."""
-    run(["git", "-C", str(shared), "worktree", "add", "--detach",
-         str(repo), base_sha], timeout=900)
+    lazily fetches blobs that differ from the seeded tree; the watcher
+    logs its speed the same way the clone and tarball downloads do."""
+    stop = threading.Event()
+    watcher = threading.Thread(target=_watch_pack_growth,
+                               args=(shared, stop,
+                                     "checking out base (fetching blobs)"),
+                               daemon=True)
+    watcher.start()
+    try:
+        run(["git", "-C", str(shared), "worktree", "add", "--detach",
+             str(repo), base_sha], timeout=900)
+    finally:
+        stop.set()
     applied = run(["git", "apply", str(diff_path)], cwd=repo, check=False)
     if applied.returncode != 0:
         raise RuntimeError("git apply failed: "

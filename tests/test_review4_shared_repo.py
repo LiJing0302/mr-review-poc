@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -80,6 +82,46 @@ def _make_diff(up, base, out_path):
     p = _git("diff", cwd=wt)
     out_path.write_text(p.stdout, encoding="utf-8")
     return out_path
+
+
+class PackGrowthTests(unittest.TestCase):
+    def test_pack_bytes_missing_dir_is_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(run_one_pr._pack_bytes(Path(tmp) / "nope"), 0)
+
+    def test_pack_bytes_sums_tmp_pack_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "objects" / "pack"
+            pack.mkdir(parents=True)
+            (pack / "tmp_pack_aaa").write_bytes(b"x" * 1000)
+            (pack / "tmp_pack_bbb").write_bytes(b"x" * 500)
+            (pack / "pack-1234.pack").write_bytes(b"x" * 9999)
+            self.assertEqual(run_one_pr._pack_bytes(Path(tmp)), 1500)
+
+    def test_watcher_logs_speed_while_pack_grows(self):
+        import contextlib
+        import io
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pack = root / "objects" / "pack"
+            pack.mkdir(parents=True)
+            target = pack / "tmp_pack_aaa"
+            stop = threading.Event()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                t = threading.Thread(
+                    target=run_one_pr._watch_pack_growth,
+                    args=(root, stop, "cloning shared repo"), kwargs={"interval": 0.05},
+                    daemon=True)
+                t.start()
+                target.write_bytes(b"x" * 200000)
+                time.sleep(0.2)
+                stop.set()
+                t.join(timeout=5)
+            out = buf.getvalue()
+            self.assertIn("cloning shared repo…", out)
+            self.assertRegex(out, r"\d+\.\d MB in \d+s \(\d+ KB/s\)")
 
 
 class OriginCandidatesTests(unittest.TestCase):
