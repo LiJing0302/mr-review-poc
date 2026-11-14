@@ -38,6 +38,22 @@ TOOLS = QODO / "tools"
 GH_API = "/home/hatch/workspace/custom-connectors/custom.github/bin/gh_api.py"
 
 
+def _default_models():
+    """默认 provider/model/配置：沙箱用 models.test.json + amd-test；
+    Mac 上只有 examples/models.json，默认走 suoxie / gpt-6.1-terra。
+    显式 --provider/--model/--models-config 永远优先。"""
+    if (IMPL / "models.test.json").exists():
+        return "amd-test", "DeepSeek-V4-Flash", str(IMPL / "models.test.json")
+    return "suoxie", "gpt-6.1-terra", str(IMPL / "examples" / "models.json")
+
+
+def _pr_meta_cmd(n):
+    """取 PR meta：沙箱走原来的 gh_api.py；没有它时（Mac）用 gh CLI。"""
+    if os.path.exists(GH_API):
+        return [GH_API, "GET", f"/repos/agentic-review-benchmarks/cal.com/pulls/{n}"]
+    return ["gh", "api", f"repos/agentic-review-benchmarks/cal.com/pulls/{n}"]
+
+
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
@@ -154,8 +170,7 @@ def retry_reviewer_only(work, repo, base, head, diff_text, reviewer, assembler):
 def main():
     argv = sys.argv[1:]
     n = int(argv[0])
-    provider, model = "amd-test", "DeepSeek-V4-Flash"
-    models_config = str(IMPL / "models.test.json")
+    provider, model, models_config = _default_models()
     retry_reviewer = False
     i = 1
     while i < len(argv):
@@ -193,8 +208,7 @@ def main():
         # --- PR meta via gh_api ---
         pr_json = work / "pr.json"
         if not pr_json.exists():
-            out = run([GH_API, "GET", f"/repos/agentic-review-benchmarks/cal.com/pulls/{n}"],
-                      timeout=120).stdout
+            out = run(_pr_meta_cmd(n), timeout=120).stdout
             d = json.loads(out)
             pr_json.write_text(json.dumps(
                 {"base_sha": d["base"]["sha"], "head_sha": d["head"]["sha"],

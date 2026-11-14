@@ -1,10 +1,13 @@
 #!/bin/bash
-# Qodo 先导批量：cal.com PR #3-#16，全量流程（suoxie gpt-6.1-terra）+ 逐个 judge。
+# Qodo 先导批量：cal.com PR #1-#16，全量流程（suoxie gpt-6.1-terra）+ 逐个 judge。
 # 顺序跑，不并行；每 PR 失败重跑一次（已有 report.json 时只重试评审员），
 # 仍失败记 FAILED 继续下一个。绝不在日志里打印 API key（不加 set -x，
 # 不打印环境；驱动脚本本身也不输出 key）。
+# Mac 也能直接跑：.env.review4-test 只在沙箱存在时才 source（Mac 上 key
+# 直接 export 到 shell 里）；run_one_pr.py / judge_pilot.py 的默认模型配置
+# 会自动选（沙箱 models.test.json，没有时走 examples/models.json）。
 cd ~/workspace/mr-review-poc-impl || exit 1
-set -a; . ./.env.review4-test; set +a
+if [ -f .env.review4-test ]; then set -a; . ./.env.review4-test; set +a; fi
 PROGRESS=benchmark/qodo/batch_progress.md
 # 日志放工作区内（大盘、持久化）：/tmp 是 tmpfs，VM 重启会清空，
 # 2026-11-13 04:50 UTC 实测重启丢过一次 /tmp 日志。
@@ -22,7 +25,7 @@ if [ ! -f "$PROGRESS" ]; then
   } > "$PROGRESS"
 fi
 
-for N in 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+for N in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
   WORK="benchmark/qodo/runs/cal-$N"
   # 可断点续跑：已有 judge.json 且 pilot_results 里有该 PR，跳过。
   if [ -f "$WORK/judge.json" ] && python3 -c "

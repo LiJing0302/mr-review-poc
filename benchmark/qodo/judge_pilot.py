@@ -37,6 +37,15 @@ from pathlib import Path
 
 IMPL = Path(__file__).resolve().parents[2]
 QODO = IMPL / "benchmark" / "qodo"
+
+
+def _default_models():
+    """默认 provider/model/配置：沙箱用 models.test.json + amd-test；
+    Mac 上只有 examples/models.json，默认走 suoxie / gpt-6.1-terra。
+    显式 --provider/--model/--models-config 永远优先。"""
+    if (IMPL / "models.test.json").exists():
+        return "amd-test", "DeepSeek-V4-Flash", str(IMPL / "models.test.json")
+    return "suoxie", "gpt-6.1-terra", str(IMPL / "examples" / "models.json")
 sys.path.insert(0, str(IMPL))
 
 from review4.diffparse import parse_diff  # noqa: E402
@@ -295,8 +304,7 @@ def main():
     only = None
     if "--pr" in args:
         only = int(args[args.index("--pr") + 1])
-    provider, model = "amd-test", "DeepSeek-V4-Flash"
-    models_config = str(IMPL / "models.test.json")
+    provider, model, models_config = _default_models()
     if "--provider" in args:
         provider = args[args.index("--provider") + 1]
     if "--model" in args:
