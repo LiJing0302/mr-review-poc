@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 
@@ -125,18 +126,44 @@ def _download_tarball(url, dest, timeout=900):
     run mistakes for a complete tarball. Seen 2026-11-14 on Mac: a 6.3MB
     partial of the 257MB cal.com tarball was reused by existence check
     only and died in extractall with EOFError.
+
+    Logs progress so a slow download is visible instead of silent: a start
+    line (with whether a proxy is configured, which decides the speed),
+    a heartbeat every 15s (MB downloaded + KB/s), and a completion line.
     """
     tmp = dest.with_name(dest.name + ".part")
+    proxy = "on" if (os.environ.get("https_proxy")
+                     or os.environ.get("HTTPS_PROXY")) else "off"
+    log(f"downloading tarball… (proxy={proxy}, curl timeout {timeout}s)")
+    t0 = time.monotonic()
+    stop = threading.Event()
+
+    def _watch():
+        while not stop.wait(15):
+            if tmp.exists():
+                mb = tmp.stat().st_size / 1e6
+                el = time.monotonic() - t0
+                log(f"downloading tarball… {mb:.1f} MB in {el:.0f}s "
+                    f"({mb / max(el, 1) * 1000:.0f} KB/s)")
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
     try:
         run(["curl", "-sL", "--retry", "2", "--retry-all-errors",
              url, "-o", str(tmp)], timeout=timeout)
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
+    finally:
+        stop.set()
     if not _tarball_ok(tmp):
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"downloaded tarball failed integrity check: {url}")
     os.replace(tmp, dest)
+    mb = dest.stat().st_size / 1e6
+    el = time.monotonic() - t0
+    log(f"tarball {mb:.1f} MB downloaded in {el:.0f}s "
+        f"({mb / max(el, 1) * 1000:.0f} KB/s)")
 
 
 def retry_reviewer_only(work, repo, base, head, diff_text, reviewer, assembler):
@@ -260,6 +287,7 @@ def main():
         # --- diff ---
         diff_path = work / "pr.diff"
         if not diff_path.exists() or not diff_path.read_text(errors="replace").startswith("diff --git"):
+            log("downloading diff…")
             run(["curl", "-sL",
                  f"https://github.com/agentic-review-benchmarks/cal.com/pull/{n}.diff",
                  "-o", str(diff_path)], timeout=300)
@@ -291,7 +319,7 @@ def main():
                     f"https://codeload.github.com/agentic-review-benchmarks/cal.com/tar.gz/{pr['base_sha']}",
                     tarball)
             meta["tarball_bytes"] = tarball.stat().st_size
-            log(f"tarball {tarball.stat().st_size/1e6:.1f} MB")
+            log("extracting tarball…")
             extract_dir = work / "extract"
             extract_dir.mkdir(exist_ok=True)
             with tarfile.open(tarball) as tf:
@@ -299,6 +327,7 @@ def main():
             inner = next(extract_dir.iterdir())
             inner.rename(repo)
             extract_dir.rmdir()
+            log("building repo (git init/add/commit, git apply)…")
             run(["git", "init", "-q"], cwd=repo)
             run(["git", "config", "user.email", "pilot@example.com"], cwd=repo)
             run(["git", "config", "user.name", "pilot"], cwd=repo)
@@ -333,6 +362,7 @@ def main():
         # and typescript via NODE_PATH over node_modules_dirs (snapshot,
         # origin, global). A symlink makes the external tools dir visible
         # through the origin repo without installing anything inside it.
+        log("ensuring tools…")
         meta["tools"] = ensure_tools()
         link = repo / "node_modules"
         if link.is_symlink() or link.exists():
@@ -371,6 +401,7 @@ def main():
             from review4.fact_engine import FactEngine
             from review4.trigger import run_review
 
+            log("running review (fact engine + reviewer; ~7-12 min, quiet until done)…")
             review, record = run_review(
                 repo=repo, base=meta["local_base_sha"], head=meta["local_head_sha"],
                 diff=diff_path, provider=provider, model=model,

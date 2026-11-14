@@ -379,6 +379,17 @@ todo，本节不做分批。
       （`{provider, model, key, key_env_var, skip_judged}`）、
       `GET /api/bench/<n>/log`。`serve.py` 的 `--qodo-dir` 可覆盖
       benchmark 数据目录（默认 `<repo>/benchmark/qodo`）。
+    - **日志能看到在哪一步（2026-11-14 用户要求）**：之前 PR meta 行之后
+      到“repo built”之间完全静默，下载卡住时看不出在哪一步。现每段都
+      打一行：`downloading diff…`、`downloading tarball…
+      (proxy=on/off, curl timeout 900s)`、下载中心跳每 15 秒一行
+      （已下 MB + 用时 + KB/s）、`tarball X MB downloaded in …s`、
+      `extracting tarball…`、`building repo (git init/add/commit, git
+      apply)…`、`ensuring tools…`、`running review (fact engine +
+      reviewer; ~7-12 min, quiet until done)…`。proxy=on/off 直接说明
+      这次下载走没走代理（Mac 上直连 codeload 只有约 4KB/s，走代理才
+      下得动）。测试：tarball 测试加 1 个（共 7 个），bench 23 个照常
+      通过；心跳用模拟慢下载实测过（15 秒一行）。
     - **tarball 下载加固（2026-11-14 Mac 实测教训）**：第一次下载中途断
       了，只下了 6.3MB（总共 257MB），下次跑时脚本只看文件存在就直接
       拿去解压，报 `EOFError: Compressed file ended before the

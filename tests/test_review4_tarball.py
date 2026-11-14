@@ -5,6 +5,7 @@ tarball was reused by existence check only and died in extractall with
 EOFError. The driver now downloads to a temp file, renames atomically on
 success, and validates integrity before use.
 """
+import contextlib
 import importlib.util
 import io
 import tarfile
@@ -76,6 +77,18 @@ class TarballTests(unittest.TestCase):
             run_one_pr._download_tarball("https://example.invalid/x.tar.gz", dest)
         self.assertFalse(dest.exists())
         self.assertFalse(Path(str(dest) + ".part").exists())
+
+    def test_download_logs_start_and_completion(self):
+        dest = self.work / "base.tar.gz"
+        run_one_pr.run = self._fake_run(_make_tarball)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            run_one_pr._download_tarball("https://example.invalid/x.tar.gz", dest)
+        out = buf.getvalue()
+        # proxy=on/off depends on the ambient env (the sandbox has a
+        # proxy); only assert the stable parts of the lines.
+        self.assertIn("downloading tarball… (proxy=", out)
+        self.assertIn("tarball 0.0 MB downloaded in", out)
 
     def test_download_short_file_rejected(self):
         dest = self.work / "base.tar.gz"
