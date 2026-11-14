@@ -366,6 +366,33 @@ todo，本节不做分批。
       两处共用）：key 只经子进程环境变量传，合并配置写该 PR 的 runs
       目录且 apiKey 只写 `$VAR` 引用；内置模型无 key 时先报中文 400
       不启动。
+    - **按模型隔离的 benchmark 数据（2026-11-14，用户要求换模型重跑
+      对比）**：以前所有模型共用 `runs/cal-<N>/` + `pilot_results.json`，
+      换模型重跑会冲掉旧模型的数据、总分还会把两个模型的结果混在一起
+      算。现每个模型一套独立目录与总分文件：suoxie / gpt-6.1-terra
+      是 legacy 模型，沿用历史布局（`runs/cal-<N>/` +
+      `pilot_results.json`，旧数据原地不动、不迁移）；其他模型走
+      `runs/<model-key>/cal-<N>/` + `pilot_results_<model-key>.json`，
+      `model_key` 是 `slug(provider)__slug(model)`（如
+      `dashscope__qwen3-8-flash`），目录里另有 `model.json` 记
+      provider/model。`run_one_pr.py` 新增 `--runs-dir`（默认
+      `benchmark/qodo/runs`，CLI 直接跑行为不变；种子 tarball 扫描
+      改为本模型目录 + 兄弟模型目录 + 历史目录，哪个模型先下过包都能
+      复用），`judge_pilot.py` 新增 `--runs-dir` 与 `--pilot-results`，
+      总分文件里另记 provider/model。`skip_judged` 按本模型的总分判，
+      不会把别处已判分的 PR 跳过。`GET /api/bench` 与
+      `GET /api/bench/<n>/log` 接 `?provider=&model=` 选择查看的模型
+      （缺省服务器默认模型），返回体另带 `model`（当前查看的模型）与
+      `models`（已有数据的模型列表，供筛选下拉用）。dashboard 的
+      Benchmark 区新增“查看模型”下拉（只切换显示的记录，不影响运行
+      用哪个模型；开跑后视图自动切到刚启动的模型），并顺手修了旧毛病：
+      模型下拉每次刷新都回默认选择——现刷新后保持用户已选的模型（按
+      provider/model 匹配，找不到才回默认；创建表单与 Benchmark 共用
+      此修复）。测试：bench 新增 8 个（model key、模型列表、按模型
+      隔离的列表/日志、子进程拿到 `--runs-dir`/`--pilot-results`、
+      skip_judged 按模型算、端点按模型筛选），run_one_pr 新增 2 个
+      （`--runs-dir` 落盘位置、种子扫描跨模型目录），judge 新增 2 个
+      （`judge_pr` 读模型目录、main 写模型总分文件且不碰历史布局）。
     - **进度与耗时**：进行中的行显示当前阶段 + 已用时间（3 秒轮询）。
       阶段从 bench.log 的阶段行推断：run_one_pr.py 打“repo built”之
       前是“仓库准备”，之后到评审结束是“事实引擎 / AI 评审”（引擎与评

@@ -40,13 +40,18 @@ JSON API:
                                         memory key ("恢复默认")
   DELETE /api/models/<provider>        delete a custom model (built-in
                                         providers cannot be deleted)
-  GET  /api/bench                      cal.com benchmark list (16 PRs:
-                                        status, review time, risk counts,
-                                        judge scores) + summary + job
+  GET  /api/bench                      cal.com benchmark list for one
+                                        model (?provider=&model=; default
+                                        server model): 16 PRs with status,
+                                        review time, risk counts, judge
+                                        scores + summary + job + the viewed
+                                        model and every model with data
   POST /api/bench/<n>/run              run one PR (review, then judge)
                                         in the background
   POST /api/bench/run-all              run cal.com #1..16 in order
-  GET  /api/bench/<n>/log              last lines of runs/cal-<N>/bench.log
+  GET  /api/bench/<n>/log              last lines of
+                                        runs/<model>/cal-<N>/bench.log
+                                        (?provider=&model=)
 """
 from __future__ import annotations
 
@@ -307,7 +312,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/models":
             return self._serve_models()
         if path == "/api/bench":
-            return self._serve_bench_list()
+            return self._serve_bench_list(parse_qs(parsed.query))
         parts = [p for p in path.split("/") if p]
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "runs":
             return self._serve_run_detail(parts[2])
@@ -323,7 +328,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._serve_gate(parts[2], unit)
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "bench" \
                 and parts[3] == "log":
-            return self._serve_bench_log(parts[2])
+            return self._serve_bench_log(parts[2], parse_qs(parsed.query))
         return self._send_json(404, {"error": f"unknown route {path}"})
 
     def do_POST(self):
@@ -678,16 +683,34 @@ class _Handler(BaseHTTPRequestHandler):
 
     # -- benchmark (Qodo cal.com) ----------------------------------------
 
-    def _serve_bench_list(self):
-        """GET /api/bench: cal.com PR rows + summary + running job.
+    def _serve_bench_list(self, query=None):
+        """GET /api/bench: cal.com PR rows + summary + running job for
+        one model (?provider=…&model=…, defaulting to the server
+        defaults). The payload also carries "model" (the viewed model)
+        and "models" (every model that has benchmark data, for the
+        dashboard's view filter).
 
         200 with the payload from BenchRunner.list_prs; 500 when the
         benchmark data itself is missing or broken (ts_subset.json).
         """
         try:
-            return self._send_json(200, self.server.bench.list_prs())
+            provider, model = self._bench_view_fields(query or {})
+            return self._send_json(
+                200, self.server.bench.list_prs(provider, model))
         except ValueError as exc:
             return self._send_json(500, {"error": str(exc)})
+
+    def _bench_view_fields(self, query: dict) -> tuple[str, str]:
+        """provider/model for a bench view (GET query), defaulting to
+        the server defaults (suoxie / gpt-6.1-terra)."""
+        provider = (query.get("provider") or [None])[0] \
+            or self.server.default_provider
+        model = (query.get("model") or [None])[0] \
+            or self.server.default_model
+        provider = provider.strip() if isinstance(provider, str) else ""
+        model = model.strip() if isinstance(model, str) else ""
+        return (provider or self.server.default_provider,
+                model or self.server.default_model)
 
     def _bench_model_fields(self, body: dict) -> tuple[str, str]:
         """provider/model for a bench start, defaulting to the server
@@ -746,16 +769,19 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(400, {"error": str(exc)})
         return self._send_json(202, {"job": job})
 
-    def _serve_bench_log(self, pr_raw: str):
-        """GET /api/bench/<n>/log: last lines of runs/cal-<n>/bench.log
-        (same shape as /api/runs/<id>/log). 404 when the PR has no
-        bench.log yet."""
+    def _serve_bench_log(self, pr_raw: str, query=None):
+        """GET /api/bench/<n>/log: last lines of
+        runs/<model>/cal-<n>/bench.log (?provider=…&model=… selects
+        the model, defaulting to the server defaults; same shape as
+        /api/runs/<id>/log). 404 when the PR has no bench.log yet."""
         try:
             n = int(pr_raw)
         except ValueError:
             return self._send_json(400, {"error": f"不是有效的 PR 号：{pr_raw}"})
         try:
-            return self._send_json(200, self.server.bench.log_lines(n))
+            provider, model = self._bench_view_fields(query or {})
+            return self._send_json(
+                200, self.server.bench.log_lines(n, provider, model))
         except ValueError as exc:
             return self._send_json(400, {"error": str(exc)})
         except FileNotFoundError as exc:

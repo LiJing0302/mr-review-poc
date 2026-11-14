@@ -376,5 +376,88 @@ class DryRunDoesNotWriteTests(unittest.TestCase):
             self.assertIn("[location]", buf.getvalue())
 
 
+class RunsDirTests(unittest.TestCase):
+    """--runs-dir / --pilot-results (2026-11-14): the dashboard passes
+    one runs dir + totals file per model; a model's judge run must read
+    and write only inside its own directory."""
+
+    def _make_qodo(self, tmp, key=None):
+        import json
+        import tempfile
+
+        qodo = Path(tmp)
+        runs = qodo / "runs" / key if key else qodo / "runs"
+        work = runs / "cal-1"
+        work.mkdir(parents=True)
+        (work / "review.json").write_text(json.dumps({
+            "verdicts": [_risk("V-001", "off-by-one in the loop bound",
+                               "src/a.ts", 1)]}), encoding="utf-8")
+        (work / "report.json").write_text(json.dumps({"items": []}),
+                                          encoding="utf-8")
+        (work / "gt.json").write_text(json.dumps([{
+            "title": "off-by-one", "file_path": "src/a.ts",
+            "start_line": 12, "end_line": 13,
+            "description": "loop bound is off by one",
+            "rule_name": "logic",
+            "problematic_code_snippet": "for (let i = 0; i <= n; i++)"}]),
+            encoding="utf-8")
+        (work / "pr.diff").write_text(DRY_RUN_DIFF, encoding="utf-8")
+        return qodo, work
+
+    def test_judge_pr_reads_model_runs_dir(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key = "dashscope__qwen3-8-flash"
+            qodo, work = self._make_qodo(tmp, key)
+            old_qodo = judge_pilot.QODO
+            judge_pilot.QODO = qodo
+            try:
+                res = judge_pilot.judge_pr(
+                    1, dry_run=True, runs_dir=qodo / "runs" / key)
+            finally:
+                judge_pilot.QODO = old_qodo
+            self.assertEqual(res["candidate_pairs"], 1)
+
+    def test_main_writes_model_pilot_results(self):
+        import io
+        import json
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key = "dashscope__qwen3-8-flash"
+            qodo, work = self._make_qodo(tmp, key)
+            pilot_path = qodo / f"pilot_results_{key}.json"
+            old_qodo = judge_pilot.QODO
+            judge_pilot.QODO = qodo
+            try:
+                class FakeAdapter:
+                    def call(self, messages, timeout=None):
+                        return ("YES\nsame bug", [], {})
+
+                with mock.patch.object(
+                        sys, "argv",
+                        ["judge_pilot.py", "--pr", "1",
+                         "--provider", "dashscope", "--model", "qwen3.8-flash",
+                         "--runs-dir", str(qodo / "runs" / key),
+                         "--pilot-results", str(pilot_path)]), \
+                     mock.patch(
+                        "review4.model_adapter.ModelAdapter.from_config",
+                        return_value=FakeAdapter()):
+                    judge_pilot.main()
+            finally:
+                judge_pilot.QODO = old_qodo
+            judge = json.loads((work / "judge.json").read_text())
+            self.assertEqual(judge["tp"], 1)
+            totals = json.loads(pilot_path.read_text())
+            self.assertEqual(totals["total"]["tp"], 1)
+            self.assertEqual(totals["model"], "qwen3.8-flash")
+            # Nothing leaked into the legacy layout.
+            self.assertFalse((qodo / "runs" / "cal-1").exists())
+            self.assertFalse((qodo / "pilot_results.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

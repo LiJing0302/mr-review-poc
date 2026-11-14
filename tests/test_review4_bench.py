@@ -539,6 +539,38 @@ class TestBenchEndpoint(unittest.TestCase):
         status, data = self._request("GET", "/api/bench/4/log")
         self.assertEqual(status, 404, data)
 
+    def test_list_endpoint_per_model(self):
+        key = bench_mod.model_key("dashscope", "qwen3.8-flash")
+        _make_model_qodo(self.qodo, key, "dashscope", "qwen3.8-flash", {
+            3: {"gt": 5, "review": True,
+                "judge": {"tp": 4, "fp": 0, "fn": 1, "precision": 1.0,
+                          "recall": 0.8, "f1": 0.89}},
+        })
+        status, data = self._request(
+            "GET", "/api/bench?provider=dashscope&model=qwen3.8-flash")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["model"]["key"], key)
+        self.assertEqual(data["summary"]["tp"], 7)
+        self.assertEqual(len(data["models"]), 2)
+        # No query params: the legacy model (the historical layout).
+        status, data = self._request("GET", "/api/bench")
+        self.assertEqual(data["model"]["key"], bench_mod.LEGACY_KEY)
+        self.assertEqual(data["summary"]["tp"], 1)
+
+    def test_log_endpoint_per_model(self):
+        key = bench_mod.model_key("dashscope", "qwen3.8-flash")
+        work = self.qodo / "runs" / key / "cal-3"
+        work.mkdir(parents=True)
+        (work / "bench.log").write_text("dash\n", encoding="utf-8")
+        (work / "model.json").write_text(
+            json.dumps({"provider": "dashscope", "model": "qwen3.8-flash"}),
+            encoding="utf-8")
+        status, data = self._request(
+            "GET",
+            "/api/bench/3/log?provider=dashscope&model=qwen3.8-flash")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["lines"], ["dash"])
+
     def test_list_missing_subset_500(self):
         with tempfile.TemporaryDirectory() as tmp:
             server = create_server(0, Path(tmp) / "runs",
@@ -559,6 +591,159 @@ class TestBenchEndpoint(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+
+def _make_model_qodo(root: Path, key, provider, model, prs=None):
+    """A second model's data under runs/<key>/: model.json,
+    pilot_results_<key>.json and per-PR files (same prs shape as
+    _make_qodo, but the totals are that model's own)."""
+    runs = root / "runs" / key
+    pilot_prs = {}
+    for n, spec in (prs or {}).items():
+        work = runs / f"cal-{n}"
+        work.mkdir(parents=True, exist_ok=True)
+        if spec.get("meta") is not None:
+            (work / "meta.json").write_text(
+                json.dumps(spec["meta"]), encoding="utf-8")
+        if spec.get("review"):
+            (work / "review.json").write_text("{}", encoding="utf-8")
+        if spec.get("judge") is not None:
+            (work / "judge.json").write_text(
+                json.dumps(spec["judge"]), encoding="utf-8")
+            if spec.get("pilot", True):
+                pilot_prs[f"cal-{n}"] = spec["judge"]
+    (runs / "model.json").write_text(
+        json.dumps({"provider": provider, "model": model}), encoding="utf-8")
+    (root / f"pilot_results_{key}.json").write_text(
+        json.dumps({"prs": pilot_prs,
+                    "total": {"tp": 7, "fp": 8, "fn": 9, "precision": 0.5,
+                              "recall": 0.4, "f1": 0.44,
+                              "prs_scored": len(pilot_prs)}}),
+        encoding="utf-8")
+    return root
+
+
+class TestBenchPerModel(unittest.TestCase):
+    """One runs dir + totals file per model (2026-11-14): a new model's
+    runs must not overwrite the legacy (suoxie/gpt-6.1-terra) data, and
+    the dashboard must be able to list and switch between models."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.qodo = _make_qodo(root / "qodo", {
+            3: {"gt": 5, "review": True,
+                "judge": {"tp": 1, "fp": 2, "fn": 3, "precision": 0.33,
+                          "recall": 0.25, "f1": 0.28}},
+            4: {"gt": 6},
+        })
+        self.key = bench_mod.model_key("dashscope", "qwen3.8-flash")
+        _make_model_qodo(root / "qodo", self.key,
+                         "dashscope", "qwen3.8-flash", {
+            3: {"gt": 5, "review": True,
+                "judge": {"tp": 4, "fp": 0, "fn": 1, "precision": 1.0,
+                          "recall": 0.8, "f1": 0.89}},
+        })
+        self.store = CustomModelStore(root / "runs")
+        self.calls = []
+        self.runner = bench_mod.BenchRunner(
+            self.qodo, self.store,
+            spawn_child=_fake_spawn_factory(self.calls))
+        self._key_env = mock.patch.dict(
+            os.environ, {"SUOXIE_API_KEY": "test-key-env",
+                         "DASHSCOPE_API_KEY": "test-key-dash"})
+        self._key_env.start()
+        self.addCleanup(self._key_env.stop)
+
+    def test_model_key(self):
+        self.assertEqual(bench_mod.model_key("suoxie", "gpt-6.1-terra"),
+                         "suoxie__gpt-6-1-terra")
+        self.assertEqual(bench_mod.LEGACY_KEY, "suoxie__gpt-6-1-terra")
+        self.assertEqual(bench_mod.model_key("DashScope", "Qwen3.8-Flash"),
+                         "dashscope__qwen3-8-flash")
+
+    def test_list_models(self):
+        models = bench_mod.list_models(self.qodo)
+        self.assertEqual([m["key"] for m in models],
+                         [bench_mod.LEGACY_KEY, self.key])
+        self.assertEqual(models[0]["provider"], "suoxie")
+        self.assertEqual(models[0]["judged_count"], 1)
+        self.assertEqual(models[1]["provider"], "dashscope")
+        self.assertEqual(models[1]["model"], "qwen3.8-flash")
+        self.assertEqual(models[1]["judged_count"], 1)
+
+    def test_list_prs_isolated_per_model(self):
+        legacy = self.runner.list_prs()
+        self.assertEqual(legacy["model"]["key"], bench_mod.LEGACY_KEY)
+        rows = {r["pr"]: r for r in legacy["prs"]}
+        self.assertEqual(rows[3]["status"], "judged")
+        self.assertEqual(legacy["summary"]["tp"], 1)
+        other = self.runner.list_prs("dashscope", "qwen3.8-flash")
+        self.assertEqual(other["model"]["key"], self.key)
+        rows = {r["pr"]: r for r in other["prs"]}
+        self.assertEqual(rows[3]["status"], "judged")
+        self.assertEqual(rows[4]["status"], "not_started")
+        self.assertEqual(other["summary"]["tp"], 7)
+        # The models list travels with the payload for the view filter.
+        self.assertEqual(len(other["models"]), 2)
+
+    def test_log_lines_per_model(self):
+        (self.qodo / "runs" / "cal-3" / "bench.log").write_text(
+            "legacy a\nlegacy b\n", encoding="utf-8")
+        (self.qodo / "runs" / self.key / "cal-3" / "bench.log").write_text(
+            "dash a\n", encoding="utf-8")
+        self.assertEqual(
+            self.runner.log_lines(3)["lines"], ["legacy a", "legacy b"])
+        self.assertEqual(
+            self.runner.log_lines(3, "dashscope", "qwen3.8-flash")["lines"],
+            ["dash a"])
+
+    def test_start_single_spawns_with_model_dirs(self):
+        job = self.runner.start_single(3, "dashscope", "qwen3.8-flash")
+        self.assertEqual(job["model_key"], self.key)
+        self.assertTrue(_wait_job_none(self.runner))
+        review = next(c for c in self.calls
+                      if any("run_one_pr.py" in a for a in c["argv"]))
+        judge = next(c for c in self.calls
+                     if any("judge_pilot.py" in a for a in c["argv"]))
+        runs_dir = str(self.qodo / "runs" / self.key)
+        self.assertEqual(review["argv"][
+            review["argv"].index("--runs-dir") + 1], runs_dir)
+        self.assertEqual(judge["argv"][
+            judge["argv"].index("--runs-dir") + 1], runs_dir)
+        self.assertEqual(judge["argv"][
+            judge["argv"].index("--pilot-results") + 1],
+            str(self.qodo / f"pilot_results_{self.key}.json"))
+        # The legacy model's files are untouched.
+        legacy_judge = json.loads(
+            (self.qodo / "runs" / "cal-3" / "judge.json").read_text())
+        self.assertEqual((legacy_judge["tp"], legacy_judge["fp"]), (1, 2))
+        # model.json identifies the new model's directory.
+        self.assertEqual(json.loads(
+            (self.qodo / "runs" / self.key / "model.json").read_text()),
+            {"provider": "dashscope", "model": "qwen3.8-flash"})
+
+    def test_start_all_skip_judged_is_per_model(self):
+        # PR #3 is judged under the legacy model only: drop the new
+        # model's judge entry so the two models actually differ, then a
+        # full run with the new model must still run it (skip_judged
+        # reads this model's totals, not the legacy ones).
+        (self.qodo / "runs" / self.key / "cal-3" / "judge.json").unlink()
+        pilot_path = self.qodo / f"pilot_results_{self.key}.json"
+        pilot = json.loads(pilot_path.read_text())
+        pilot["prs"] = {}
+        pilot["total"]["prs_scored"] = 0
+        pilot_path.write_text(json.dumps(pilot), encoding="utf-8")
+        job = self.runner.start_all("dashscope", "qwen3.8-flash",
+                                    skip_judged=True)
+        self.assertEqual(job["kind"], "batch")
+        self.assertTrue(_wait_job_none(self.runner))
+        prs_run = [c["argv"][c["argv"].index(
+                       "benchmark/qodo/run_one_pr.py") + 1]
+                   for c in self.calls
+                   if any("run_one_pr.py" in a for a in c["argv"])]
+        self.assertIn("3", prs_run)
 
 
 if __name__ == "__main__":

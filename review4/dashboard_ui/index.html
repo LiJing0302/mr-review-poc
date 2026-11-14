@@ -167,7 +167,8 @@
     <div class="card">
       <h2>Benchmark（cal.com 评估）</h2>
       <div class="row" style="margin-bottom:10px">
-        <label>模型<br><select id="bench-model-select" style="width:340px"></select></label>
+        <label>运行模型<br><select id="bench-model-select" style="width:340px"></select></label>
+        <label>查看模型<br><select id="bench-view-select" style="width:340px"></select></label>
         <label><input type="checkbox" id="bench-skip-judged" checked> 全部运行时跳过已判分</label>
         <button id="btn-bench-run-all">全部运行</button>
         <span id="bench-status" class="muted"></span>
@@ -576,6 +577,11 @@ async function loadModels() {
   try {
     const data = await api("/api/models");
     modelDefaults = data.defaults || {};
+    // Keep the user's current picks: fillModelSelect rebuilds the
+    // options from scratch and used to reset both selects to the
+    // default model on every refresh.
+    const prevCreate = selectedModelOption($("create-model-select"));
+    const prevBench = selectedModelOption($("bench-model-select"));
     modelOptions = [];
     modelProviders = {};
     for (const p of (data.providers || [])) {
@@ -587,8 +593,8 @@ async function loadModels() {
         modelOptions.push(opt);
       }
     }
-    fillModelSelect($("create-model-select"));
-    fillModelSelect($("bench-model-select"));
+    fillModelSelect($("create-model-select"), prevCreate);
+    fillModelSelect($("bench-model-select"), prevBench);
     renderModelTable(data.providers || []);
     syncModelSelect();
     syncBenchModelSelect();
@@ -596,11 +602,23 @@ async function loadModels() {
     $("model-rows").innerHTML = `<tr><td colspan="6" class="muted">模型列表加载失败：${esc(e.message)}</td></tr>`;
   }
 }
+// The model a <select> currently points at ({provider, model},
+// "custom", or null when nothing is selected yet). Read before
+// modelOptions is rebuilt, so the pick survives a refresh.
+function selectedModelOption(sel) {
+  if (!sel) return null;
+  if (sel.value === "custom") return "custom";
+  const opt = modelOptions[Number(sel.value)];
+  return opt ? { provider: opt.provider, model: opt.model } : null;
+}
 // Fill one model <select> (create form and benchmark share the same
 // options: built-in / custom optgroups + "＋ 自定义模型…"). The
 // option values are indexes into modelOptions, so both selects
 // resolve through the same selectedModel()/benchSelectedModel().
-function fillModelSelect(sel) {
+// prev is the pick to keep ({provider, model}, "custom", or null):
+// when it still exists it is restored, otherwise the default model
+// (suoxie / gpt-6.1-terra when present, else the first entry) wins.
+function fillModelSelect(sel, prev) {
   sel.innerHTML = "";
   const groups = { "内置": [], "自定义": [] };
   for (const opt of modelOptions) groups[opt.custom ? "自定义" : "内置"].push(opt);
@@ -621,10 +639,19 @@ function fillModelSelect(sel) {
   customOpt.value = "custom";
   customOpt.textContent = "＋ 自定义模型…";
   sel.appendChild(customOpt);
-  // Default: suoxie / gpt-6.1-terra when present, else the first entry.
-  const di = modelOptions.findIndex((o) =>
-    o.provider === modelDefaults.provider && o.model === modelDefaults.model);
-  sel.value = di >= 0 ? String(di) : (modelOptions.length ? "0" : "custom");
+  let restored = false;
+  if (prev === "custom") {
+    sel.value = "custom"; restored = true;
+  } else if (prev) {
+    const i = modelOptions.findIndex((o) =>
+      o.provider === prev.provider && o.model === prev.model);
+    if (i >= 0) { sel.value = String(i); restored = true; }
+  }
+  if (!restored) {
+    const di = modelOptions.findIndex((o) =>
+      o.provider === modelDefaults.provider && o.model === modelDefaults.model);
+    sel.value = di >= 0 ? String(di) : (modelOptions.length ? "0" : "custom");
+  }
 }
 function renderModelTable(providers) {
   const rows = providers.map((p) => {
@@ -844,12 +871,55 @@ function syncBenchModelSelect() {
   $("bench-custom-fields").hidden = $("bench-model-select").value !== "custom";
   $("bench-key-fields").hidden = !(opt && opt.key_source === "none");
 }
+// ---- benchmark view filter ----
+// benchModels: [{key, provider, model, judged_count}] from /api/bench.
+// benchViewKey: the model whose records are shown; null means "follow
+// the run-model select". The view and the run model are independent:
+// switching the view never changes what a run would use, and starting
+// a run switches the view to the model just started.
+let benchModels = [];
+let benchViewKey = null;
+function benchViewModel() {
+  const found = benchModels.find((m) => m.key === benchViewKey);
+  if (found) return { provider: found.provider, model: found.model };
+  const opt = benchSelectedModel();
+  return opt ? { provider: opt.provider, model: opt.model } : null;
+}
+function fillBenchViewSelect() {
+  const sel = $("bench-view-select");
+  const prev = benchViewKey;
+  sel.innerHTML = "";
+  for (const m of benchModels) {
+    const o = document.createElement("option");
+    o.value = m.key;
+    o.textContent = m.provider + " / " + m.model +
+      (m.judged_count != null ? `（已判分 ${m.judged_count}）` : "");
+    sel.appendChild(o);
+  }
+  if (benchModels.some((m) => m.key === prev)) {
+    sel.value = prev;
+  } else {
+    const run = benchSelectedModel();
+    const runEntry = run && benchModels.find((m) =>
+      m.provider === run.provider && m.model === run.model);
+    sel.value = runEntry ? runEntry.key
+      : (benchModels.length ? benchModels[0].key : "");
+  }
+  benchViewKey = sel.value || null;
+}
 async function loadBench() {
   try {
-    const data = await api("/api/bench");
+    const view = benchViewModel();
+    const qs = view ? ("?provider=" + encodeURIComponent(view.provider) +
+                       "&model=" + encodeURIComponent(view.model)) : "";
+    const data = await api("/api/bench" + qs);
+    benchModels = data.models || [];
+    fillBenchViewSelect();
+    const shown = data.model || view || {};
     const s = data.summary || {};
     $("bench-summary").innerHTML =
-      `已判分 <strong>${esc(s.judged_count ?? "—")}/${esc(s.total_prs ?? 16)}</strong>` +
+      `查看：<strong>${esc(shown.provider || "—")} / ${esc(shown.model || "—")}</strong>` +
+      ` · 已判分 <strong>${esc(s.judged_count ?? "—")}/${esc(s.total_prs ?? 16)}</strong>` +
       ` · 总 TP ${esc(s.tp ?? "—")} · FP ${esc(s.fp ?? "—")} · FN ${esc(s.fn ?? "—")}` +
       (s.precision == null ? " · 总 P/R/F1 —"
         : ` · 总 P ${Number(s.precision).toFixed(2)} · R ${Number(s.recall).toFixed(2)} · F1 ${Number(s.f1).toFixed(2)}`);
@@ -943,6 +1013,7 @@ async function runBenchPr(n, retry) {
       body: JSON.stringify(benchKeyBody({ provider, model, retry })),
     });
     $("bench-status").textContent = "已启动 cal.com #" + n;
+    benchViewKey = null; // the view follows the model just started
     await loadBench();
   } catch (e) {
     err.hidden = false; err.textContent = e.message;
@@ -962,6 +1033,7 @@ async function runBenchAll() {
         provider, model, skip_judged: $("bench-skip-judged").checked })),
     });
     $("bench-status").textContent = "已启动全部运行";
+    benchViewKey = null; // the view follows the model just started
     await loadBench();
   } catch (e) {
     err.hidden = false; err.textContent = e.message;
@@ -974,7 +1046,11 @@ async function showBenchLog(n) {
   $("bench-log-body").textContent = "加载中…";
   panel.hidden = false;
   try {
-    const data = await api("/api/bench/" + n + "/log?lines=200");
+    const view = benchViewModel();
+    const qs = view ? ("?provider=" + encodeURIComponent(view.provider) +
+                       "&model=" + encodeURIComponent(view.model) + "&lines=200")
+                    : "?lines=200";
+    const data = await api("/api/bench/" + n + "/log" + qs);
     const lines = data.lines || [];
     $("bench-log-body").textContent = lines.length ? lines.join("\n") : "暂无 bench.log。";
   } catch (e) {
@@ -983,6 +1059,10 @@ async function showBenchLog(n) {
   panel.scrollIntoView();
 }
 $("bench-model-select").addEventListener("change", syncBenchModelSelect);
+$("bench-view-select").addEventListener("change", () => {
+  benchViewKey = $("bench-view-select").value || null;
+  loadBench();
+});
 $("btn-bench-run-all").addEventListener("click", runBenchAll);
 $("btn-bench-log-close").addEventListener("click", () => { $("bench-log").hidden = true; });
 

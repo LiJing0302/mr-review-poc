@@ -29,8 +29,11 @@ Matching rule (fixed, no double counting):
 - Judge calls: one per pair, no retries on unparseable output (counts as
   non-match); transport errors are recorded as judge_error (non-match).
 
-Writes benchmark/qodo/pilot_results.json (+ per-PR judge detail files
-under runs/cal-<N>/judge.json). Never prints or logs the API key.
+Writes the model's totals file (pilot_results.json for the legacy
+model, pilot_results_<model-key>.json otherwise; --pilot-results
+overrides) plus per-PR judge detail files under
+runs/<model>/cal-<N>/judge.json (--runs-dir overrides).
+Never prints or logs the API key.
 """
 import json
 import re
@@ -313,8 +316,8 @@ def score_from_pairs(risk, issues, pair_rows, categories):
 
 
 def judge_pr(n, adapter=None, dry_run=False, judge_model="DeepSeek-V4-Flash",
-             categories=None, pr_key=None):
-    work = QODO / "runs" / f"cal-{n}"
+             categories=None, pr_key=None, runs_dir=None):
+    work = (Path(runs_dir) if runs_dir else QODO / "runs") / f"cal-{n}"
     review = json.loads((work / "review.json").read_text())
     report = json.loads((work / "report.json").read_text())
     issues = json.loads((work / "gt.json").read_text())
@@ -367,6 +370,12 @@ def main():
         model = args[args.index("--model") + 1]
     if "--models-config" in args:
         models_config = args[args.index("--models-config") + 1]
+    # Per-model storage (the dashboard passes one runs dir + totals file
+    # per model); the defaults keep the historical layout.
+    runs_dir = Path(args[args.index("--runs-dir") + 1]) \
+        if "--runs-dir" in args else QODO / "runs"
+    pilot_path = Path(args[args.index("--pilot-results") + 1]) \
+        if "--pilot-results" in args else QODO / "pilot_results.json"
     prs = [only] if only else [1, 2, 3, 4, 5]
     adapter = None
     if not dry_run:
@@ -374,13 +383,13 @@ def main():
         adapter = ModelAdapter.from_config(models_config, provider, model)
     categories = load_categories()
     all_results = {}
-    if (QODO / "pilot_results.json").exists():
-        all_results = json.loads((QODO / "pilot_results.json").read_text())
+    if pilot_path.exists():
+        all_results = json.loads(pilot_path.read_text())
     for n in prs:
         t0 = time.monotonic()
         try:
             res = judge_pr(n, adapter, dry_run=dry_run, judge_model=model,
-                           categories=categories)
+                           categories=categories, runs_dir=runs_dir)
         except FileNotFoundError as e:
             print(f"cal-{n}: SKIP ({e.filename} missing, review not done?)", flush=True)
             continue
@@ -389,7 +398,7 @@ def main():
             # A dry run must not touch state: it lists candidate pairs
             # only. (Before 2026-11-14 it overwrote judge.json with an
             # unscored result, losing the per-PR judgements.)
-            (QODO / "runs" / f"cal-{n}" / "judge.json").write_text(
+            (runs_dir / f"cal-{n}" / "judge.json").write_text(
                 json.dumps(res, ensure_ascii=False, indent=1))
         if dry_run:
             print(f"cal-{n}: gt={res['gt_total']} risk={res['risk_count']} "
@@ -434,7 +443,9 @@ def main():
                                     v.get("unmatched_fp", 0)
                                     for v in prs_scored.values()),
                                 "by_category": by_category}
-        (QODO / "pilot_results.json").write_text(
+        all_results["provider"] = provider
+        all_results["model"] = model
+        pilot_path.write_text(
             json.dumps(all_results, ensure_ascii=False, indent=1))
         print(f"TOTAL: TP={tot_tp} FP={tot_fp} FN={tot_fn} P={p} R={r} F1={f1}", flush=True)
         for cat in CATEGORIES:

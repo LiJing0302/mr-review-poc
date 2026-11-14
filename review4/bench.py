@@ -1,13 +1,28 @@
 """Benchmark (Qodo cal.com) management for the review-4 dashboard.
 
 Data lives under <repo>/benchmark/qodo: ts_subset.json (the 29 PRs,
-cal.com #1-16 + Ghost #1-13), pilot_results.json (judged totals),
-runs/cal-<N>/ (per-PR meta.json / report.json / review.json /
-judge.json / gt.json / pr.json / pr.diff). This module only reads
-those files and launches the existing drivers (run_one_pr.py,
-judge_pilot.py) as subprocesses — it never changes review, judge or
-fact-engine logic. Only cal.com #1-16 are listed here; Ghost is out
-of scope for this round.
+cal.com #1-16 + Ghost #1-13) and, per model, a runs directory plus a
+totals file:
+
+- suoxie / gpt-6.1-terra (the model every pre-existing run used) keeps
+  the historical layout: runs/cal-<N>/ (per-PR meta.json / report.json
+  / review.json / judge.json / gt.json / pr.json / pr.diff) and
+  pilot_results.json. It is the legacy model; its layout is never
+  moved, so the old results stay exactly where they are.
+- Every other model gets its own directory: runs/<model-key>/cal-<N>/
+  and pilot_results_<model-key>.json, plus runs/<model-key>/model.json
+  recording the provider/model the key stands for. A new model's runs
+  therefore cannot overwrite another model's data, and the dashboard
+  can list and switch between the models that have results.
+
+model_key(provider, model) is "slug(provider)__slug(model)" (lowercase,
+non-alphanumerics become "-"). The shared bare repo (shared/cal.com.git)
+stays model-independent: all models build their PR repos from it.
+
+This module only reads those files and launches the existing drivers
+(run_one_pr.py, judge_pilot.py) as subprocesses — it never changes
+review, judge or fact-engine logic. Only cal.com #1-16 are listed here;
+Ghost is out of scope for this round.
 
 Status precedence (live state wins, then files): running > judged >
 reviewed > failed > not_started. A judged PR is one with judge.json
@@ -32,6 +47,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 import subprocess
 import sys
 import threading
@@ -62,6 +78,112 @@ PHASE_JUDGE = "判分"
 
 _BENCH_LOG = "bench.log"
 _MODELS_FILE = "models.json"
+
+#: The model every pre-existing benchmark run used. Its data keeps the
+#: historical layout (runs/cal-<N>/, pilot_results.json); see the
+#: module docstring. New models are keyed directories under runs/.
+LEGACY_PROVIDER = "suoxie"
+LEGACY_MODEL = "gpt-6.1-terra"
+
+
+def _slug(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    return slug or "model"
+
+
+def model_key(provider: str, model: str) -> str:
+    """Filesystem-safe key for one (provider, model) pair.
+
+    ``suoxie / gpt-6.1-terra`` -> ``suoxie__gpt-6-1-terra``. The key is
+    only an identity: display names always come from model.json (or the
+    legacy constants), never from de-slugging the key.
+    """
+    return f"{_slug(provider)}__{_slug(model)}"
+
+
+LEGACY_KEY = model_key(LEGACY_PROVIDER, LEGACY_MODEL)
+
+
+def resolve_model(provider=None, model=None) -> tuple[str, str, str]:
+    """(key, provider, model) for a bench view/run.
+
+    Empty provider/model fall back to the legacy model, so callers that
+    do not name a model keep reading the historical results.
+    """
+    provider = (provider or "").strip() or LEGACY_PROVIDER
+    model = (model or "").strip() or LEGACY_MODEL
+    return model_key(provider, model), provider, model
+
+
+def runs_dir_for(qodo, key: str) -> Path:
+    """The runs directory holding cal-<N>/ for one model key."""
+    qodo = Path(qodo)
+    if key == LEGACY_KEY:
+        return qodo / "runs"
+    return qodo / "runs" / key
+
+
+def pilot_results_path(qodo, key: str) -> Path:
+    """The judged-totals file for one model key."""
+    qodo = Path(qodo)
+    if key == LEGACY_KEY:
+        return qodo / "pilot_results.json"
+    return qodo / f"pilot_results_{key}.json"
+
+
+def model_file_for(qodo, key: str) -> Path:
+    """runs/<key>/model.json: the provider/model a non-legacy key stands for."""
+    return runs_dir_for(qodo, key) / "model.json"
+
+
+def write_model_file(qodo, key: str, provider: str, model: str) -> None:
+    """Record the identity of a non-legacy model key (no-op for legacy)."""
+    if key == LEGACY_KEY:
+        return
+    path = model_file_for(qodo, key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    runtime.write_json(path, {"provider": provider, "model": model})
+
+
+def list_models(qodo) -> list[dict]:
+    """Models that have benchmark data, legacy first, then by key.
+
+    Each entry: {key, provider, model, judged_count}. The legacy model
+    is listed when its pilot file or any runs/cal-<N>/ exists; a
+    non-legacy model is listed when runs/<key>/model.json exists.
+    judged_count comes from the model's totals file (prs_scored), or
+    from counting judge.json files when there is no totals file yet.
+    """
+    qodo = Path(qodo)
+    out = []
+    legacy_pilot = _read_json(pilot_results_path(qodo, LEGACY_KEY))
+    legacy_runs = (qodo / "runs").glob("cal-*/meta.json")
+    if legacy_pilot is not None or any(True for _ in legacy_runs):
+        total = (legacy_pilot or {}).get("total") or {}
+        judged = total.get("prs_scored")
+        if judged is None:
+            judged = len(list((qodo / "runs").glob("cal-*/judge.json")))
+        out.append({"key": LEGACY_KEY, "provider": LEGACY_PROVIDER,
+                    "model": LEGACY_MODEL, "judged_count": judged})
+    runs_root = qodo / "runs"
+    if runs_root.is_dir():
+        for sub in sorted(p for p in runs_root.iterdir() if p.is_dir()):
+            if sub.name == LEGACY_KEY:
+                continue
+            info = _read_json(sub / "model.json")
+            if info is None:
+                continue
+            key = sub.name
+            pilot = _read_json(pilot_results_path(qodo, key))
+            total = (pilot or {}).get("total") or {}
+            judged = total.get("prs_scored")
+            if judged is None:
+                judged = len(list(sub.glob("cal-*/judge.json")))
+            out.append({"key": key,
+                        "provider": info.get("provider") or key,
+                        "model": info.get("model") or "",
+                        "judged_count": judged})
+    return out
 
 
 class BenchBusyError(ValueError):
@@ -118,9 +240,9 @@ def load_pr_list(qodo) -> list[dict]:
     return out
 
 
-def load_pilot_results(qodo) -> dict:
-    """pilot_results.json, or {"prs": {}, "total": None} when absent."""
-    data = _read_json(Path(qodo) / "pilot_results.json")
+def load_pilot_results(qodo, key: str = LEGACY_KEY) -> dict:
+    """The model's totals file, or {"prs": {}, "total": None} when absent."""
+    data = _read_json(pilot_results_path(qodo, key))
     if data is None:
         return {"prs": {}, "total": None}
     prs = data.get("prs") if isinstance(data.get("prs"), dict) else {}
@@ -128,9 +250,9 @@ def load_pilot_results(qodo) -> dict:
     return {"prs": prs, "total": total}
 
 
-def read_pr_state(qodo, n: int) -> dict:
-    """On-disk artifacts of runs/cal-<N>/ (all reads defensive)."""
-    work = Path(qodo) / "runs" / f"cal-{n}"
+def read_pr_state(qodo, n: int, key: str = LEGACY_KEY) -> dict:
+    """On-disk artifacts of runs/<model>/cal-<N>/ (all reads defensive)."""
+    work = runs_dir_for(qodo, key) / f"cal-{n}"
     meta = _read_json(work / "meta.json")
     judge = _read_json(work / "judge.json")
     return {
@@ -245,18 +367,23 @@ class BenchRunner:
 
     # -- read API ---------------------------------------------------------
 
-    def list_prs(self) -> dict:
-        """The GET /api/bench payload: per-PR rows + summary + job."""
+    def list_prs(self, provider=None, model=None) -> dict:
+        """The GET /api/bench payload for one model: per-PR rows +
+        summary + running job + the viewed model and all models that
+        have data. No provider/model means the legacy model
+        (suoxie / gpt-6.1-terra, the historical layout)."""
+        key, provider, model = resolve_model(provider, model)
         prs_meta = load_pr_list(self.qodo)
-        pilot = load_pilot_results(self.qodo)
+        pilot = load_pilot_results(self.qodo, key)
         job = self.current_job()
         running_pr = job["current_pr"] if job else None
         rows = []
         judged_count = 0
         for entry in prs_meta:
             n = entry["pr"]
-            state = read_pr_state(self.qodo, n)
-            running = running_pr == n
+            state = read_pr_state(self.qodo, n, key)
+            running = running_pr == n and job is not None \
+                and job.get("model_key") in (None, key)
             status = aggregate_status(state, n, pilot["prs"], running)
             if status == STATUS_JUDGED:
                 judged_count += 1
@@ -308,13 +435,18 @@ class BenchRunner:
                 "prs_scored": total.get("prs_scored"),
             },
             "job": job,
+            "model": {"key": key, "provider": provider, "model": model},
+            "models": list_models(self.qodo),
         }
 
-    def log_lines(self, n: int, lines: int = 200) -> dict:
-        """Last lines of runs/cal-<N>/bench.log (like /api/runs/<id>/log)."""
+    def log_lines(self, n: int, provider=None, model=None,
+                  lines: int = 200) -> dict:
+        """Last lines of runs/<model>/cal-<N>/bench.log (like
+        /api/runs/<id>/log). No provider/model means the legacy model."""
+        key, _, _ = resolve_model(provider, model)
         if n not in CAL_PRS:
             raise ValueError(f"不在 cal.com 评估范围内的 PR：{n}")
-        path = self.qodo / "runs" / f"cal-{n}" / _BENCH_LOG
+        path = runs_dir_for(self.qodo, key) / f"cal-{n}" / _BENCH_LOG
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -323,7 +455,8 @@ class BenchRunner:
         wanted = max(1, min(lines, 1000))
         return {"pr": n, "lines": all_lines[-wanted:],
                 "truncated": len(all_lines) > wanted,
-                "total_lines": len(all_lines)}
+                "total_lines": len(all_lines),
+                "model": {"key": key, "provider": provider, "model": model}}
 
     # -- starting jobs ----------------------------------------------------
 
@@ -345,6 +478,12 @@ class BenchRunner:
             raise ValueError("模型 provider 和 model 不能为空")
         merged, env_extra = custom_mod.prepare_spawn(
             self.store, provider, model, key=key, key_env_var=key_env_var)
+        # The model gets its own runs directory from the first job on,
+        # so its results can never overwrite another model's data.
+        # (The legacy model keeps the historical layout; write_model_file
+        # is a no-op for it.)
+        key = model_key(provider, model)
+        write_model_file(self.qodo, key, provider, model)
         with self._lock:
             if self._job is not None:
                 raise BenchBusyError(
@@ -353,6 +492,7 @@ class BenchRunner:
                     "请等它结束后再开始")
             job = {"kind": kind, "prs": list(prs), "current_pr": None,
                    "provider": provider, "model": model,
+                   "model_key": key,
                    "started_at": runtime.now(), "pr_started_at": None,
                    "step": "review", "done": [], "failed": {},
                    "skip_judged": skip_judged}
@@ -399,10 +539,13 @@ class BenchRunner:
 
     def _run_one_pr(self, job: dict, n: int, merged, env_extra,
                     retry: bool) -> bool:
-        """Review + judge a single PR. Returns True when the review
-        step succeeded (the judge may still have failed — recorded
-        in the job, the review itself stands)."""
-        work = self.qodo / "runs" / f"cal-{n}"
+        """Review + judge a single PR, inside this job's model directory
+        (so one model's runs never touch another model's data).
+        Returns True when the review step succeeded (the judge may still
+        have failed — recorded in the job, the review itself stands)."""
+        key = job.get("model_key") or model_key(job["provider"], job["model"])
+        runs_dir = runs_dir_for(self.qodo, key)
+        work = runs_dir / f"cal-{n}"
         work.mkdir(parents=True, exist_ok=True)
         # Archive the previous run's results before this run overwrites
         # them (bench.log is truncated on spawn, meta.json on every run).
@@ -412,6 +555,7 @@ class BenchRunner:
         models_arg = self._models_arg(work, merged)
         argv = [sys.executable, "benchmark/qodo/run_one_pr.py", str(n),
                 "--provider", job["provider"], "--model", job["model"],
+                "--runs-dir", str(runs_dir),
                 "--no-archive"] \
             + models_arg
         if retry and (work / "report.json").is_file():
@@ -442,7 +586,10 @@ class BenchRunner:
         self._set_job({"step": "judge"})
         argv = [sys.executable, "benchmark/qodo/judge_pilot.py",
                 "--pr", str(n),
-                "--provider", job["provider"], "--model", job["model"]] \
+                "--provider", job["provider"], "--model", job["model"],
+                "--runs-dir", str(runs_dir),
+                "--pilot-results",
+                str(pilot_results_path(self.qodo, key))] \
             + models_arg
         try:
             proc, log_fh = self._spawn(argv, work, env_extra, "ab")
@@ -464,8 +611,10 @@ class BenchRunner:
         try:
             for n in job["prs"]:
                 if skip_judged:
-                    state = read_pr_state(self.qodo, n)
-                    pilot = load_pilot_results(self.qodo)
+                    key = job.get("model_key") or model_key(
+                        job["provider"], job["model"])
+                    state = read_pr_state(self.qodo, n, key)
+                    pilot = load_pilot_results(self.qodo, key)
                     if is_judged(state, pilot["prs"], n):
                         with self._lock:
                             if self._job is job:

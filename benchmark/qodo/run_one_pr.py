@@ -13,6 +13,9 @@ existing runs/cal-<N>/report.json: the fact engine (~6 min on cal.com)
 is skipped. A fresh snapshot is still built (spot checks read the
 worktree), so the repo is still rebuilt when missing. Without the flag
 (or without an existing report.json) the full pipeline runs.
+--runs-dir <dir> puts this PR's work under <dir>/cal-<N>/ instead of
+runs/cal-<N>/; the dashboard passes one dir per model
+(runs/<model-key>/), the CLI default keeps the historical layout.
 Defaults preserve the original behaviour (amd-test / DeepSeek-V4-Flash).
 
 Steps: fetch PR meta (gh_api) -> download .diff -> build a local temp
@@ -258,12 +261,26 @@ def _shared_has_commit(shared, sha):
         return False
 
 
-def _find_seed_tarball():
+def _find_seed_tarball(runs_dir=None):
     """A complete base tarball from any earlier PR run, newest first,
     with that PR's base SHA (from its pr.json). The tarball is a git
-    archive of its base commit, so its tree IS that commit's tree."""
-    cands = sorted((QODO / "runs").glob("cal-*/base.tar.gz"),
-                   key=lambda p: p.stat().st_mtime, reverse=True)
+    archive of its base commit, so its tree IS that commit's tree.
+
+    Looks in runs_dir first (this model's runs), then in the sibling
+    model directories and the legacy runs/cal-*/ (any model may already
+    have downloaded the tarball; the seed only needs the blobs).
+    """
+    runs_dir = Path(runs_dir) if runs_dir else QODO / "runs"
+    seen = set()
+    cands = []
+    for pat in (runs_dir.glob("cal-*/base.tar.gz"),
+                (QODO / "runs").glob("cal-*/base.tar.gz"),
+                runs_dir.parent.glob("*/cal-*/base.tar.gz")):
+        for p in pat:
+            if p not in seen:
+                seen.add(p)
+                cands.append(p)
+    cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     for p in cands:
         if not _tarball_ok(p):
             continue
@@ -316,9 +333,9 @@ def _seed_shared_from_tarball(shared, tarball, base_sha):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _seed_shared(shared):
+def _seed_shared(shared, runs_dir=None):
     """Seed the shared repo from any already-downloaded tarball."""
-    tarball, base_sha = _find_seed_tarball()
+    tarball, base_sha = _find_seed_tarball(runs_dir)
     if tarball is None:
         return False
     log(f"seeding shared repo from {tarball.parent.name}/base.tar.gz…")
@@ -327,7 +344,7 @@ def _seed_shared(shared):
     return ok
 
 
-def _ensure_shared_repo():
+def _ensure_shared_repo(runs_dir=None):
     """Create (once) the shared bare blobless clone of cal.com.
 
     Returns the path, or None when cloning failed (caller falls back
@@ -359,7 +376,7 @@ def _ensure_shared_repo():
             run(["git", "clone", "--bare", "--filter=blob:none",
                  url, str(shared_repo)], timeout=900)
             log(f"shared repo cloned from {url.split('/')[2]}")
-            _seed_shared(shared_repo)
+            _seed_shared(shared_repo, runs_dir)
             return shared_repo
         except Exception as e:  # noqa: BLE001 - try the next candidate
             log(f"shared repo clone failed from {url.split('/')[2]}: {str(e)[:200]}")
@@ -624,6 +641,7 @@ def main():
     provider, model, models_config = _default_models()
     retry_reviewer = False
     no_archive = False
+    runs_dir = QODO / "runs"
     i = 1
     while i < len(argv):
         a = argv[i]
@@ -633,6 +651,11 @@ def main():
             model = argv[i + 1]; i += 2
         elif a == "--models-config":
             models_config = argv[i + 1]; i += 2
+        elif a == "--runs-dir":
+            # The dashboard passes one runs dir per model
+            # (runs/<model-key>/); the CLI default keeps the historical
+            # runs/cal-<N>/ layout.
+            runs_dir = Path(argv[i + 1]); i += 2
         elif a == "--retry-reviewer":
             retry_reviewer = True; i += 1
         elif a == "--no-archive":
@@ -642,7 +665,7 @@ def main():
             no_archive = True; i += 1
         else:
             raise SystemExit(f"unknown arg {a!r}")
-    work = QODO / "runs" / f"cal-{n}"
+    work = runs_dir / f"cal-{n}"
     work.mkdir(parents=True, exist_ok=True)
     # Archive the previous run's results before this run overwrites them
     # (bench.log is truncated on spawn, meta.json on every run). Covers
@@ -714,7 +737,7 @@ def main():
                 shutil.rmtree(repo, ignore_errors=True)
         if not (repo / ".git").exists():
             t0 = time.monotonic()
-            shared = _ensure_shared_repo()
+            shared = _ensure_shared_repo(runs_dir)
             built = _try_shared_build(shared, repo, pr["base_sha"],
                                       pr["head_sha"], diff_path)
             if built is not None:
