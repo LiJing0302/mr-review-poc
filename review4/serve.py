@@ -40,14 +40,19 @@ JSON API:
                                         memory key ("恢复默认")
   DELETE /api/models/<provider>        delete a custom model (built-in
                                         providers cannot be deleted)
+  GET  /api/bench                      cal.com benchmark list (16 PRs:
+                                        status, review time, risk counts,
+                                        judge scores) + summary + job
+  POST /api/bench/<n>/run              run one PR (review, then judge)
+                                        in the background
+  POST /api/bench/run-all              run cal.com #1..16 in order
+  GET  /api/bench/<n>/log              last lines of runs/cal-<N>/bench.log
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import secrets
-import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -59,6 +64,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from . import bench as bench_mod  # noqa: E402
 from . import custom_models as custom_mod  # noqa: E402
 from . import gate as gate_mod  # noqa: E402
 from . import mrcreate  # noqa: E402
@@ -73,7 +79,7 @@ DEFAULT_MODEL = "gpt-6.1-terra"
 _UI_DIR = Path(__file__).resolve().parent / "dashboard_ui"
 
 
-def _default_spawn_review(argv, cwd, log_path, env_extra=None):
+def _default_spawn_review(argv, cwd, log_path, env_extra=None, mode="wb"):
     """Launch the reviewer subprocess, logging stdout+stderr to log_path.
 
     Separated as a module function so tests can replace it on the
@@ -81,20 +87,12 @@ def _default_spawn_review(argv, cwd, log_path, env_extra=None):
     a real review. Returns (proc, log_fh); the caller owns the watcher.
     ``env_extra`` (a dict of extra env vars, or None) is merged into
     the child environment only — it is how a custom model's key
-    reaches the child; the key never appears in argv.
+    reaches the child; the key never appears in argv. ``mode`` is
+    "wb" (truncate) or "ab" (append, used by the benchmark judge step
+    to share one bench.log with the review step).
     """
-    log_fh = open(log_path, "wb")
-    env = dict(os.environ)
-    if env_extra:
-        env.update(env_extra)
-    try:
-        proc = subprocess.Popen(argv, cwd=str(cwd), stdout=log_fh,
-                                stderr=subprocess.STDOUT,
-                                env=env, close_fds=True)
-    except Exception:
-        log_fh.close()
-        raise
-    return proc, log_fh
+    return runtime.spawn_logged(argv, cwd, log_path,
+                                env_extra=env_extra, mode=mode)
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -104,7 +102,7 @@ class DashboardServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address, runs_root=None, repo=None,
-                 default_provider=None, default_model=None):
+                 default_provider=None, default_model=None, qodo_dir=None):
         self.runs_root = Path(runs_root).expanduser() if runs_root \
             else default_runs_root()
         self.registry = RunRegistry(self.runs_root)
@@ -113,6 +111,13 @@ class DashboardServer(ThreadingHTTPServer):
         self.default_model = default_model or DEFAULT_MODEL
         # Custom models: file-backed config + memory-only keys.
         self.custom_models = custom_mod.CustomModelStore(self.runs_root)
+        # Benchmark (Qodo cal.com) management: one job at a time.
+        # qodo_dir is the benchmark/qodo directory itself (tests pass a
+        # temp copy); when omitted it defaults to this repo's copy.
+        self.bench = bench_mod.BenchRunner(
+            Path(qodo_dir).expanduser() if qodo_dir
+            else bench_mod.qodo_dir(),
+            self.custom_models)
         # Spawned review children: run_id -> (proc, log_fh). Overridable
         # for tests (server.spawn_review = fake); see _default_spawn_review.
         self.spawn_review = _default_spawn_review
@@ -139,10 +144,11 @@ class DashboardServer(ThreadingHTTPServer):
 
 
 def create_server(port: int = DEFAULT_PORT, runs_dir=None, repo=None,
-                  default_provider=None, default_model=None) -> DashboardServer:
+                  default_provider=None, default_model=None,
+                  qodo_dir=None) -> DashboardServer:
     return DashboardServer(("127.0.0.1", port), runs_dir, repo=repo,
                            default_provider=default_provider,
-                           default_model=default_model)
+                           default_model=default_model, qodo_dir=qodo_dir)
 
 
 # -- review conclusion --------------------------------------------------
@@ -300,6 +306,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "runs_root": str(self.server.runs_root)})
         if path == "/api/models":
             return self._serve_models()
+        if path == "/api/bench":
+            return self._serve_bench_list()
         parts = [p for p in path.split("/") if p]
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "runs":
             return self._serve_run_detail(parts[2])
@@ -313,6 +321,9 @@ class _Handler(BaseHTTPRequestHandler):
                 and parts[3] == "gate":
             unit = parse_qs(parsed.query).get("unit", [None])[0]
             return self._serve_gate(parts[2], unit)
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "bench" \
+                and parts[3] == "log":
+            return self._serve_bench_log(parts[2])
         return self._send_json(404, {"error": f"unknown route {path}"})
 
     def do_POST(self):
@@ -322,6 +333,12 @@ class _Handler(BaseHTTPRequestHandler):
             return self._serve_create_run()
         if len(parts) == 2 and parts[0] == "api" and parts[1] == "models":
             return self._serve_add_model()
+        if len(parts) == 3 and parts[0] == "api" and parts[1] == "bench" \
+                and parts[2] == "run-all":
+            return self._serve_bench_run_all()
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "bench" \
+                and parts[3] == "run":
+            return self._serve_bench_run(parts[2])
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "models" \
                 and parts[3] == "reset":
             return self._serve_reset_model(parts[2])
@@ -513,7 +530,9 @@ class _Handler(BaseHTTPRequestHandler):
         treatment: "key"/"key_env_var" refresh the memory key or the
         override, the key is resolved (missing key = 400 here, not a
         runner failure), and an overridden built-in also gets a merged
-        config. No key ever appears in the response, the config file,
+        config (a built-in with a memory key also does: the merge
+        redirects apiKey to the memory-key env var, without it the
+        child would read the built-in $VAR and fail). No key ever appears in the response, the config file,
         or the command line.
         """
         body = self._read_json_body()
@@ -552,62 +571,21 @@ class _Handler(BaseHTTPRequestHandler):
 
         # Model key check + merged config. This happens before the run
         # is registered, so a key error fails fast with 400 and leaves
-        # no stray "starting" run. Unknown providers pass through
-        # unchanged, exactly as before (the runner fails later with a
-        # clear error). Built-ins now get the same key check as custom
-        # models: a missing key is a 400 here, not a runner failure.
-        # An overridden built-in is launched like a custom model (a
-        # merged config in the run dir, apiKey as $VAR only, key in
-        # the child env only); an untouched built-in uses the base
-        # models.json as before.
-        merged_config = None
-        models_env_extra = None
+        # no stray "starting" run. Shared with benchmark runs via
+        # custom_models.prepare_spawn: custom providers and built-ins
+        # with an override or a memory key get a merged config in the
+        # run dir (apiKey as $VAR only, key in the child env only);
+        # an untouched built-in whose key comes from a shell env var
+        # uses the base models.json as before. Unknown providers pass
+        # through unchanged, exactly as before (the runner fails later
+        # with a clear error).
         try:
-            base_config = custom_mod.load_base_config()
-        except RuntimeError:
-            base_config = {}
-        store = self.server.custom_models
-        custom = store.get(provider)
-        if custom is not None:
-            if model not in custom["models"]:
-                return self._send_json(400, {"error": (
-                    f"自定义 provider {provider} 下没有模型 {model}，"
-                    "请在模型管理里删除后重新添加")})
-            try:
-                inline_key = body.get("key")
-                inline_env = body.get("key_env_var")
-                if isinstance(inline_key, str) and inline_key.strip():
-                    store.set_key(provider, inline_key)
-                elif isinstance(inline_env, str) and inline_env.strip():
-                    store.set_key_env_var(provider, inline_env)
-                _env_var, models_env_extra, _source = \
-                    store.resolve_key(provider)
-                base_config = custom_mod.load_base_config()
-                merged_config = store.merged_config(base_config, provider)
-            except (ValueError, RuntimeError) as exc:
-                return self._send_json(400, {"error": str(exc)})
-        elif provider in custom_mod.builtin_providers(base_config):
-            if model not in [m.get("id") for m in
-                             (store.effective_provider(provider, base_config)
-                              or {}).get("models") or []
-                             if isinstance(m, dict)]:
-                return self._send_json(400, {"error": (
-                    f"内置 provider {provider} 下没有模型 {model}，"
-                    "请检查模型名或在模型管理里编辑")})
-            try:
-                inline_key = body.get("key")
-                inline_env = body.get("key_env_var")
-                if isinstance(inline_key, str) and inline_key.strip():
-                    store.set_key(provider, inline_key, base_config)
-                elif isinstance(inline_env, str) and inline_env.strip():
-                    store.set_key_env_var(provider, inline_env, base_config)
-                _env_var, models_env_extra, _source = \
-                    store.resolve_key(provider, base_config)
-                if store.has_override(provider):
-                    merged_config = store.merged_config(
-                        base_config, provider)
-            except (ValueError, RuntimeError) as exc:
-                return self._send_json(400, {"error": str(exc)})
+            merged_config, models_env_extra = custom_mod.prepare_spawn(
+                self.server.custom_models, provider, model,
+                key=body.get("key"),
+                key_env_var=body.get("key_env_var"))
+        except (ValueError, RuntimeError) as exc:
+            return self._send_json(400, {"error": str(exc)})
 
         repo = Path(str(repo_raw)).expanduser()
         run_id = secrets.token_hex(8)
@@ -697,6 +675,91 @@ class _Handler(BaseHTTPRequestHandler):
                                      "lines": lines[-wanted:],
                                      "truncated": len(lines) > wanted,
                                      "total_lines": len(lines)})
+
+    # -- benchmark (Qodo cal.com) ----------------------------------------
+
+    def _serve_bench_list(self):
+        """GET /api/bench: cal.com PR rows + summary + running job.
+
+        200 with the payload from BenchRunner.list_prs; 500 when the
+        benchmark data itself is missing or broken (ts_subset.json).
+        """
+        try:
+            return self._send_json(200, self.server.bench.list_prs())
+        except ValueError as exc:
+            return self._send_json(500, {"error": str(exc)})
+
+    def _bench_model_fields(self, body: dict) -> tuple[str, str]:
+        """provider/model for a bench start, defaulting to the server
+        defaults (suoxie / gpt-6.1-terra)."""
+        provider = body.get("provider") or self.server.default_provider
+        model = body.get("model") or self.server.default_model
+        provider = provider.strip() if isinstance(provider, str) else ""
+        model = model.strip() if isinstance(model, str) else ""
+        return provider, model
+
+    def _serve_bench_run(self, pr_raw: str):
+        """POST /api/bench/<n>/run: review + judge one PR in the
+        background. Body: {"provider", "model", "key", "key_env_var",
+        "retry"}. 202 with the job record; 400 when the PR is out of
+        range, the model/key is bad, or a bench job is already running
+        (409: the message says a job is running and to wait).
+        A retry with an existing report.json only re-runs the reviewer
+        (--retry-reviewer); without one it is a full run.
+        """
+        try:
+            n = int(pr_raw)
+        except ValueError:
+            return self._send_json(400, {"error": f"不是有效的 PR 号：{pr_raw}"})
+        body = self._read_json_body()
+        provider, model = self._bench_model_fields(body)
+        try:
+            job = self.server.bench.start_single(
+                n, provider, model, key=body.get("key"),
+                key_env_var=body.get("key_env_var"),
+                retry=bool(body.get("retry")))
+        except bench_mod.BenchBusyError as exc:
+            return self._send_json(409, {"error": str(exc)})
+        except ValueError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        return self._send_json(202, {"job": job})
+
+    def _serve_bench_run_all(self):
+        """POST /api/bench/run-all: run cal.com #1..16 in order in the
+        background. Body: {"provider", "model", "key", "key_env_var",
+        "skip_judged" (default true)}. 202 with the job record; 400
+        for a bad model/key, 409 when a bench job is already running.
+        """
+        body = self._read_json_body()
+        provider, model = self._bench_model_fields(body)
+        skip_judged = body.get("skip_judged", True)
+        if not isinstance(skip_judged, bool):
+            skip_judged = str(skip_judged).lower() in ("1", "true", "yes", "on")
+        try:
+            job = self.server.bench.start_all(
+                provider, model, key=body.get("key"),
+                key_env_var=body.get("key_env_var"),
+                skip_judged=skip_judged)
+        except bench_mod.BenchBusyError as exc:
+            return self._send_json(409, {"error": str(exc)})
+        except ValueError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        return self._send_json(202, {"job": job})
+
+    def _serve_bench_log(self, pr_raw: str):
+        """GET /api/bench/<n>/log: last lines of runs/cal-<n>/bench.log
+        (same shape as /api/runs/<id>/log). 404 when the PR has no
+        bench.log yet."""
+        try:
+            n = int(pr_raw)
+        except ValueError:
+            return self._send_json(400, {"error": f"不是有效的 PR 号：{pr_raw}"})
+        try:
+            return self._send_json(200, self.server.bench.log_lines(n))
+        except ValueError as exc:
+            return self._send_json(400, {"error": str(exc)})
+        except FileNotFoundError as exc:
+            return self._send_json(404, {"error": str(exc)})
 
     def _serve_run_detail(self, run_id: str):
         try:
@@ -795,6 +858,9 @@ def build_parser():
                         help=f"default model provider (default: {DEFAULT_PROVIDER})")
     parser.add_argument("--default-model", default=None,
                         help=f"default model id (default: {DEFAULT_MODEL})")
+    parser.add_argument("--qodo-dir", default=None,
+                        help="benchmark/qodo directory for the Benchmark "
+                             "section (default: <repo>/benchmark/qodo)")
     return parser
 
 
@@ -802,7 +868,8 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     server = create_server(args.port, args.runs_dir, repo=args.repo,
                            default_provider=args.default_provider,
-                           default_model=args.default_model)
+                           default_model=args.default_model,
+                           qodo_dir=args.qodo_dir)
     print(f"review-4 dashboard: http://127.0.0.1:{server.server_address[1]} "
           f"(runs: {server.runs_root}, repo: {server.repo})", flush=True)
     print("按 Ctrl-C 停止。", flush=True)

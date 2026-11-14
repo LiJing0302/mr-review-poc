@@ -327,7 +327,7 @@ todo，本节不做分批。
   这类引用，key 只通过子进程环境变量传），没被覆盖过的走原有
   models.json。模型条目改动时保留原有模型项的 maxTokens /
   contextWindow 等附加字段，新增模型 id 得到普通条目。
-  - **测试**：`tests/test_review4_model_edit.py`（26 个：store 层 11
+  - **测试**：`tests/test_review4_model_edit.py`（27 个：store 层 12
     个——覆盖合并、模型条目字段保留、只存与默认值不同的字段、恢复默
     认、内置 key 内存存储与重启丢失、环境变量来源、合并配置只含 $VAR
     引用、自定义编辑；接口层 15 个——列表生效值与覆盖标记、编辑内置/
@@ -338,3 +338,73 @@ todo，本节不做分批。
     一次编辑辅助函数吃掉了 `load_base_config` 的定义行、一次覆盖记录
     写回漏了、一次 `updated_at` 导致空覆盖记录删不掉；另把旧 create
     测试改成自带假 SUOXIE_API_KEY（新 key 检查是任务要求的预期行为）。
+
+  - **Benchmark 管理（2026-11-14，cal.com 评估进 dashboard）**：
+    新模块 `review4/bench.py`（`BenchRunner`）+ serve 端点 + dashboard
+    “Benchmark（cal.com 评估）”区，只做 cal.com #1–16（Ghost 13 个不
+    在这次范围）。列表每行：PR 号（链到 GitHub）、GT 问题数、状态、评
+    审耗时（meta.json 的 `review_s`）、risk 数、判分（judge.json 的
+    TP/FP/FN 与 P/R/F1）、最近一次运行的模型。状态聚合（运行中优先）：
+    judge.json 且 pilot_results 里有该 PR → 已判分；有 review.json 无
+    judge.json → 已评审；meta.json 的 stage 是 failed 或有 error → 失
+    败；后台子进程在跑 → 进行中；其余 → 未跑。顶部汇总：已判分 X/16、
+    总 TP/FP/FN、总 P/R/F1（取 pilot_results.json 的 total）。
+    - **触发**：每行“运行”按钮（后台跑 run_one_pr.py 全量评审再
+      judge_pilot.py 判分，不阻塞请求）；“全部运行”按 PR 号顺序逐个
+      跑，默认勾选“跳过已判分”；同时只能跑一个 benchmark 任务，运行中
+      再点返回 409 并提示正在跑。失败的 PR 是“重试”按钮：有
+      report.json 时只重试评审员（`--retry-reviewer`）再判分，没有时
+      全量重跑。评审子进程非零退出且没写 meta 时，bench 侧把
+      stage=failed + error 落盘进 meta.json（否则状态会悄悄变回未
+      跑）；判分失败不影响已评审的结果。
+    - **模型复用**：Benchmark 区的模型下拉与创建评审表单同一套数据
+      （`GET /api/models`，内置/自定义分组 + “＋ 自定义模型…”），默认
+      suoxie / gpt-6.1-terra；选自定义模型时先走与创建评审相同的注册
+      流程；选了内存里没 key 的模型时出现同样的补填 key 区（password
+      输入框或环境变量名）。启动子进程的 key 与合并配置走与
+      `POST /api/runs` 完全相同的机制（`custom_models.prepare_spawn`，
+      两处共用）：key 只经子进程环境变量传，合并配置写该 PR 的 runs
+      目录且 apiKey 只写 `$VAR` 引用；内置模型无 key 时先报中文 400
+      不启动。
+    - **进度与耗时**：进行中的行显示当前阶段 + 已用时间（3 秒轮询）。
+      阶段从 bench.log 的阶段行推断：run_one_pr.py 打“repo built”之
+      前是“仓库准备”，之后到评审结束是“事实引擎 / AI 评审”（引擎与评
+      审员之间 run_review 不打印，报告只在最后一起写盘，分不开），判
+      分子进程单独是“判分”。每行有“日志”按钮，看
+      `runs/cal-<N>/bench.log` 最近 200 行（与 `/api/runs/<id>/log`
+      同款）。
+    - **新增接口**：`GET /api/bench`（列表+汇总+当前任务）、
+      `POST /api/bench/<n>/run`（`{provider, model, key, key_env_var,
+      retry}`，202 返回任务）、`POST /api/bench/run-all`
+      （`{provider, model, key, key_env_var, skip_judged}`）、
+      `GET /api/bench/<n>/log`。`serve.py` 的 `--qodo-dir` 可覆盖
+      benchmark 数据目录（默认 `<repo>/benchmark/qodo`）。
+    - **实现中修掉的旧 bug（创建评审也受益）**：内置 provider 用内
+      存 key、但没有覆盖记录时，旧创建流程不产生合并配置——子进程
+      env 里只有 `REVIEW4_CUSTOM_KEY_SUOXIE`，而 base 配置的 apiKey
+      是 `$SUOXIE_API_KEY`（未设置），适配器会报 "environment
+      variable SUOXIE_API_KEY is not set"，评审子进程启动即失败。
+      旧测试 `test_create_run_builtin_inline_key` 只断言了 spawn 的
+      argv/env，钉住了这个坏行为。修复：`merged_config` 的内置分
+      支在“无覆盖但有内存 key”时也合并（apiKey 指到内存 key 变量），
+      `prepare_spawn` 相应地在“有覆盖或内存 key”时都生成合并配置；
+      两个旧测试已改成断言新行为，另加
+      `test_merged_config_builtin_memory_key_without_override`。
+      环境变量来源的内置模型不受影响（仍走 base models.json，不
+      生成合并配置）。
+    - **测试**：新增 `tests/test_review4_bench.py`（23 个：真实数据列
+      表与汇总、状态优先级含 cal-2 的 stale error、阶段推断、日志、
+      fake 子进程启动断言——argv 含 --provider/--model/--models-config
+      且不含 key、key 只在子进程 env、重试 --retry-reviewer、忙时
+      409、跳过已判分、失败落盘 meta、接口层 202/400/404/500）。
+      受影响的测试（bench、model_edit、custom_models、create、serve、
+      review_api）共 114 个通过。按用户要求没跑集成测试和全量测试。
+      另做过一次真实 serve 冒烟：`GET /api/bench` 返回 16 行，汇总
+      与 pilot_results 一致（已判分 5/16，总 TP=3、FP=10、FN=34），
+      cal-6 未跑、无 bench.log 时 404、非法 PR 号 400。
+    - **已知限制**：一次只能跑一个 benchmark 任务（batch 期间单跑
+      也会被 409 挡住）；阶段只能分三段（引擎与评审员合并且）；全部
+      运行约 2.5–3 小时，期间 dashboard 必须一直开着（服务重启会丢
+      “进行中”状态，但已写盘的结果不受影响，重启后可继续跑剩下的）；
+      Ghost 13 个 PR 未接入；UI 里 bench 下拉在每次模型列表刷新后
+      回到默认选择。

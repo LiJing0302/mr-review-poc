@@ -212,10 +212,25 @@ class TestBuiltinOverrides(unittest.TestCase):
                          BASE_CONFIG["providers"]["plain-p"])
 
     def test_merged_config_builtin_without_override_raises(self):
+        # No override and no memory key: nothing to merge, the base
+        # config's $VAR is the right key source.
         with self.assertRaises(ValueError):
             self.store.merged_config(BASE_CONFIG, "base-p")
         with self.assertRaises(ValueError):
             self.store.merged_config(BASE_CONFIG, "no-such-provider")
+
+    def test_merged_config_builtin_memory_key_without_override(self):
+        # With a memory key but no override the merge IS needed: it
+        # redirects apiKey to the memory-key var, otherwise a child
+        # would read the built-in $VAR (unset) and fail at adapter
+        # init. No key value may appear in the merged config.
+        self.store.set_key("base-p", "test-key-abc123", BASE_CONFIG)
+        merged = self.store.merged_config(BASE_CONFIG, "base-p")
+        prov = merged["providers"]["base-p"]
+        self.assertEqual(prov["apiKey"], "$REVIEW4_CUSTOM_KEY_BASE_P")
+        self.assertEqual(prov["baseUrl"], "https://base.example/v1")
+        self.assertEqual(prov["models"][0]["maxTokens"], 100)
+        self.assertNotIn("test-key-abc123", json.dumps(merged))
 
     def test_override_persists_across_store_instances(self):
         self.store.set_override("base-p", BASE_CONFIG,
@@ -459,12 +474,24 @@ class TestEditEndpoint(unittest.TestCase):
         self.assertIsNone(call["env_extra"])
 
     def test_create_run_builtin_inline_key(self):
+        # A built-in with an inline (memory) key now gets a merged
+        # config: without it the child would read the built-in $VAR
+        # (unset here) and fail at adapter init. The merge redirects
+        # apiKey to the memory-key var; the key itself only travels
+        # in the child env, never in argv or the config file.
         with mock.patch.dict(os.environ, {"SUOXIE_API_KEY": ""}):
             status, data = self._create_run(
                 "suoxie", "gpt-6.1-terra", key="test-key-inline")
         self.assertEqual(status, 201, data)
         call = self.calls[0]
-        self.assertNotIn("--models-config", call["argv"])
+        self.assertIn("--models-config", call["argv"])
+        models_path = Path(call["argv"][call["argv"].index("--models-config") + 1])
+        text = models_path.read_text(encoding="utf-8")
+        self.assertNotIn("test-key-inline", text)
+        merged = json.loads(text)
+        self.assertEqual(merged["providers"]["suoxie"]["apiKey"],
+                         "$REVIEW4_CUSTOM_KEY_SUOXIE")
+        self.assertNotIn("test-key-inline", " ".join(call["argv"]))
         self.assertEqual(call["env_extra"],
                          {"REVIEW4_CUSTOM_KEY_SUOXIE": "test-key-inline"})
 

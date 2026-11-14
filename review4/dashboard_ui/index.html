@@ -165,6 +165,44 @@
       </div>
     </div>
     <div class="card">
+      <h2>Benchmark（cal.com 评估）</h2>
+      <div class="row" style="margin-bottom:10px">
+        <label>模型<br><select id="bench-model-select" style="width:340px"></select></label>
+        <label><input type="checkbox" id="bench-skip-judged" checked> 全部运行时跳过已判分</label>
+        <button id="btn-bench-run-all">全部运行</button>
+        <span id="bench-status" class="muted"></span>
+      </div>
+      <div id="bench-custom-fields" hidden style="margin-bottom:10px">
+        <div class="row">
+          <label>base_url<br><input id="bench-base-url" type="text" placeholder="https://…" style="width:340px"></label>
+          <label>模型名<br><input id="bench-custom-model" type="text" placeholder="如 gpt-4o" style="width:200px"></label>
+          <label>接口类型<br><select id="bench-custom-api"><option value="openai-completions">completions</option><option value="openai-responses">responses</option></select></label>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <label>key<br><input id="bench-custom-key" type="password" placeholder="只存内存，不写盘" style="width:340px" autocomplete="off"></label>
+          <label>或环境变量名<br><input id="bench-custom-key-env" type="text" placeholder="如 MY_MODEL_API_KEY（可选）" style="width:200px"></label>
+        </div>
+        <p class="muted">key 与环境变量名二选一：填 key 则只保存在 serve 内存里，服务重启后要重填；填环境变量名则启动时从 serve 的环境里读。两者都不填会报错。</p>
+      </div>
+      <div id="bench-key-fields" hidden style="margin-bottom:10px">
+        <div class="row">
+          <label>key（该模型目前未设置）<br><input id="bench-key" type="password" placeholder="只存内存，不写盘" style="width:340px" autocomplete="off"></label>
+          <label>或环境变量名<br><input id="bench-key-env" type="text" placeholder="如 MY_MODEL_API_KEY（可选）" style="width:200px"></label>
+        </div>
+        <p class="muted">这个模型的 key 尚未设置：重新输入 key，或填一个 serve 环境里已有的变量名。</p>
+      </div>
+      <p id="bench-summary" class="muted">加载中…</p>
+      <table>
+        <thead><tr><th>PR</th><th>GT 问题</th><th>状态</th><th>评审耗时</th><th>风险</th><th>判分</th><th>模型</th><th></th></tr></thead>
+        <tbody id="bench-rows"><tr><td colspan="8" class="muted">加载中…</td></tr></tbody>
+      </table>
+      <div id="bench-error" class="error" hidden style="margin-top:10px"></div>
+      <div id="bench-log" hidden style="margin-top:12px">
+        <h3 style="margin:0 0 8px">bench.log · cal.com #<span id="bench-log-pr"></span> <button class="secondary" id="btn-bench-log-close">关闭</button></h3>
+        <pre id="bench-log-body"></pre>
+      </div>
+    </div>
+    <div class="card">
       <h2>运行列表</h2>
       <table>
         <thead><tr><th>运行</th><th>MR</th><th>状态</th><th>结论</th><th>当前阶段</th><th>耗时</th><th>开始时间</th></tr></thead>
@@ -267,6 +305,7 @@ async function loadList() {
       tr.addEventListener("click", () => openDetail(tr.dataset.run));
     });
   } catch (e) { showError("加载运行列表失败：" + e.message); }
+  loadBench();  // same 3s poll as the run list; bench has its own errors
 }
 
 // ---- detail ----
@@ -539,9 +578,6 @@ async function loadModels() {
     modelDefaults = data.defaults || {};
     modelOptions = [];
     modelProviders = {};
-    const sel = $("create-model-select");
-    sel.innerHTML = "";
-    const groups = { "内置": [], "自定义": [] };
     for (const p of (data.providers || [])) {
       modelProviders[p.provider] = p;
       for (const m of (p.models || [])) {
@@ -549,35 +585,46 @@ async function loadModels() {
                       key_source: p.key_source, key_env_var: p.key_env_var };
         opt.index = modelOptions.length;
         modelOptions.push(opt);
-        groups[p.custom ? "自定义" : "内置"].push(opt);
       }
     }
-    for (const [label, opts] of Object.entries(groups)) {
-      if (!opts.length) continue;
-      const g = document.createElement("optgroup");
-      g.label = label;
-      for (const opt of opts) {
-        const o = document.createElement("option");
-        o.value = String(opt.index);
-        o.textContent = opt.provider + " / " + opt.model +
-          (opt.key_source === "none" ? "（key 未设置）" : "");
-        g.appendChild(o);
-      }
-      sel.appendChild(g);
-    }
-    const customOpt = document.createElement("option");
-    customOpt.value = "custom";
-    customOpt.textContent = "＋ 自定义模型…";
-    sel.appendChild(customOpt);
-    // Default: suoxie / gpt-6.1-terra when present, else the first entry.
-    const di = modelOptions.findIndex((o) =>
-      o.provider === modelDefaults.provider && o.model === modelDefaults.model);
-    sel.value = di >= 0 ? String(di) : (modelOptions.length ? "0" : "custom");
+    fillModelSelect($("create-model-select"));
+    fillModelSelect($("bench-model-select"));
     renderModelTable(data.providers || []);
     syncModelSelect();
+    syncBenchModelSelect();
   } catch (e) {
     $("model-rows").innerHTML = `<tr><td colspan="6" class="muted">模型列表加载失败：${esc(e.message)}</td></tr>`;
   }
+}
+// Fill one model <select> (create form and benchmark share the same
+// options: built-in / custom optgroups + "＋ 自定义模型…"). The
+// option values are indexes into modelOptions, so both selects
+// resolve through the same selectedModel()/benchSelectedModel().
+function fillModelSelect(sel) {
+  sel.innerHTML = "";
+  const groups = { "内置": [], "自定义": [] };
+  for (const opt of modelOptions) groups[opt.custom ? "自定义" : "内置"].push(opt);
+  for (const [label, opts] of Object.entries(groups)) {
+    if (!opts.length) continue;
+    const g = document.createElement("optgroup");
+    g.label = label;
+    for (const opt of opts) {
+      const o = document.createElement("option");
+      o.value = String(opt.index);
+      o.textContent = opt.provider + " / " + opt.model +
+        (opt.key_source === "none" ? "（key 未设置）" : "");
+      g.appendChild(o);
+    }
+    sel.appendChild(g);
+  }
+  const customOpt = document.createElement("option");
+  customOpt.value = "custom";
+  customOpt.textContent = "＋ 自定义模型…";
+  sel.appendChild(customOpt);
+  // Default: suoxie / gpt-6.1-terra when present, else the first entry.
+  const di = modelOptions.findIndex((o) =>
+    o.provider === modelDefaults.provider && o.model === modelDefaults.model);
+  sel.value = di >= 0 ? String(di) : (modelOptions.length ? "0" : "custom");
 }
 function renderModelTable(providers) {
   const rows = providers.map((p) => {
@@ -772,6 +819,172 @@ $("create-model-select").addEventListener("change", syncModelSelect);
 $("btn-create").addEventListener("click", submitCreate);
 loadConfig();
 loadModels();
+
+// ---- benchmark (cal.com) ----
+const BENCH_STATUS_LABEL = { running: "进行中", judged: "已判分", reviewed: "已评审", failed: "失败", not_started: "未跑" };
+const BENCH_STATUS_CLASS = { running: "b-running", judged: "b-done", reviewed: "b-waiting", failed: "b-failed", not_started: "b-pending" };
+function fmtSeconds(s) {
+  if (s == null || isNaN(s)) return "—";
+  if (s < 60) return Number(s).toFixed(1) + " 秒";
+  return Math.floor(s / 60) + " 分 " + Math.round(s % 60) + " 秒";
+}
+function fmtScore(j) {
+  if (!j) return "—";
+  const prf = (j.precision == null || j.recall == null || j.f1 == null) ? ""
+    : `（P ${Number(j.precision).toFixed(2)} · R ${Number(j.recall).toFixed(2)} · F1 ${Number(j.f1).toFixed(2)}）`;
+  return `TP ${j.tp ?? "—"} · FP ${j.fp ?? "—"} · FN ${j.fn ?? "—"} ${prf}`;
+}
+function benchSelectedModel() {
+  const v = $("bench-model-select").value;
+  if (v === "custom") return null;
+  return modelOptions[Number(v)] || null;
+}
+function syncBenchModelSelect() {
+  const opt = benchSelectedModel();
+  $("bench-custom-fields").hidden = $("bench-model-select").value !== "custom";
+  $("bench-key-fields").hidden = !(opt && opt.key_source === "none");
+}
+async function loadBench() {
+  try {
+    const data = await api("/api/bench");
+    const s = data.summary || {};
+    $("bench-summary").innerHTML =
+      `已判分 <strong>${esc(s.judged_count ?? "—")}/${esc(s.total_prs ?? 16)}</strong>` +
+      ` · 总 TP ${esc(s.tp ?? "—")} · FP ${esc(s.fp ?? "—")} · FN ${esc(s.fn ?? "—")}` +
+      (s.precision == null ? " · 总 P/R/F1 —"
+        : ` · 总 P ${Number(s.precision).toFixed(2)} · R ${Number(s.recall).toFixed(2)} · F1 ${Number(s.f1).toFixed(2)}`);
+    const job = data.job;
+    const rows = (data.prs || []).map((row) => {
+      const status = row.status || "not_started";
+      const label = BENCH_STATUS_LABEL[status] || status;
+      const cls = BENCH_STATUS_CLASS[status] || "b-pending";
+      const time = status === "running"
+        ? `${esc(row.stage || "")} · 已用 ${esc(fmtSeconds(row.elapsed_s))}`
+        : esc(fmtSeconds(row.review_s));
+      const risk = row.risk != null
+        ? `<strong style="color:#991b1b">${esc(row.risk)} 风险</strong> · ${esc(row.verdicts ?? "—")} 条结论`
+        : "—";
+      const model = row.provider ? esc(row.provider + " / " + (row.model || "")) : "—";
+      const err = row.error ? `<br><span class="muted">${esc(row.error)}</span>` : "";
+      const busy = !!job;
+      const action = status === "failed"
+        ? `<button class="secondary" data-bench-retry="${row.pr}" ${busy ? "disabled" : ""}>重试</button>`
+        : `<button class="secondary" data-bench-run="${row.pr}" ${busy ? "disabled" : ""}>运行</button>`;
+      return `<tr><td><a href="${esc(row.pr_url || "")}" target="_blank" rel="noopener">#${row.pr}</a></td>` +
+        `<td>${esc(row.gt_count ?? "—")}</td>` +
+        `<td><span class="badge ${cls}">${esc(label)}</span>${err}</td>` +
+        `<td>${time}</td><td>${risk}</td><td>${esc(fmtScore(row.judged))}</td>` +
+        `<td class="mono">${model}</td>` +
+        `<td>${action} <button class="secondary" data-bench-log="${row.pr}">日志</button></td></tr>`;
+    }).join("");
+    $("bench-rows").innerHTML = rows || `<tr><td colspan="8" class="muted">暂无 benchmark 数据。</td></tr>`;
+    $("bench-rows").querySelectorAll("[data-bench-run]").forEach((b) =>
+      b.addEventListener("click", () => runBenchPr(Number(b.dataset.benchRun), false)));
+    $("bench-rows").querySelectorAll("[data-bench-retry]").forEach((b) =>
+      b.addEventListener("click", () => runBenchPr(Number(b.dataset.benchRetry), true)));
+    $("bench-rows").querySelectorAll("[data-bench-log]").forEach((b) =>
+      b.addEventListener("click", () => showBenchLog(Number(b.dataset.benchLog))));
+    $("bench-status").textContent = job
+      ? (job.kind === "batch"
+        ? `全部运行中：当前 cal.com #${job.current_pr ?? "?"}，已完成 ${job.done.length}/16`
+        : `进行中：cal.com #${job.current_pr ?? "?"}`)
+      : "";
+  } catch (e) {
+    $("bench-rows").innerHTML = `<tr><td colspan="8" class="muted">Benchmark 加载失败：${esc(e.message)}</td></tr>`;
+  }
+}
+// Resolve the bench model the same way the create form does: picking
+// "＋ 自定义模型…" registers it first (key stays in serve memory),
+// otherwise the selected built-in/custom entry is used as-is.
+async function resolveBenchModel() {
+  const sel = $("bench-model-select").value;
+  if (sel === "custom") {
+    const added = await api("/api/models", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        base_url: $("bench-base-url").value.trim(),
+        model: $("bench-custom-model").value.trim(),
+        api: $("bench-custom-api").value,
+        key: $("bench-custom-key").value,
+        key_env_var: $("bench-custom-key-env").value.trim(),
+      }),
+    });
+    const provider = added.provider.provider;
+    const model = $("bench-custom-model").value.trim();
+    await loadModels();
+    $("bench-model-select").value = String(modelOptions.findIndex((o) =>
+      o.provider === provider && o.model === model));
+    syncBenchModelSelect();
+    return { provider, model };
+  }
+  const opt = benchSelectedModel();
+  if (!opt) throw new Error("请先选择模型");
+  return { provider: opt.provider, model: opt.model };
+}
+function benchKeyBody(body) {
+  // Existing provider whose key is not set: re-enter it here; the
+  // server stores it in memory for this run (same as the create form).
+  if (!$("bench-key-fields").hidden) {
+    body.key = $("bench-key").value;
+    body.key_env_var = $("bench-key-env").value.trim();
+  }
+  return body;
+}
+async function runBenchPr(n, retry) {
+  const err = $("bench-error");
+  err.hidden = true; err.textContent = "";
+  $("bench-status").textContent = "启动中…";
+  try {
+    const { provider, model } = await resolveBenchModel();
+    await api("/api/bench/" + n + "/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(benchKeyBody({ provider, model, retry })),
+    });
+    $("bench-status").textContent = "已启动 cal.com #" + n;
+    await loadBench();
+  } catch (e) {
+    err.hidden = false; err.textContent = e.message;
+    $("bench-status").textContent = "";
+  }
+}
+async function runBenchAll() {
+  const err = $("bench-error");
+  err.hidden = true; err.textContent = "";
+  $("bench-status").textContent = "启动中…";
+  try {
+    const { provider, model } = await resolveBenchModel();
+    await api("/api/bench/run-all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(benchKeyBody({
+        provider, model, skip_judged: $("bench-skip-judged").checked })),
+    });
+    $("bench-status").textContent = "已启动全部运行";
+    await loadBench();
+  } catch (e) {
+    err.hidden = false; err.textContent = e.message;
+    $("bench-status").textContent = "";
+  }
+}
+async function showBenchLog(n) {
+  const panel = $("bench-log");
+  $("bench-log-pr").textContent = String(n);
+  $("bench-log-body").textContent = "加载中…";
+  panel.hidden = false;
+  try {
+    const data = await api("/api/bench/" + n + "/log?lines=200");
+    const lines = data.lines || [];
+    $("bench-log-body").textContent = lines.length ? lines.join("\n") : "暂无 bench.log。";
+  } catch (e) {
+    $("bench-log-body").textContent = "暂无 bench.log（" + e.message + "）。";
+  }
+  panel.scrollIntoView();
+}
+$("bench-model-select").addEventListener("change", syncBenchModelSelect);
+$("btn-bench-run-all").addEventListener("click", runBenchAll);
+$("btn-bench-log-close").addEventListener("click", () => { $("bench-log").hidden = true; });
 
 // ---- navigation / polling ----
 function openDetail(runId) {

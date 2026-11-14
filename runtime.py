@@ -175,6 +175,31 @@ def run_process(cmd, *, timeout=60, registry=None, **kwargs):
         if registry: registry.discard(process)
 
 
+def spawn_logged(argv, cwd, log_path, env_extra=None, mode="wb"):
+    """Start a long-lived child whose stdout+stderr go to log_path.
+
+    Used by the dashboard to launch review children (and benchmark
+    drivers). ``env_extra`` is merged into the child environment only
+    — it is how a model's key reaches the child; the key never
+    appears in argv. ``mode`` is "wb" (truncate, new run) or "ab"
+    (append, e.g. the judge step after the review step in one
+    bench.log). Returns (proc, log_fh); the caller owns the watcher
+    and must close the file handle after the child exits.
+    """
+    log_fh = open(log_path, mode)
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
+    try:
+        proc = subprocess.Popen([str(x) for x in argv], cwd=str(cwd),
+                                stdout=log_fh, stderr=subprocess.STDOUT,
+                                env=env, close_fds=True)
+    except Exception:
+        log_fh.close()
+        raise
+    return proc, log_fh
+
+
 class RunState:
     def __init__(self, folder, run_id, resume=False):
         self.path = pathlib.Path(folder)/'state.json'

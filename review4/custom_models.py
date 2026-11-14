@@ -564,9 +564,16 @@ class CustomModelStore:
             return merged
         if provider_id not in builtin_providers(base_config):
             raise ValueError(f"未知的 provider：{provider_id!r}")
-        if not self.has_override(provider_id):
+        source, _var = self.key_source(provider_id, base_config)
+        if not self.has_override(provider_id) and source != "memory":
+            # No override and no memory key: the base config already
+            # points apiKey at the right env var, no merge needed.
+            # With a memory key the merge IS needed even without an
+            # override: it redirects apiKey to the memory-key var
+            # ($REVIEW4_CUSTOM_KEY_<id>), otherwise the child would
+            # read the built-in $VAR (unset) and fail at adapter init.
             raise ValueError(
-                f"该内置 provider 没有覆盖，无需合并配置：{provider_id!r}")
+                f"该内置 provider 没有覆盖且没有内存 key，无需合并配置：{provider_id!r}")
         source, var_name = self.key_source(provider_id, base_config)
         if source == "none" or not var_name:
             raise ValueError(
@@ -641,6 +648,61 @@ class CustomModelStore:
             "overridden_fields": fields,
             "defaults": _defaults_of(builtin),
         }
+
+
+def prepare_spawn(store: "CustomModelStore", provider: str, model: str,
+                  key=None, key_env_var=None, base_config=None):
+    """Validate a provider/model for a child process and resolve its key.
+
+    Shared by POST /api/runs and benchmark runs, so both launch paths
+    behave identically. Returns (merged_config_or_None, env_extra_or_None):
+    a merged models config is needed for custom providers and for
+    built-ins with an override or a memory key (the caller writes it
+    into the child's work dir and passes --models-config); env_extra
+    is {VAR: key} for a memory key and None when the key comes from
+    an env var the child inherits. Raises ValueError with a Chinese
+    message when the model is unknown for the provider or no usable
+    key exists. Unknown providers pass through as (None, None) — the
+    child fails later with a clear error, exactly as before.
+    """
+    try:
+        base = base_config if base_config is not None \
+            else load_base_config()
+    except RuntimeError:
+        base = {}
+    inline_key = key if isinstance(key, str) else None
+    inline_env = key_env_var if isinstance(key_env_var, str) else None
+    custom = store.get(provider)
+    if custom is not None:
+        if model not in custom["models"]:
+            raise ValueError(
+                f"自定义 provider {provider} 下没有模型 {model}，"
+                "请在模型管理里删除后重新添加")
+        if inline_key and inline_key.strip():
+            store.set_key(provider, inline_key)
+        elif inline_env and inline_env.strip():
+            store.set_key_env_var(provider, inline_env)
+        _env_var, env_extra, _source = store.resolve_key(provider)
+        return store.merged_config(base, provider), env_extra
+    if provider in builtin_providers(base):
+        models = [m.get("id") for m in
+                  (store.effective_provider(provider, base) or {}).get("models") or []
+                  if isinstance(m, dict)]
+        if model not in models:
+            raise ValueError(
+                f"内置 provider {provider} 下没有模型 {model}，"
+                "请检查模型名或在模型管理里编辑")
+        if inline_key and inline_key.strip():
+            store.set_key(provider, inline_key, base)
+        elif inline_env and inline_env.strip():
+            store.set_key_env_var(provider, inline_env, base)
+        _env_var, env_extra, _source = store.resolve_key(provider, base)
+        needs_merge = store.has_override(provider) or \
+            store.key_source(provider, base)[0] == "memory"
+        if needs_merge:
+            return store.merged_config(base, provider), env_extra
+        return None, env_extra
+    return None, None
 
 
 def public_builtin_info(provider_id: str, provider: dict) -> dict:
