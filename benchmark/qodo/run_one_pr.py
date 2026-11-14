@@ -84,15 +84,51 @@ def ensure_tools():
     return versions
 
 
-def cleanup_repo(work):
-    """Delete the extracted repo + tarball; keep review artifacts only."""
+def cleanup_temp(work):
+    """Delete only the throwaway build dirs; keep repo + tarball for reuse.
+
+    Re-running a PR used to re-download the 257MB base tarball because the
+    old cleanup deleted repo + tarball after every run (2026-11-14 user
+    decision: keep both). The tarball is validated before reuse
+    (``_tarball_ok``) and the repo is validated before reuse
+    (``_repo_fully_built``), so a stale partial can never slip through.
+    """
     import shutil
-    for name in ("repo", "base.tar.gz", "base.tar.gz.part", "extract"):
+    for name in ("base.tar.gz.part", "extract"):
         p = work / name
         if p.is_symlink() or p.is_file():
             p.unlink()
         elif p.is_dir():
             shutil.rmtree(p, ignore_errors=True)
+
+
+def _repo_fully_built(repo, base_sha, head_sha):
+    """True only if repo has exactly the base + head commits and a clean tree.
+
+    The old check (``.git`` exists + rev-parse works) was not enough: a run
+    killed between ``git apply`` and the head commit leaves a repo that
+    passes it but has no head commit, and the reuse branch would then read
+    HEAD~1/HEAD as base/head and review the wrong SHAs. The two commit
+    messages are written by the build step itself, so they are the check.
+    Untracked files are ignored (the node_modules symlink lives here).
+    """
+    if not (repo / ".git").exists():
+        return False
+    try:
+        msgs = subprocess.run(
+            ["git", "-C", str(repo), "log", "--format=%s", "-2"],
+            capture_output=True, text=True, timeout=60)
+        if msgs.returncode != 0:
+            return False
+        if msgs.stdout.splitlines() != [f"head {head_sha}", f"base {base_sha}"]:
+            return False
+        st = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain",
+             "--untracked-files=no"],
+            capture_output=True, text=True, timeout=60)
+        return st.returncode == 0 and st.stdout.strip() == ""
+    except Exception:
+        return False
 
 
 def run(cmd, cwd=None, timeout=600, check=True):
@@ -296,14 +332,11 @@ def main():
 
         # --- local temp repo from base tarball ---
         repo = work / "repo"
-        # A crashed run can leave a stale repo dir whose .git is present
-        # but unusable (seen 2026-11-13: .git exists yet `git rev-parse`
-        # fails "not a git repository"); never trust existence alone.
-        repo_ok = ((repo / ".git").exists()
-                   and subprocess.run(["git", "-C", str(repo), "rev-parse",
-                                       "--git-dir"],
-                                      capture_output=True).returncode == 0)
-        if not repo_ok:
+        # A crashed run can leave a half-built repo (e.g. killed between
+        # `git apply` and the head commit); never trust existence alone.
+        # The repo + tarball are kept after a run (2026-11-14), so re-runs
+        # reuse them instead of re-downloading the 257MB tarball.
+        if not _repo_fully_built(repo, pr["base_sha"], pr["head_sha"]):
             shutil.rmtree(repo, ignore_errors=True)
         if not (repo / ".git").exists():
             t0 = time.monotonic()
@@ -339,7 +372,7 @@ def main():
                 meta["stage"] = "git_apply_failed"
                 meta["error"] = (applied.stdout + applied.stderr)[-2000:]
                 save_meta()
-                cleanup_repo(work)
+                cleanup_temp(work)
                 log("git apply FAILED; stopping this PR")
                 return 1
             run(["git", "add", "-A"], cwd=repo, timeout=900)
@@ -421,14 +454,14 @@ def main():
         log(f"REVIEW DONE in {meta['review_s']}s: items={meta['report_items']} "
             f"risk={meta['risk_verdicts']}/{meta['verdicts']} "
             f"modules={meta['module_status']}")
-        cleanup_repo(work)
-        log("repo + tarball cleaned up (artifacts kept)")
+        cleanup_temp(work)
+        log("temp build dirs cleaned up (repo + tarball kept for re-runs)")
         return 0
     except Exception as e:  # noqa: BLE001 - record and move on
         meta["stage"] = meta.get("stage", "failed")
         meta["error"] = f"{type(e).__name__}: {str(e)[-2000:]}"
         save_meta()
-        cleanup_repo(work)
+        cleanup_temp(work)
         log(f"FAILED: {meta['error'][:300]}")
         return 1
 

@@ -379,6 +379,17 @@ todo，本节不做分批。
       （`{provider, model, key, key_env_var, skip_judged}`）、
       `GET /api/bench/<n>/log`。`serve.py` 的 `--qodo-dir` 可覆盖
       benchmark 数据目录（默认 `<repo>/benchmark/qodo`）。
+    - **包和仓库都留着（2026-11-14 用户决定）**：原来每次跑完
+      `cleanup_repo` 删掉 repo + base.tar.gz，重跑必重新下 257MB 的包。
+      现只清解压临时目录和 `.part` 文件，repo + tarball 留在
+      `runs/cal-<N>/` 里供重跑复用（16 个 PR 全留约 4GB 包 + 各一份
+      repo）。复用有校验：包走 `_tarball_ok`（截断包重下），仓库走新
+      的 `_repo_fully_built`——必须正好是 `base <base_sha>` +
+      `head <head_sha>` 两个提交且工作树干净（忽略未跟踪文件，node_modules
+      软链不算脏）。旧的复用检查（`.git` 存在 + rev-parse 通）不够：
+      在 `git apply` 和 head 提交之间被打断的半成品仓库也能通过，
+      复用分支读 HEAD~1/HEAD 会拿到错的 SHA 去评审。测试：新增 7 个
+      （`tests/test_review4_repo_reuse.py`）。
     - **日志能看到在哪一步（2026-11-14 用户要求）**：之前 PR meta 行之后
       到“repo built”之间完全静默，下载卡住时看不出在哪一步。现每段都
       打一行：`downloading diff…`、`downloading tarball…
