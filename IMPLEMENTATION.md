@@ -400,6 +400,12 @@ todo，本节不做分批。
       了一个被存档暴露出来的旧测试竞态：test_run_single_then_busy_409
       假定后台线程在两次 HTTP 请求间已 spawn，存档的磁盘 I/O 让它 4/5
       失败，改成等 spawn 出现再取 calls[0]。
+    - **存档去重（2026-11-14 同日）**：dashboard 跑一次会存档两次——
+      bench.py 存一次，拉起的子进程 run_one_pr.py main() 又存一次，
+      第二个存档里的 bench.log 还是空的（子进程启动时已把日志截断）。
+      现 bench 调子进程时传 `--no-archive`，子进程跳过自己的存档；
+      命令行直接跑时照常存档。测试：新增 2 个（--no-archive 开/关两
+      路）+ bench 端到端断言 review 子进程 argv 里有该 flag。
     - **包和仓库都留着（2026-11-14 用户决定）**：原来每次跑完
       `cleanup_repo` 删掉 repo + base.tar.gz，重跑必重新下 257MB 的包。
       现只清解压临时目录和 `.part` 文件，repo + tarball 留在

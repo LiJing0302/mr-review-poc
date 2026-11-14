@@ -411,7 +411,8 @@ class BenchRunner:
                        "step": "review"})
         models_arg = self._models_arg(work, merged)
         argv = [sys.executable, "benchmark/qodo/run_one_pr.py", str(n),
-                "--provider", job["provider"], "--model", job["model"]] \
+                "--provider", job["provider"], "--model", job["model"],
+                "--no-archive"] \
             + models_arg
         if retry and (work / "report.json").is_file():
             argv.append("--retry-reviewer")

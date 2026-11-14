@@ -6,10 +6,12 @@ run, report/review/judge.json replaced as the new run reached those
 stages). The fix archives the previous run's result files into
 history/<timestamp>/ before a re-run starts.
 """
+import importlib.util
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -63,6 +65,47 @@ class ArchivePreviousRunTests(unittest.TestCase):
         self.assertIsNotNone(second)
         self.assertNotEqual(first, second)
         self.assertTrue(second.name.startswith(first.name + "-"))
+
+
+class NoArchiveFlagTests(unittest.TestCase):
+    """The dashboard archives in bench.py before spawning run_one_pr.py,
+    so the child must skip its own archive (--no-archive); otherwise one
+    dashboard run creates two history dirs, the second catching bench.log
+    after the spawn truncated it to empty (2026-11-14, Mac cal-1)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.work = self.root / "runs" / "cal-1"
+        self.work.mkdir(parents=True)
+        (self.work / "meta.json").write_text("{}", encoding="utf-8")
+        (self.work / "bench.log").write_text("old log", encoding="utf-8")
+
+    def _run_main(self, extra_args):
+        spec = importlib.util.spec_from_file_location(
+            "run_one_pr", Path(__file__).resolve().parents[1]
+            / "benchmark" / "qodo" / "run_one_pr.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        argv = ["run_one_pr.py", "1"] + extra_args
+        with (mock.patch.object(mod, "QODO", self.root),
+              mock.patch.object(sys, "argv", argv)):
+            # No ts_subset.json here: main() fails after the archive
+            # step and returns 1; that is enough to observe archiving.
+            return mod.main()
+
+    def test_cli_archives_by_default(self):
+        self.assertEqual(self._run_main([]), 1)
+        histories = list((self.work / "history").iterdir())
+        self.assertEqual(len(histories), 1)
+        self.assertEqual(
+            (histories[0] / "bench.log").read_text(encoding="utf-8"),
+            "old log")
+
+    def test_no_archive_flag_skips(self):
+        self.assertEqual(self._run_main(["--no-archive"]), 1)
+        self.assertFalse((self.work / "history").exists())
 
 
 if __name__ == "__main__":

@@ -309,6 +309,7 @@ def main():
     n = int(argv[0])
     provider, model, models_config = _default_models()
     retry_reviewer = False
+    no_archive = False
     i = 1
     while i < len(argv):
         a = argv[i]
@@ -320,16 +321,23 @@ def main():
             models_config = argv[i + 1]; i += 2
         elif a == "--retry-reviewer":
             retry_reviewer = True; i += 1
+        elif a == "--no-archive":
+            # The dashboard already archived before spawning us; archiving
+            # again would create a duplicate history dir (and catch
+            # bench.log after the spawn truncated it to empty).
+            no_archive = True; i += 1
         else:
             raise SystemExit(f"unknown arg {a!r}")
     work = QODO / "runs" / f"cal-{n}"
     work.mkdir(parents=True, exist_ok=True)
     # Archive the previous run's results before this run overwrites them
     # (bench.log is truncated on spawn, meta.json on every run). Covers
-    # the CLI/batch path; the dashboard path archives in bench.py too.
+    # the CLI/batch path; the dashboard path archives in bench.py and
+    # passes --no-archive.
     sys.path.insert(0, str(IMPL))
     import runtime
-    runtime.archive_previous_run(work)
+    if not no_archive:
+        runtime.archive_previous_run(work)
     meta_path = work / "meta.json"
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {"pr": n}
     t_all = time.monotonic()

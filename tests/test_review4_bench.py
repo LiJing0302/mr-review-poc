@@ -311,6 +311,9 @@ class TestBenchRunner(unittest.TestCase):
         # Originals stay in place until the new run overwrites them.
         self.assertTrue((work / "meta.json").is_file())
         self.assertTrue((work / "bench.log").is_file())
+        # The dashboard already archived; the spawned driver must not
+        # archive again (one run = one history dir).
+        self.assertIn("--no-archive", self.calls[0]["argv"])
 
     def test_start_single_retry_without_report_is_full_run(self):
         self.runner.start_single(3, "suoxie", "gpt-6.1-terra", retry=True)
