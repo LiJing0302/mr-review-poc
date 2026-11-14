@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -37,6 +38,17 @@ IMPL = Path(__file__).resolve().parents[2]
 QODO = IMPL / "benchmark" / "qodo"
 TOOLS = QODO / "tools"
 GH_API = "/home/hatch/workspace/custom-connectors/custom.github/bin/gh_api.py"
+# Shared bare repo (blobless clone) of cal.com: every PR's worktree is
+# built from it, so a new PR only fetches the blobs that differ from
+# the trees already seeded, instead of a fresh 257MB tarball per PR.
+CAL_REPO_URL = "https://github.com/agentic-review-benchmarks/cal.com.git"
+
+
+def _shared_paths():
+    """(dir, repo) for the shared bare clone, derived from QODO so
+    tests can redirect it by patching the module's QODO."""
+    shared_dir = QODO / "shared"
+    return shared_dir, shared_dir / "cal.com.git"
 
 
 def _default_models():
@@ -103,13 +115,13 @@ def cleanup_temp(work):
 
 
 def _repo_fully_built(repo, base_sha, head_sha):
-    """True only if repo has exactly the base + head commits and a clean tree.
+    """True only if repo is a complete build for this PR and clean.
 
-    The old check (``.git`` exists + rev-parse works) was not enough: a run
-    killed between ``git apply`` and the head commit leaves a repo that
-    passes it but has no head commit, and the reuse branch would then read
-    HEAD~1/HEAD as base/head and review the wrong SHAs. The two commit
-    messages are written by the build step itself, so they are the check.
+    Two shapes are accepted: the legacy tarball build (exactly two
+    synthetic commits, "base <base>" then "head <head>") and the shared
+    worktree build (HEAD is "head <head>" on top of the REAL base
+    commit). A run killed between ``git apply`` and the head commit
+    fails both shapes, so the reuse branch never reads the wrong SHAs.
     Untracked files are ignored (the node_modules symlink lives here).
     """
     if not (repo / ".git").exists():
@@ -120,7 +132,16 @@ def _repo_fully_built(repo, base_sha, head_sha):
             capture_output=True, text=True, timeout=60)
         if msgs.returncode != 0:
             return False
-        if msgs.stdout.splitlines() != [f"head {head_sha}", f"base {base_sha}"]:
+        lines = msgs.stdout.splitlines()
+        if lines == [f"head {head_sha}", f"base {base_sha}"]:
+            pass  # legacy tarball build
+        elif lines and lines[0] == f"head {head_sha}":
+            parent = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD~1"],
+                capture_output=True, text=True, timeout=60)
+            if parent.returncode != 0 or parent.stdout.strip() != base_sha:
+                return False
+        else:
             return False
         st = subprocess.run(
             ["git", "-C", str(repo), "status", "--porcelain",
@@ -129,6 +150,203 @@ def _repo_fully_built(repo, base_sha, head_sha):
         return st.returncode == 0 and st.stdout.strip() == ""
     except Exception:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Shared repo (one bare blobless clone for all PRs)
+# ---------------------------------------------------------------------------
+
+def _git_origin_candidates():
+    """Remote URLs for the shared clone: through the configured mirror
+    (gh-proxy style prefix) when one is set, direct to GitHub otherwise.
+    The mirror is tried first; a failure falls through to the next."""
+    mirror = os.environ.get("REVIEW4_TARBALL_MIRROR",
+                            "https://mirror.ghproxy.com").strip()
+    urls = []
+    if mirror:
+        urls.append(mirror.rstrip("/") + "/" + CAL_REPO_URL)
+    urls.append(CAL_REPO_URL)
+    return urls
+
+
+def _shared_has_commit(shared, sha):
+    try:
+        p = subprocess.run(
+            ["git", "-C", str(shared), "cat-file", "-e", f"{sha}^{{commit}}"],
+            capture_output=True, timeout=60)
+        return p.returncode == 0
+    except Exception:
+        return False
+
+
+def _find_seed_tarball():
+    """A complete base tarball from any earlier PR run, newest first,
+    with that PR's base SHA (from its pr.json). The tarball is a git
+    archive of its base commit, so its tree IS that commit's tree."""
+    cands = sorted((QODO / "runs").glob("cal-*/base.tar.gz"),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in cands:
+        if not _tarball_ok(p):
+            continue
+        base_sha = None
+        try:
+            base_sha = json.loads((p.parent / "pr.json").read_text())["base_sha"]
+        except Exception:
+            pass
+        return p, base_sha
+    return None, None
+
+
+def _seed_shared_from_tarball(shared, tarball, base_sha):
+    """Push one downloaded tarball's blobs into the shared repo.
+
+    Extract, commit the tree, push it to the shared bare repo: after
+    this, every blob of that base tree is available locally, so the
+    next worktree checkout only fetches the blobs that differ.
+    Best effort: any failure just logs; correctness never depends on
+    the seed (the checkout fetches what it needs from the origin).
+    Returns True when the seeded tree equals the real base tree.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="seed-"))
+    try:
+        with tarfile.open(tarball) as tf:
+            tf.extractall(tmp, filter="data")
+        # Codeload tarballs wrap everything in one top dir
+        # (cal.com-<sha>/); a plain git archive does not.
+        entries = list(tmp.iterdir())
+        inner = entries[0] if len(entries) == 1 and entries[0].is_dir() else tmp
+        run(["git", "init", "-q"], cwd=inner)
+        run(["git", "add", "-A"], cwd=inner, timeout=900)
+        run(["git", "-c", "user.email=pilot@example.com",
+             "-c", "user.name=pilot", "commit", "-qm",
+             f"seed {base_sha or tarball.parent.name}"], cwd=inner)
+        branch = f"seed-{(base_sha or 'unknown')[:12]}"
+        run(["git", "push", "-q", str(shared), f"HEAD:refs/heads/{branch}"],
+            cwd=inner, timeout=900)
+        if not base_sha:
+            return False
+        tree_seed = run(["git", "rev-parse", "HEAD^{tree}"],
+                        cwd=inner).stdout.strip()
+        tree_real = run(["git", "-C", str(shared), "rev-parse",
+                         f"{base_sha}^{{tree}}"]).stdout.strip()
+        return tree_seed == tree_real
+    except Exception as e:  # noqa: BLE001 - seed is best effort
+        log(f"seed shared repo from tarball failed: {str(e)[:200]}")
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _seed_shared(shared):
+    """Seed the shared repo from any already-downloaded tarball."""
+    tarball, base_sha = _find_seed_tarball()
+    if tarball is None:
+        return False
+    log(f"seeding shared repo from {tarball.parent.name}/base.tar.gz…")
+    ok = _seed_shared_from_tarball(shared, tarball, base_sha)
+    log(f"shared repo seed {'matches base tree' if ok else 'done (tree differs, still useful)'}")
+    return ok
+
+
+def _ensure_shared_repo():
+    """Create (once) the shared bare blobless clone of cal.com.
+
+    Returns the path, or None when cloning failed (caller falls back
+    to the tarball path). A bare blobless clone holds every commit +
+    tree (~33MB) but no file blobs; blobs arrive on demand when a
+    worktree checks out a base. Right after cloning, seed it from any
+    already-downloaded tarball so the first new PR only fetches the
+    delta instead of a whole tree.
+    """
+    shared_dir, shared_repo = _shared_paths()
+    if (shared_repo / "HEAD").exists():
+        try:
+            p = subprocess.run(["git", "-C", str(shared_repo), "rev-parse",
+                                "--git-dir"], capture_output=True, timeout=60)
+            if p.returncode == 0:
+                return shared_repo
+        except Exception:
+            pass
+        log("shared repo looks corrupt, rebuilding it")
+        shutil.rmtree(shared_repo, ignore_errors=True)
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    for url in _git_origin_candidates():
+        try:
+            run(["git", "clone", "--bare", "--filter=blob:none",
+                 url, str(shared_repo)], timeout=900)
+            log(f"shared repo cloned from {url.split('/')[2]}")
+            _seed_shared(shared_repo)
+            return shared_repo
+        except Exception as e:  # noqa: BLE001 - try the next candidate
+            log(f"shared repo clone failed from {url.split('/')[2]}: {str(e)[:200]}")
+            shutil.rmtree(shared_repo, ignore_errors=True)
+    return None
+
+
+def _remove_worktree(shared, repo):
+    """Remove a linked worktree (or a plain dir) without leaving stale
+    metadata in the shared repo."""
+    if (repo / ".git").is_file() and shared is not None:
+        run(["git", "-C", str(shared), "worktree", "remove", "--force",
+             str(repo)], timeout=120, check=False)
+    shutil.rmtree(repo, ignore_errors=True)
+
+
+def _build_repo_from_shared(shared, repo, base_sha, head_sha, diff_path):
+    """Check out the real base commit as a linked worktree, apply the
+    diff, commit as head. Returns (local_base, local_head). Raises on
+    failure (caller falls back to the tarball path). The checkout
+    lazily fetches blobs that differ from the seeded tree."""
+    run(["git", "-C", str(shared), "worktree", "add", "--detach",
+         str(repo), base_sha], timeout=900)
+    applied = run(["git", "apply", str(diff_path)], cwd=repo, check=False)
+    if applied.returncode != 0:
+        raise RuntimeError("git apply failed: "
+                           + (applied.stdout + applied.stderr)[-2000:])
+    run(["git", "add", "-A"], cwd=repo, timeout=900)
+    run(["git", "-c", "user.email=pilot@example.com",
+         "-c", "user.name=pilot", "commit", "-qm", f"head {head_sha}"],
+        cwd=repo)
+    local_base = run(["git", "rev-parse", "HEAD~1"], cwd=repo).stdout.strip()
+    local_head = run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+    if local_base != base_sha:
+        raise RuntimeError(f"worktree HEAD~1 {local_base[:12]} != base {base_sha[:12]}")
+    return local_base, local_head
+
+
+def _try_shared_build(shared, repo, base_sha, head_sha, diff_path):
+    """Build the PR repo as a linked worktree of the shared clone.
+    Returns (local_base, local_head), or None when the shared path
+    can't do it (caller falls back to the tarball build). Never raises."""
+    if shared is None:
+        return None
+    if not _shared_has_commit(shared, base_sha):
+        try:
+            run(["git", "-C", str(shared), "fetch", "--filter=blob:none",
+                 "origin"], timeout=600)
+        except Exception as e:  # noqa: BLE001 - fall back below
+            log(f"shared repo fetch failed: {str(e)[:200]}")
+        if not _shared_has_commit(shared, base_sha):
+            log(f"base {base_sha[:12]} not in shared repo; falling back to tarball")
+            return None
+    try:
+        return _build_repo_from_shared(shared, repo, base_sha, head_sha, diff_path)
+    except Exception as e:  # noqa: BLE001 - fall back to tarball
+        log(f"shared worktree build failed: {str(e)[:300]}; falling back to tarball")
+        _remove_worktree(shared, repo)
+        return None
+
+
+def _push_built_to_shared(shared, repo, base_sha):
+    """Best-effort: after a tarball build, push its objects into the
+    shared repo so the next PR's checkout only fetches the delta."""
+    if shared is None:
+        return
+    try:
+        run(["git", "-C", str(repo), "push", "-q", str(shared),
+             f"HEAD:refs/heads/seed-{base_sha[:12]}"], timeout=900)
+    except Exception as e:  # noqa: BLE001 - seed is best effort
+        log(f"seed shared repo from built repo failed: {str(e)[:200]}")
 
 
 def run(cmd, cwd=None, timeout=600, check=True):
@@ -382,57 +600,75 @@ def main():
         assert diff_path.read_text(errors="replace").startswith("diff --git"), "bad diff download"
         meta["diff_lines"] = sum(1 for _ in open(diff_path))
 
-        # --- local temp repo from base tarball ---
+        # --- local repo: shared worktree first, tarball as fallback ---
+        # A new PR used to need its own 257MB base tarball even though
+        # neighbouring cal.com bases share ~all files. Now all PRs build
+        # a linked worktree off one shared bare blobless clone, seeded
+        # from any already-downloaded tarball; only the blobs that differ
+        # from the seeded tree are fetched. The tarball path stays as
+        # fallback (and its built repo then seeds the shared clone).
         repo = work / "repo"
         # A crashed run can leave a half-built repo (e.g. killed between
         # `git apply` and the head commit); never trust existence alone.
         # The repo + tarball are kept after a run (2026-11-14), so re-runs
         # reuse them instead of re-downloading the 257MB tarball.
         if not _repo_fully_built(repo, pr["base_sha"], pr["head_sha"]):
-            shutil.rmtree(repo, ignore_errors=True)
+            if (repo / ".git").is_file():
+                _remove_worktree(_shared_paths()[1], repo)
+            else:
+                shutil.rmtree(repo, ignore_errors=True)
         if not (repo / ".git").exists():
             t0 = time.monotonic()
-            tarball = work / "base.tar.gz"
-            if tarball.exists() and not _tarball_ok(tarball):
-                # Stale partial from an interrupted earlier run: never
-                # trust existence alone (same class of bug as the repo
-                # guard above). Drop it and re-download.
-                log("tarball incomplete/corrupt, re-downloading")
-                tarball.unlink()
-            if not tarball.exists():
-                _download_tarball(_tarball_urls(pr["base_sha"]), tarball)
-            meta["tarball_bytes"] = tarball.stat().st_size
-            log("extracting tarball…")
-            extract_dir = work / "extract"
-            extract_dir.mkdir(exist_ok=True)
-            with tarfile.open(tarball) as tf:
-                tf.extractall(extract_dir, filter="data")
-            inner = next(extract_dir.iterdir())
-            inner.rename(repo)
-            extract_dir.rmdir()
-            log("building repo (git init/add/commit, git apply)…")
-            run(["git", "init", "-q"], cwd=repo)
-            run(["git", "config", "user.email", "pilot@example.com"], cwd=repo)
-            run(["git", "config", "user.name", "pilot"], cwd=repo)
-            run(["git", "add", "-A"], cwd=repo, timeout=900)
-            run(["git", "commit", "-qm", f"base {pr['base_sha']}"], cwd=repo)
-            base_local = run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
-            applied = run(["git", "apply", str(diff_path)], cwd=repo, check=False)
-            if applied.returncode != 0:
-                meta["stage"] = "git_apply_failed"
-                meta["error"] = (applied.stdout + applied.stderr)[-2000:]
-                save_meta()
-                cleanup_temp(work)
-                log("git apply FAILED; stopping this PR")
-                return 1
-            run(["git", "add", "-A"], cwd=repo, timeout=900)
-            run(["git", "commit", "-qm", f"head {pr['head_sha']}"], cwd=repo)
-            head_local = run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
-            meta["local_base_sha"] = base_local
-            meta["local_head_sha"] = head_local
+            shared = _ensure_shared_repo()
+            built = _try_shared_build(shared, repo, pr["base_sha"],
+                                      pr["head_sha"], diff_path)
+            if built is not None:
+                local_base, local_head = built
+                log("repo built from shared clone (no tarball download)")
+            else:
+                tarball = work / "base.tar.gz"
+                if tarball.exists() and not _tarball_ok(tarball):
+                    # Stale partial from an interrupted earlier run: never
+                    # trust existence alone (same class of bug as the repo
+                    # guard above). Drop it and re-download.
+                    log("tarball incomplete/corrupt, re-downloading")
+                    tarball.unlink()
+                if not tarball.exists():
+                    _download_tarball(_tarball_urls(pr["base_sha"]), tarball)
+                meta["tarball_bytes"] = tarball.stat().st_size
+                log("extracting tarball…")
+                extract_dir = work / "extract"
+                extract_dir.mkdir(exist_ok=True)
+                with tarfile.open(tarball) as tf:
+                    tf.extractall(extract_dir, filter="data")
+                inner = next(extract_dir.iterdir())
+                inner.rename(repo)
+                extract_dir.rmdir()
+                log("building repo (git init/add/commit, git apply)…")
+                run(["git", "init", "-q"], cwd=repo)
+                run(["git", "config", "user.email", "pilot@example.com"], cwd=repo)
+                run(["git", "config", "user.name", "pilot"], cwd=repo)
+                run(["git", "add", "-A"], cwd=repo, timeout=900)
+                run(["git", "commit", "-qm", f"base {pr['base_sha']}"], cwd=repo)
+                base_local = run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+                applied = run(["git", "apply", str(diff_path)], cwd=repo, check=False)
+                if applied.returncode != 0:
+                    meta["stage"] = "git_apply_failed"
+                    meta["error"] = (applied.stdout + applied.stderr)[-2000:]
+                    save_meta()
+                    cleanup_temp(work)
+                    log("git apply FAILED; stopping this PR")
+                    return 1
+                run(["git", "add", "-A"], cwd=repo, timeout=900)
+                run(["git", "commit", "-qm", f"head {pr['head_sha']}"], cwd=repo)
+                head_local = run(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+                local_base, local_head = base_local, head_local
+                _push_built_to_shared(shared, repo, pr["base_sha"])
+            meta["local_base_sha"] = local_base
+            meta["local_head_sha"] = local_head
             meta["repo_build_s"] = round(time.monotonic() - t0, 1)
             log(f"repo built in {meta['repo_build_s']}s "
-                f"local base={base_local[:12]} head={head_local[:12]}")
+                f"local base={local_base[:12]} head={local_head[:12]}")
         else:
             meta["local_base_sha"] = run(
                 ["git", "rev-parse", "HEAD~1"], cwd=repo).stdout.strip()

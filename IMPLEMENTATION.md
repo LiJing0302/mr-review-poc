@@ -406,6 +406,23 @@ todo，本节不做分批。
       现 bench 调子进程时传 `--no-archive`，子进程跳过自己的存档；
       命令行直接跑时照常存档。测试：新增 2 个（--no-archive 开/关两
       路）+ bench 端到端断言 review 子进程 argv 里有该 flag。
+    - **共用仓库（2026-11-14 用户决定）**：新 PR 不再各下 257MB 包。
+      `benchmark/qodo/shared/cal.com.git` 是共用裸仓库（blobless
+      clone，只有提交+目录结构约 33MB），origin 走镜像的 git 地址
+      （`REVIEW4_TARBALL_MIRROR` 前缀 + github 地址，设空则直连；
+      ls-remote 已验证 gh-proxy.com 支持 git 协议）。每个 PR 从它建
+      linked worktree、apply diff、提交 head。建库后用已有的 tarball
+      做种子（解开提交、push 进共用仓库，种子树等于真实 base 树时才
+      算完全命中），之后的新 PR 只取与种子不同的文件内容。复用校验
+      兼容两种形态：旧 tarball  build（恰好 base+head 两个提交）与
+      共用 worktree（HEAD 是 head 提交、它爹是真实 base）。任一步
+      失败都回落到 tarball 流程；tarball 建完后也把对象 push 进共用
+      仓库，惠及下一个 PR。测试：新增 14 个（本地小仓库 + file://，
+      不走网络：origin 候选、两种复用形态、blobless 确无 blob、
+      端到端共用构建、种子前后 blob 有无、缺 base 回落、删 worktree
+      清元数据、建库+种子）。两个测试教训：本地 upload-pack 默认
+      不认 filter（需开 `uploadpack.allowFilter`）；`cat-file -e`
+      会触发懒加载，断言 blob 缺席须加 `GIT_NO_LAZY_FETCH=1`。
     - **包和仓库都留着（2026-11-14 用户决定）**：原来每次跑完
       `cleanup_repo` 删掉 repo + base.tar.gz，重跑必重新下 257MB 的包。
       现只清解压临时目录和 `.part` 文件，repo + tarball 留在
