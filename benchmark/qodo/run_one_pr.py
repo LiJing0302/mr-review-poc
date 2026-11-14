@@ -154,8 +154,30 @@ def _tarball_ok(path):
         return False
 
 
-def _download_tarball(url, dest, timeout=900):
+def _tarball_urls(sha):
+    """Candidate download URLs for the base tarball, mirror first.
+
+    The mirror (a ghproxy-style host that prefixes the full upstream URL)
+    is meant to be fast from China, where codeload.github.com crawls
+    (~4KB/s seen on Mac 2026-11-14 even after switching proxy nodes).
+    ``REVIEW4_TARBALL_MIRROR`` overrides the mirror prefix; set it to an
+    empty string to disable the mirror. codeload is always the fallback.
+    """
+    codeload = (f"https://codeload.github.com/agentic-review-benchmarks/"
+                f"cal.com/tar.gz/{sha}")
+    mirror = os.environ.get("REVIEW4_TARBALL_MIRROR",
+                            "https://mirror.ghproxy.com").strip()
+    if not mirror:
+        return [codeload]
+    return [f"{mirror.rstrip('/')}/{codeload}", codeload]
+
+
+def _download_tarball(urls, dest, timeout=900):
     """Download to a temp file and rename into place only on success.
+
+    Tries each URL in order (mirror first, codeload as fallback): a failed
+    download or a failed integrity check deletes the temp file and moves
+    on to the next source instead of failing the run.
 
     Never write directly to dest: an interrupted download (or a curl that
     exits 0 on a short file) must not leave a partial file that the next
@@ -164,42 +186,58 @@ def _download_tarball(url, dest, timeout=900):
     only and died in extractall with EOFError.
 
     Logs progress so a slow download is visible instead of silent: a start
-    line (with whether a proxy is configured, which decides the speed),
-    a heartbeat every 15s (MB downloaded + KB/s), and a completion line.
+    line per source (with whether a proxy is configured, which decides
+    the speed), a heartbeat every 15s (MB downloaded + KB/s), and a
+    completion line naming the source that served it.
     """
+    if isinstance(urls, str):
+        urls = [urls]
     tmp = dest.with_name(dest.name + ".part")
     proxy = "on" if (os.environ.get("https_proxy")
                      or os.environ.get("HTTPS_PROXY")) else "off"
-    log(f"downloading tarball… (proxy={proxy}, curl timeout {timeout}s)")
-    t0 = time.monotonic()
-    stop = threading.Event()
+    errors = []
+    for i, url in enumerate(urls):
+        host = url.split("/")[2]
+        last = i == len(urls) - 1
+        log(f"downloading tarball from {host}… (proxy={proxy}, curl timeout {timeout}s)")
+        t0 = time.monotonic()
+        stop = threading.Event()
 
-    def _watch():
-        while not stop.wait(15):
-            if tmp.exists():
-                mb = tmp.stat().st_size / 1e6
-                el = time.monotonic() - t0
-                log(f"downloading tarball… {mb:.1f} MB in {el:.0f}s "
-                    f"({mb / max(el, 1) * 1000:.0f} KB/s)")
+        def _watch():
+            while not stop.wait(15):
+                if tmp.exists():
+                    mb = tmp.stat().st_size / 1e6
+                    el = time.monotonic() - t0
+                    log(f"downloading tarball… {mb:.1f} MB in {el:.0f}s "
+                        f"({mb / max(el, 1) * 1000:.0f} KB/s)")
 
-    watcher = threading.Thread(target=_watch, daemon=True)
-    watcher.start()
-    try:
-        run(["curl", "-sL", "--retry", "2", "--retry-all-errors",
-             url, "-o", str(tmp)], timeout=timeout)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
-    finally:
-        stop.set()
-    if not _tarball_ok(tmp):
-        tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"downloaded tarball failed integrity check: {url}")
-    os.replace(tmp, dest)
-    mb = dest.stat().st_size / 1e6
-    el = time.monotonic() - t0
-    log(f"tarball {mb:.1f} MB downloaded in {el:.0f}s "
-        f"({mb / max(el, 1) * 1000:.0f} KB/s)")
+        watcher = threading.Thread(target=_watch, daemon=True)
+        watcher.start()
+        try:
+            run(["curl", "-sL", "--retry", "2", "--retry-all-errors",
+                 url, "-o", str(tmp)], timeout=timeout)
+        except Exception as e:
+            tmp.unlink(missing_ok=True)
+            errors.append(f"{host}: {e}")
+            if not last:
+                log(f"tarball download failed from {host}, trying next source…")
+            continue
+        finally:
+            stop.set()
+        if not _tarball_ok(tmp):
+            tmp.unlink(missing_ok=True)
+            errors.append(f"{host}: integrity check failed")
+            if not last:
+                log(f"tarball from {host} failed integrity check, trying next source…")
+            continue
+        os.replace(tmp, dest)
+        mb = dest.stat().st_size / 1e6
+        el = time.monotonic() - t0
+        log(f"tarball {mb:.1f} MB downloaded from {host} in {el:.0f}s "
+            f"({mb / max(el, 1) * 1000:.0f} KB/s)")
+        return
+    raise RuntimeError(
+        "tarball download failed from all sources: " + "; ".join(errors))
 
 
 def retry_reviewer_only(work, repo, base, head, diff_text, reviewer, assembler):
@@ -348,9 +386,7 @@ def main():
                 log("tarball incomplete/corrupt, re-downloading")
                 tarball.unlink()
             if not tarball.exists():
-                _download_tarball(
-                    f"https://codeload.github.com/agentic-review-benchmarks/cal.com/tar.gz/{pr['base_sha']}",
-                    tarball)
+                _download_tarball(_tarball_urls(pr["base_sha"]), tarball)
             meta["tarball_bytes"] = tarball.stat().st_size
             log("extracting tarball…")
             extract_dir = work / "extract"

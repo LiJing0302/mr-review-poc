@@ -379,6 +379,14 @@ todo，本节不做分批。
       （`{provider, model, key, key_env_var, skip_judged}`）、
       `GET /api/bench/<n>/log`。`serve.py` 的 `--qodo-dir` 可覆盖
       benchmark 数据目录（默认 `<repo>/benchmark/qodo`）。
+    - **下载地址可换镜像（2026-11-14 用户要求）**：Mac 直连
+      codeload.github.com 只有约 4KB/s，换代理节点还是慢。现先试镜像
+      站 `mirror.ghproxy.com`（把完整上游地址拼在后面），不行自动回落
+      到 codeload；`REVIEW4_TARBALL_MIRROR` 环境变量可换别的镜像前缀，
+      设空则只用 codeload。日志会写这次走的是哪个地址和速度，方便判断
+      是镜像慢还是代理慢。注意：沙箱这边四个公开镜像站全不通/被拒
+      （只有 codeload 能下，20MB/s），沙箱测不了镜像速度，须在 Mac 上
+      实测。测试：tarball 测试加 3 个（共 10 个，含回落与全失败）。
     - **包和仓库都留着（2026-11-14 用户决定）**：原来每次跑完
       `cleanup_repo` 删掉 repo + base.tar.gz，重跑必重新下 257MB 的包。
       现只清解压临时目录和 `.part` 文件，repo + tarball 留在

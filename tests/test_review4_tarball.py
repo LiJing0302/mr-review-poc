@@ -87,8 +87,57 @@ class TarballTests(unittest.TestCase):
         out = buf.getvalue()
         # proxy=on/off depends on the ambient env (the sandbox has a
         # proxy); only assert the stable parts of the lines.
-        self.assertIn("downloading tarball… (proxy=", out)
-        self.assertIn("tarball 0.0 MB downloaded in", out)
+        self.assertIn("downloading tarball from example.invalid… (proxy=", out)
+        self.assertIn("tarball 0.0 MB downloaded from example.invalid in", out)
+
+    def test_download_falls_back_to_next_source(self):
+        dest = self.work / "base.tar.gz"
+        calls = []
+
+        def flaky(cmd, cwd=None, timeout=600, check=True):
+            url = next(a for a in cmd if a.startswith("https://"))
+            calls.append(url)
+            if "mirror" in url:
+                raise RuntimeError("curl rc=7")
+            _make_tarball(Path(cmd[cmd.index("-o") + 1]))
+
+        run_one_pr.run = flaky
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            run_one_pr._download_tarball(
+                ["https://mirror.invalid/x.tar.gz",
+                 "https://example.invalid/x.tar.gz"], dest)
+        self.assertTrue(dest.exists())
+        self.assertEqual(len(calls), 2)
+        self.assertIn("trying next source", buf.getvalue())
+
+    def test_download_all_sources_fail(self):
+        dest = self.work / "base.tar.gz"
+
+        def failing(cmd, cwd=None, timeout=600, check=True):
+            raise RuntimeError("curl rc=7")
+
+        run_one_pr.run = failing
+        with self.assertRaises(RuntimeError):
+            run_one_pr._download_tarball(
+                ["https://a.invalid/x.tar.gz",
+                 "https://b.invalid/x.tar.gz"], dest)
+        self.assertFalse(dest.exists())
+
+    def test_tarball_urls_mirror_first(self):
+        import os
+        os.environ.pop("REVIEW4_TARBALL_MIRROR", None)
+        urls = run_one_pr._tarball_urls("c" * 40)
+        self.assertEqual(len(urls), 2)
+        self.assertIn("mirror.ghproxy.com", urls[0])
+        self.assertIn("codeload.github.com", urls[1])
+        self.assertTrue(urls[0].endswith("c" * 40))
+        self.assertTrue(urls[1].endswith("c" * 40))
+        os.environ["REVIEW4_TARBALL_MIRROR"] = ""
+        try:
+            self.assertEqual(len(run_one_pr._tarball_urls("c" * 40)), 1)
+        finally:
+            os.environ.pop("REVIEW4_TARBALL_MIRROR", None)
 
     def test_download_short_file_rejected(self):
         dest = self.work / "base.tar.gz"
