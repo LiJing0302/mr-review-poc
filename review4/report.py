@@ -4,7 +4,8 @@ Sorting follows IMPLEMENTATION.md §4.5 (starting values, to be calibrated
 on !5174 replays):
   1. tsc type breaks
   2. signature change with many callers
-  3. default-value semantic change
+  3. default-value semantic change + contract evidence
+     (default_modified, contract_order, contract_default)
   4. unknown list
   5. the rest, weighted by caller count + no-test coverage
 
@@ -70,6 +71,10 @@ def _rank(item, caller_counts: dict[str, int]) -> tuple:
     if kind == "symbol_modified" and caller_counts.get(sym or "", 0) >= _MANY_CALLERS:
         return (1, -caller_counts[sym], file, line, sym or "")
     if kind == "default_modified":
+        return (2, 0, file, line, sym or "")
+    if kind in ("contract_order", "contract_default"):
+        # Contract evidence is what lets the reviewer judge a semantic
+        # change, so it rides with the default-change tier.
         return (2, 0, file, line, sym or "")
     if kind in ("symbol_modified", "symbol_added", "symbol_deleted"):
         return (3, 0, file, line, sym or "")

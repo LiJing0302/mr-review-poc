@@ -36,8 +36,8 @@ from .schemas import ImpactReport, ModuleStat, ReportItem, UnknownItem
 from .snapshot import Snapshot
 
 PHASE1_MODULES = ("ast_changes", "typecheck", "impact_graph", "test_mapping",
-                  "unknown_scan")
-PHASE3_MODULES = ("lint", "state_flow", "contracts", "routes_keys", "build_facts")
+                  "contracts", "unknown_scan")
+PHASE3_MODULES = ("lint", "state_flow", "routes_keys", "build_facts")
 
 # SHA of git's empty tree: used as base_sha when a snapshot has no base
 # (e.g. reviewing the initial commit). `git show <empty-tree>:<path>`

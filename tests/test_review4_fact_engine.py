@@ -118,10 +118,12 @@ class TestFactEngineEndToEnd(FactEngineTestBase):
         # every registered module + unknown_scan has a stat entry
         for name in list(MODULE_ORDER) + ["unknown_scan"]:
             self.assertIn(name, rep.stats)
-        # Phase 3 placeholders are honestly skipped
-        for name in ("lint", "state_flow", "contracts", "routes_keys", "build_facts"):
+        # Phase 3 placeholders are honestly skipped (contracts is a real
+        # module since 2026-11-14, so it is done, not skipped).
+        for name in ("lint", "state_flow", "routes_keys", "build_facts"):
             self.assertEqual(rep.stats[name].status, "skipped")
             self.assertIn("Phase 3", rep.stats[name].error)
+        self.assertEqual(rep.stats["contracts"].status, "done")
         self.assertTrue(any("Phase 3" in x for x in rep.limitations))
         # Phase 1 modules all done
         for name in ("ast_changes", "typecheck", "impact_graph", "test_mapping",

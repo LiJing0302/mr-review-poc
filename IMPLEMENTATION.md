@@ -28,7 +28,7 @@ review4/
     lint.py            # 模块 3：ESLint 改动行（Phase 3）
     impact_graph.py    # 模块 4：影响图（CodeGraph CLI）
     state_flow.py      # 模块 5：状态读写清单（Phase 3）
-    contracts.py       # 模块 6：契约差（Phase 3）
+    contracts.py       # 模块 6：契约证据（2026-11-14 已实现，见 §10 末）
     routes_keys.py     # 模块 7：路由表与字符串键对照（Phase 3）
     build_facts.py     # 模块 8：模块与构建事实（Phase 3）
     test_mapping.py    # 模块 9：测试映射（codegraph affected）
@@ -489,3 +489,42 @@ todo，本节不做分批。
       “进行中”状态，但已写盘的结果不受影响，重启后可继续跑剩下的）；
       Ghost 13 个 PR 未接入；UI 里 bench 下拉在每次模型列表刷新后
       回到默认选择。
+    - **契约模块 v1（2026-11-14，用户拍板）**：`review4/modules/contracts.py`，
+      第一个真正落地的 Phase 3 模块（其余 lint/state_flow/routes_keys/
+      build_facts 仍是占位）。只收集证据、不判断：两个检测器都只看
+      diff + 快照文本。A：删排序（`contract_order`）——按文件算
+      `.sort()` 净损失，定位到最内层符号（类包方法时取方法不取类），
+      附同文件仍排序的兄弟符号与按命名约定找到的测试中断言顺序的
+      行；B：冲突布尔默认值（`contract_default`）——同一字段在
+      diff 内 `?? true` 与 `?? false` 并存（新增行之间或新增 vs
+      删除），或 diff 里只有一个值时用 rg 在仓库其余文件（含 md/mdx）
+      里找另一边（只查 diff 里出现且名字 ≥8 字符的字段，最多 5 个
+      字段、各 10 命中；无 rg 时跳过并记 details）。两类条目均为
+      confidence=heuristic（改动本身是确认的，契约存在是推断），
+      排序进第 3 档（与 default_modified 同级，`report.py` 的 `_rank`
+      与 §4.5 列表已同步）。接线：`modules/__init__.py` 注册为
+      `depends_on=["ast_changes"]` 的真模块；`fact_engine.py` 的
+      `PHASE1_MODULES` 加 contracts（失败会标 partial，但模块本身
+      降级很彻底——缺 ast_changes 数据时 skipped、缺 rg 时只跳过仓库
+      搜索），`PHASE3_MODULES` 去掉 contracts。测试：新增
+      `tests/test_review4_contracts.py`（10 个：端到端夹具仓库删排序
+      含兄弟+测试证据、diff 内冲突默认值、base→head 改默认值、无误报
+      计数、模块 done 且不在 limitations 里、纯函数 `_bool_defaults`
+      含三元表达式不误判、rg 缺失降级）。已知限制：A 按文件净算，
+      排序跨文件搬走仍会在丢的那边报（兄弟/测试证据通常能让评审员
+      看出来是搬走不是删掉）；B 只认 true/false 字面量，枚举或命名
+      常量默认值看不见。
+    - **Judge 语义配对（2026-11-14，用户拍板）**：`benchmark/qodo/judge_pilot.py`
+      的 `candidate_pairs` 在原位置配对之外加语义配对：同文件 +
+      共享特征代码标识符（长度 ≥6，如 bookingUrl），或 GT 没有
+      file_path 时与任意 risk 结论共享特征标识符即配对。理由：
+      评审员理由是中文、GT 是英文，difflib 比率跨语言没用，代码
+      标识符能跨过语言鸿沟；judge 模型仍逐对判 YES/NO，配对放宽
+      只扩大候选集、不改变结论。直接捞回 cal-5 #1（bookingUrl 从
+      未赋值，GT 锚在缺失行 451–460，三个 risk 落在 177/945/1433
+      行，位置配对全漏）与 cal-7 #3（GT file_path 为 null）。每对
+      在 judge.json 里记 `match: location|semantic`，dry-run 也打印。
+      测试：`tests/test_review4_judge.py` 加 5 个（cal-5 三个 risk
+      全语义配对、不跨文件、cal-7 无位置 GT 配对、位置配对仍工作、
+      无共享标识符不配对）。注意：语义配对只影响判分（judge），
+      不改变评审本身；要刷新分数只需重跑 judge，不用重跑评审。

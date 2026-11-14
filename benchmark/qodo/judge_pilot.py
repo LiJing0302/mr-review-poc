@@ -6,10 +6,13 @@ Usage (key loaded in env):
     python3 benchmark/qodo/judge_pilot.py [--dry-run] [--pr N]
 
 Matching rule (fixed, no double counting):
-- A candidate pair is (risk verdict, GT issue) with the same file_path and
-  overlapping line ranges (verdict = diff hunk new-side range, issue =
-  its start/end_line). One verdict may pair with several issues and vice
-  versa; pairs are deduplicated.
+- A candidate pair is (risk verdict, GT issue) formed by location
+  (same file_path + overlapping line ranges: verdict = diff hunk
+  new-side range, issue = its start/end_line) or by semantics (same
+  file + a shared distinctive code identifier, or a GT issue with no
+  file_path + a shared distinctive identifier). One verdict may pair
+  with several issues and vice versa; pairs are deduplicated. Each
+  pair records how it was formed ("match": location/semantic).
 - A pair passes only if the judge model answers YES (see judge_prompt.md).
 - TP = issues with >= 1 passing pair (each issue counts at most once).
 - FP = risk verdicts with no passing pair. FN = issues with no passing pair.
@@ -49,7 +52,7 @@ def _default_models():
 sys.path.insert(0, str(IMPL))
 
 from review4.diffparse import parse_diff  # noqa: E402
-from review4.eval import group_duplicate_verdicts  # noqa: E402
+from review4.eval import group_duplicate_verdicts, reason_identifiers  # noqa: E402
 
 JUDGE_PROMPT_VERSION = "v2"
 
@@ -95,7 +98,20 @@ def overlap(a_start, a_end, b_start, b_end):
 
 
 def candidate_pairs(review, packet, issues):
-    """Return list of (verdict, issue_idx, hunk_ref) with line overlap."""
+    """Return list of (verdict, issue_idx, hunk_ref) with line overlap.
+
+    Two ways to pair (hunk_ref carries "match": "location" | "semantic"):
+    - location: same file + overlapping line ranges (the original rule).
+    - semantic: same file + a shared distinctive code identifier
+      (len >= 6, e.g. bookingUrl), or a GT issue without any file_path
+      + a shared distinctive identifier with any risk verdict. This
+      covers omission bugs — the GT is anchored on a line that was
+      never written (cal-5 #1: bookingUrl never assigned, GT at the
+      missing lines 451-460, the risks land on other hunks) — and GTs
+      with no location at all (cal-7 #3: file_path null). The judge
+      model still decides YES/NO per pair; widening only the candidate
+      set, never the verdict.
+    """
     hunks = {(h["file"], h["hunk"]): h for h in packet.hunk_refs()}
     # hunk_refs() items have file/hunk/header/page; line range needs the
     # parsed packet, so rebuild from packet.files instead.
@@ -105,6 +121,7 @@ def candidate_pairs(review, packet, issues):
             by_key[(f.path, i)] = h
     pairs = []
     seen = set()
+    ranges = {}
     for v in review.get("verdicts") or []:
         if v.get("verdict") != "risk":
             continue
@@ -113,6 +130,7 @@ def candidate_pairs(review, packet, issues):
         if h is None:
             continue
         hs, he = hunk_range({"new_start": h.new_start, "new_count": h.new_count})
+        ranges[v["id"]] = (hs, he)
         for idx, iss in enumerate(issues):
             if iss.get("file_path") != ref.get("file"):
                 continue
@@ -122,8 +140,44 @@ def candidate_pairs(review, packet, issues):
                     seen.add(key)
                     pairs.append((v, idx, {"file": ref.get("file"),
                                            "hunk": ref.get("hunk"),
-                                           "new_start": hs, "new_end": he}))
+                                           "new_start": hs, "new_end": he,
+                                           "match": "location"}))
+    for v in review.get("verdicts") or []:
+        if v.get("verdict") != "risk" or v["id"] not in ranges:
+            continue
+        ref = v.get("hunk_ref") or {}
+        hs, he = ranges[v["id"]]
+        for idx, iss in enumerate(issues):
+            if (v["id"], idx) in seen:
+                continue
+            iss_file = iss.get("file_path")
+            if iss_file is not None and iss_file != ref.get("file"):
+                continue
+            if not _shared_distinctive(v.get("reason") or "", iss):
+                continue
+            seen.add((v["id"], idx))
+            pairs.append((v, idx, {"file": ref.get("file"),
+                                   "hunk": ref.get("hunk"),
+                                   "new_start": hs, "new_end": he,
+                                   "match": "semantic"}))
     return pairs
+
+
+def _issue_text(issue):
+    return " ".join(x for x in (issue.get("title") or "",
+                                issue.get("description") or "",
+                                issue.get("problematic_code_snippet") or "") if x)
+
+
+def _shared_distinctive(reason, issue):
+    """Distinctive code identifiers shared by a verdict reason and a GT
+    issue (lowercased, len >= 6). Verdict reasons are Chinese and GT
+    text is English, so difflib ratios are useless across the two;
+    code identifiers (bookingUrl, SelectedCalendarRepository) survive
+    the language gap. Returns the shared set (empty = no match)."""
+    want = {t for t in reason_identifiers(reason) if len(t) >= 6}
+    have = {t for t in reason_identifiers(_issue_text(issue)) if len(t) >= 6}
+    return want & have
 
 
 def judge_one(adapter, verdict, issue, href, report_items):
@@ -274,7 +328,8 @@ def judge_pr(n, adapter=None, dry_run=False, judge_model="DeepSeek-V4-Flash",
     if dry_run:
         result["pairs"] = [{"verdict_id": v["id"], "issue_idx": idx,
                             "issue_title": issues[idx].get("title"),
-                            "file": href["file"], "hunk": href["hunk"]}
+                            "file": href["file"], "hunk": href["hunk"],
+                            "match": href.get("match", "location")}
                            for v, idx, href in pairs]
         groups = group_duplicate_verdicts(risk)
         result["duplicate_count"] = sum(len(g["duplicate_ids"]) for g in groups)
@@ -290,6 +345,7 @@ def judge_pr(n, adapter=None, dry_run=False, judge_model="DeepSeek-V4-Flash",
         pair_rows.append({"verdict_id": v["id"], "issue_idx": idx,
                           "issue_title": issues[idx].get("title"),
                           "file": href["file"], "hunk": href["hunk"],
+                          "match": href.get("match", "location"),
                           "judgement": verdict, "reason": why})
     result["pairs"] = pair_rows
     result.update(score_from_pairs(risk, issues, pair_rows, cats))
@@ -337,7 +393,8 @@ def main():
                   f"duplicates={res.get('duplicate_count', 0)}", flush=True)
             for p in res["pairs"]:
                 print(f"   {p['verdict_id']} <-> issue#{p['issue_idx']} "
-                      f"{p['file']}:{p['hunk']} {p['issue_title'][:60]}", flush=True)
+                      f"{p['file']}:{p['hunk']} [{p.get('match', 'location')}] "
+                      f"{p['issue_title'][:60]}", flush=True)
         else:
             print(f"cal-{n}: TP={res['tp']} FP={res['fp']} FN={res['fn']} "
                   f"P={res['precision']} R={res['recall']} F1={res['f1']} "

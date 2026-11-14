@@ -3,7 +3,8 @@
 - parse_judge_answer: v2 first-line token parsing (no model calls).
 - group_duplicate_verdicts: real cal-2/cal-3 risk reasons + refs.
 - score_from_pairs: duplicate groups, FP attribution, per-category split.
-No network, no API key.
+- candidate_pairs: location pairing + semantic pairing (cal-5 omission
+  bug, cal-7 no-location GT). No network, no API key.
 """
 import sys
 import unittest
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmark" / "qodo"))
 
 import judge_pilot
+from review4.diffparse import DiffPacket, FileChange, Hunk
 from review4.eval import group_duplicate_verdicts
 
 
@@ -190,6 +192,133 @@ class ScoreFromPairsTests(unittest.TestCase):
         self.assertEqual(cats["cal-3"][0], "style")
         self.assertEqual(cats["cal-4"][0], "undecided")
         self.assertEqual(cats["cal-5"][0], "undecided")
+
+
+# Real cal-5 risk reasons (runs/cal-5/review.json) + GT texts (gt.json).
+# GT #1 is an omission bug: anchored on lines 451-460 where bookingUrl
+# was never assigned, while the risks land on hunks 177 / 946 / 1427.
+CAL5_FILE = "companion/app/(tabs)/(event-types)/event-type-detail.tsx"
+CAL5_RISKS = [
+    _v("V-005", "新增 bookingUrl 初始为空，但本次变更没有赋值调用；"
+                "定点读取确认状态初始化为空。因此详情页预览和复制会始终走 URL 不可用分支。",
+       ["R-001"]),
+    _v("V-006", "预览和复制改为依赖未赋值的 bookingUrl，"
+                "原先可构造的链接现在无法使用。", ["R-002"]),
+    _v("V-008", "传入 BasicsTab 的 bookingUrl 始终为空，"
+                "导致该页新增的实际域名解析无法生效，继续显示回退地址。", ["R-003"]),
+]
+CAL5_ISSUES = [
+    {"title": "Missing bookingUrl initialization breaks Preview and Copy Link functionality",
+     "rule_name": "logic", "file_path": CAL5_FILE, "start_line": 451, "end_line": 460,
+     "description": "The bookingUrl state variable is initialized but never "
+                    "populated from the fetched eventType data in "
+                    "applyEventTypeData(). The original code used setBookingUrl "
+                    "to populate this state, but the current version omits this "
+                    "call, causing handlePreview() and handleCopyLink() to always "
+                    "fail with 'Booking URL not available' error.",
+     "problematic_code_snippet": "const [bookingUrl, setBookingUrl] = useState('');"},
+    {"title": "URL prefix handling breaks when protocol is included",
+     "rule_name": "logic", "file_path": "BasicsTab.tsx", "start_line": 257,
+     "end_line": 276,
+     "description": "When the bookingUrl contains a protocol prefix the "
+                    "hostname parsing drops it.",
+     "problematic_code_snippet": "new URL(bookingUrl).hostname"},
+    {"title": "Extension copy link still uses fallback address",
+     "rule_name": "logic", "file_path": "content.ts", "start_line": 1122,
+     "end_line": 1130,
+     "description": "The extension copy link keeps using the fallback address.",
+     "problematic_code_snippet": "copy(fallbackUrl)"},
+]
+
+# Real cal-7 V-013 reason + GT #3 (file_path null in gt.json).
+CAL7_FILE = "SelectedCalendarRepository.ts"
+CAL7_RISK = _v("V-013", "类重命名后不再导出 SelectedCalendarRepository；"
+                        "定点读取确认仓库测试仍从该模块按旧名称导入，"
+                        "导致测试模块导入失败或类型检查报错。", ["R-001"])
+CAL7_ISSUE_NOFILE = {
+    "title": "Incomplete class rename breaks all imports and causes runtime failures",
+    "rule_name": "logic", "file_path": None, "start_line": 0, "end_line": 0,
+    "description": "The class was renamed from SelectedCalendarRepository to "
+                   "PrismaSelectedCalendarRepository without providing a "
+                   "backward-compatible export alias. This breaks all existing "
+                   "code that imports this class.",
+    "problematic_code_snippet": "export class PrismaSelectedCalendarRepository {"}
+
+
+def _packet(entries):
+    """Hand-built DiffPacket: entries = [(file, [(new_start, new_count), ...])]."""
+    files = []
+    for path, hunks in entries:
+        hs = [Hunk(header=f"@@ -{ns},1 +{ns},{nc} @@", pages=[1], old_start=ns,
+                   old_count=1, new_start=ns, new_count=nc, lines=[])
+              for ns, nc in hunks]
+        files.append(FileChange(base_path=path, head_path=path,
+                                change_type="modified", pages=[1], hunks=hs))
+    return DiffPacket(sha256="x", characters=0, bytes=0, page_count=1,
+                      pages=[{}], files=files)
+
+
+def _risk(vid, reason, file, hunk):
+    return {"id": vid, "verdict": "risk", "reason": reason,
+            "report_item_refs": [],
+            "hunk_ref": {"file": file, "hunk": hunk, "header": "@@ -1 +1 @@"}}
+
+
+class CandidatePairsTests(unittest.TestCase):
+    def test_cal5_omission_bug_pairs_semantically(self):
+        packet = _packet([(CAL5_FILE, [(177, 7), (946, 19), (1427, 7)])])
+        review = {"verdicts": [
+            _risk("V-005", CAL5_RISKS[0]["reason"], CAL5_FILE, 1),
+            _risk("V-006", CAL5_RISKS[1]["reason"], CAL5_FILE, 2),
+            _risk("V-008", CAL5_RISKS[2]["reason"], CAL5_FILE, 3),
+        ]}
+        pairs = judge_pilot.candidate_pairs(review, packet, CAL5_ISSUES)
+        got = {(v["id"], idx, href["match"]) for v, idx, href in pairs}
+        # All three risks describe the bookingUrl omission (GT #1);
+        # none overlaps its lines 451-460, so all three are semantic.
+        self.assertEqual(got, {("V-005", 0, "semantic"),
+                               ("V-006", 0, "semantic"),
+                               ("V-008", 0, "semantic")})
+
+    def test_semantic_pairing_does_not_cross_files(self):
+        packet = _packet([(CAL5_FILE, [(177, 7)])])
+        review = {"verdicts": [_risk("V-005", CAL5_RISKS[0]["reason"], CAL5_FILE, 1)]}
+        pairs = judge_pilot.candidate_pairs(review, packet, CAL5_ISSUES)
+        # GT #2 also mentions bookingUrl, but it lives in BasicsTab.tsx.
+        self.assertEqual([(v["id"], idx) for v, idx, _ in pairs], [("V-005", 0)])
+
+    def test_cal7_nofile_gt_pairs_semantically(self):
+        packet = _packet([(CAL7_FILE, [(2, 7)])])
+        review = {"verdicts": [
+            _risk("V-013", CAL7_RISK["reason"], CAL7_FILE, 1),
+            _risk("V-099", "某个无关的缓存问题导致列表偶尔为空。", CAL7_FILE, 1),
+        ]}
+        pairs = judge_pilot.candidate_pairs(review, packet, [CAL7_ISSUE_NOFILE])
+        got = {(v["id"], idx, href["match"]) for v, idx, href in pairs}
+        self.assertEqual(got, {("V-013", 0, "semantic")})
+
+    def test_location_pairing_still_works(self):
+        packet = _packet([("src/a.ts", [(10, 11)])])
+        review = {"verdicts": [_risk("V-001", "off-by-one in the loop bound",
+                                      "src/a.ts", 1)]}
+        issues = [{"title": "off-by-one", "file_path": "src/a.ts",
+                   "start_line": 15, "end_line": 18,
+                   "description": "loop bound is off by one",
+                   "problematic_code_snippet": "for (let i = 0; i <= n; i++)"}]
+        pairs = judge_pilot.candidate_pairs(review, packet, issues)
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0][2]["match"], "location")
+
+    def test_shared_distinctive_needs_code_identifier(self):
+        # Same file, same generic words, no shared code identifier: no pair.
+        packet = _packet([("src/a.ts", [(10, 11)])])
+        review = {"verdicts": [_risk("V-001", "这里的列表排序有问题",
+                                      "src/a.ts", 1)]}
+        issues = [{"title": "sorting problem", "file_path": "src/a.ts",
+                   "start_line": 100, "end_line": 110,
+                   "description": "the list order is wrong",
+                   "problematic_code_snippet": "items.sort()"}]
+        self.assertEqual(judge_pilot.candidate_pairs(review, packet, issues), [])
 
 
 if __name__ == "__main__":
