@@ -120,6 +120,19 @@ class TestAssembler(unittest.TestCase):
                             for lim in out["limitations"]))
         self.assertTrue(out["header"]["partial"])
 
+    def test_coverage_follows_dropped_verdict(self):
+        report = _report_dict()
+        review = _review_dict()
+        review["coverage"] = schemas.build_coverage(review["verdicts"],
+                                                    _hunk_refs())
+        self.assertEqual([c["status"] for c in review["coverage"]],
+                         ["judged", "judged"])
+        review["verdicts"][0]["report_item_refs"] = ["R-999"]
+        out, actions = assembler.assemble(report, review, _hunk_refs())
+        self.assertEqual([c["status"] for c in out["coverage"]],
+                         ["not_executed", "judged"])
+        self.assertEqual(schemas.validate_review(out, report), [])
+
     def test_no_hunk_refs_skips_completeness(self):
         verdicts = [_verdict("V-001", 1, ["R-001"])]
         out, actions = assembler.assemble(_report_dict(), _review_dict(verdicts))

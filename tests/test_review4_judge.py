@@ -459,5 +459,33 @@ class RunsDirTests(unittest.TestCase):
             self.assertFalse((qodo / "pilot_results.json").exists())
 
 
+class TestJudgeErrorsNotScored(unittest.TestCase):
+    def test_error_only_pair_is_unscored_not_fp(self):
+        risk = [_v("V-001", "something risky here", ["R-001"])]
+        issues = [{"title": "real bug"}]
+        pairs = [{"verdict_id": "V-001", "issue_idx": 0,
+                  "judgement": "judge_error"}]
+        res = judge_pilot.score_from_pairs(risk, issues, pairs, {0: "logic"})
+        self.assertEqual(res["tp"], 0)
+        self.assertEqual(res["fp"], 0)
+        self.assertEqual(res["fn"], 0)
+        self.assertEqual(res["judge_errors"], 1)
+        self.assertEqual(res["unscored_issues"], 1)
+        self.assertEqual(res["unscored_verdicts"], 1)
+
+    def test_no_pair_plus_error_pair_still_fp(self):
+        risk = [_v("V-001", "something risky here", ["R-001"])]
+        issues = [{"title": "real bug"}]
+        pairs = [{"verdict_id": "V-001", "issue_idx": 0, "judgement": "NO"},
+                 {"verdict_id": "V-001", "issue_idx": 0,
+                  "judgement": "unparseable"}]
+        res = judge_pilot.score_from_pairs(risk, issues, pairs, {0: "logic"})
+        self.assertEqual(res["fp"], 1)
+        self.assertEqual(res["fn"], 1)
+        self.assertEqual(res["judge_errors"], 1)
+        self.assertEqual(res["unscored_issues"], 0)
+        self.assertEqual(res["unscored_verdicts"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

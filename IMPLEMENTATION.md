@@ -588,3 +588,96 @@ todo，本节不做分批。
         2026-11-13 布局 MR：753 条里 713 条是 `styles`。测试：
         `tests/test_review4_impact_graph.py`（8 条 → 5+1 汇总、
         3 条全留、恰好 5 条无汇总、限流按符号各自算）。
+
+    - **P0 第一步（2026-11-15，Codex 第二轮拍板后开工，未推送）**：
+      先修 token 计量、失败状态、judge 错误统计，再做批次持久化
+      与覆盖模型。
+      - **token 计量**：`model_adapter.normalize_usage` 把 responses
+        的 `input_tokens` 与 completions 的 `prompt_tokens` 归一化为
+        规范键（`input_tokens`/`output_tokens`，原始键保留），
+        `ModelAdapter.call` 与 `MockAdapter.call` 都在返回前归一化；
+        此前评审员只读 `prompt_tokens`，suoxie（Responses API）每
+        次用量记 0、30k 预算从未触发。评审员另读规范键、回落旧键
+        （`reviewer._usage_tokens`）。新增 `estimate_tokens`
+        （chars/3，与 report 同一估算器）：请求发出前估算，估计 +
+        输出预留超 `context_window` 时拒绝发送（hunk 记
+        not_executed，不花 token）；预估与实际分开记
+        （`tokens_in_estimated` vs `tokens_in`，累计计费与单次
+        上下文长度不是同一指标）。测试：
+        `tests/test_review4_model_adapter.py` 的
+        `TestNormalizeUsage`/`TestEstimateTokens`、
+        `tests/test_review4_reviewer.py` 的 `TestTokenMetering`
+        （Responses 用量回归、输入守卫拒绝 0 次调用）。
+      - **失败状态**：`schemas.Verdict` 新增 `undetermined_kind`
+        （"" = 不适用/旧数据；undetermined 时为 model /
+        not_executed / failed；验证容忍旧数据的 ""）。
+        模型主动判的 undetermined 记 model，`_fill_gaps` 按
+        gap_reason 分类（model error / 输出无法解析 → failed，
+        其余 → not_executed）；review stats 新增
+        `undetermined_by_kind` 与 `context_window`。测试：同文件
+        `TestUndeterminedKind`。
+      - **judge 错误单列**：`score_from_pairs` 里 judgement 为
+        unparseable/judge_error 的配对不再计入 TP/FP/FN，单独报
+        `judge_errors` / `unscored_issues` / `unscored_verdicts`
+        （只有报错的配对的 issue 才算 unscored；带 NO 配对的仍
+        计 FN；只有报错配对的 risk 不计 FP）。`main()` 的逐 PR
+        打印与 total 汇总都带上这三项。测试：
+        `tests/test_review4_judge.py` 的
+        `TestJudgeErrorsNotScored`。
+    - **P0 第二步：批次持久化 + 覆盖模型（2026-11-15，未推送）**：
+      数据模型见 `~/workspace/research_notes/p0-p1-design-20261115.md`
+      §1（本步已落地；P1 接口在 §2，仍是草稿）。
+      - **分批（`review4/batches.py`，新）**：`plan_batches(packet)`
+        按文件分组、diff 顺序、批次 id B-001… 稳定可恢复；每批
+        ≤20 hunk 且 diff 文本 ≤60000 字符（约 20k tokens，20 是
+        初始实验参数）；单文件超限按顺序切；单个超大 hunk 单独
+        成批、永不切 hunk。`batch_diff` 按原文本逐字切片（文件头
+        + 选中 hunk）；`batch_report_view` 只留本批文件的条目，
+        未知清单全量、header token 总数按过滤后重算。
+      - **评审员（`reviewer.py`）**：`review()` 的循环抽成
+        `_review_pass`（单次模型 pass：整 MR 或一批）；新增
+        `review_batches`：每批独立 pass（本批 diff + 本批报告
+        视图）、每批经 `on_batch` 持久化后再跑下一批；`reuse`
+        里状态 completed 的批次直接取 verdict、不调模型；
+        请求预算按 MR 共享（`state`），每批上限
+        max(2, max_requests // 批数）。**hunk 编号问题**：批次
+        切片本身看不出 hunk 在原文件里的序号，`review_batches`
+        在提示词里加"本批范围"段逐条列出原编号，模型按此编号
+        出 hunk_ref。汇总时 verdict 重新编号、coverage 用
+        `schemas.build_coverage` 建、stats 按批求和。
+      - **覆盖（`schemas.py`）**：`Review.coverage` 逐 hunk
+        {hunk_ref, status}，status = judged / not_executed /
+        failed（model 主动 undetermined 算 judged；不存 verdict
+        id，组装器重编号无需 remap）。`Verdict` 加可选
+        `additional_hunk_refs`（跨 hunk 问题，评审员本步不填）。
+        `RunRecord.batches` 记每批摘要（进 run.json）。
+      - **持久化与续跑（`runner.py`）**：`review_with_batches`
+        是 Runner 与 `run_one_pr.py --retry-reviewer` 共用的唯一
+        入口；一批 → 走老路 `review()`；多批 → `review_batches`，
+        批次文件写 `output_dir/batches/<id>.json`（原子写），重
+        跑时 completed 的批次复用、只重跑失败/partial 的批次。
+        `run.json` 含 `record.batches` 摘要。
+        `reviewer.get_page` 按批重绑（`page_resolver`）；无
+        resolver 时分页仍走全局报告。
+      - **组装器**：`assemble` 在 hunk_refs 已给且 coverage
+        存在时，按保留下来的 verdicts 重建 coverage——被丢弃的
+        verdict 不再让它的 hunk 冒充 judged。
+      - **顺手修**：`report.item_token_cost` 对 dict 条目也认
+        `cost_tokens`（之前只认 dataclass 对象，dict 一律按
+        文本重估；batch 视图的 header 总数因此算错）。
+      - **未做的事**：请求预算仍是 MR 级 20 次——73 批的
+        1450 hunk MR 仍会在预算耗尽后把剩余批次记
+        not_executed（可恢复、可重试，但"全部完成"需要先定
+        目标预算，见设计草稿 §4）；证据包、R/U/hunk 锚点、
+        预算按单元规模挂钩是 P1，P0 验收后做。
+      - 测试：新增 `tests/test_review4_batches.py`（分批、
+        切片、报告视图、持久化+续跑）、`TestReviewBatches`
+        （合并、coverage、复用零调用）、schemas 三态
+        coverage、`test_build_coverage`、assembler 的
+        coverage 跟随丢弃、report 的 dict cost_tokens。
+        全量套件（不含 integration）**419 个全过**（2026-11-15，
+        319 秒；此前 403 个）。注：重跑前的一次全量曾出现 2 个
+        bench 线程测试失败（`test_busy_rejected`、
+        `test_start_single_builtin_env_key`），单独重跑 5 次全过、
+        全量重跑后 419 全过，判定为负载下线程等待超时抖动，与
+        本次改动无关（bench 不调本次改动的模块）。

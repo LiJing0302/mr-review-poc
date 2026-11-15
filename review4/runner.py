@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import inspect
 import io
+import json
 import os
 import secrets
 import subprocess
@@ -186,6 +187,75 @@ def run_spot_check(snapshot_dir, request) -> dict:
     return {"ok": False, "output": "", "error": f"unknown spot check kind {kind!r}"}
 
 
+def review_with_batches(reviewer, *, diff_text, report, packet,
+                        mr_description=None, batches_dir=None):
+    """Single reviewer entry point shared by Runner and retry_reviewer_only.
+
+    Plans batches from the packet. One batch runs the classic
+    reviewer.review; several batches run reviewer.review_batches with
+    per-batch persistence under batches_dir (one JSON file per batch,
+    written as soon as the batch finishes) and resume of completed
+    batches (a retry re-runs only failed/partial batches). Returns
+    (review_dict, batch_summary list). Without batches_dir, batches
+    still persist in memory only — a retry would redo them.
+    """
+    from .batches import batch_report_view, plan_batches
+    from .report import get_report_page
+
+    batches = plan_batches(packet)
+    if len(batches) <= 1:
+        result = reviewer.review(diff_text, report, mr_description)
+        review = result.to_dict() if hasattr(result, "to_dict") else dict(result)
+        summary = []
+        if batches:
+            cov = {(c["hunk_ref"]["file"], c["hunk_ref"]["hunk"]): c["status"]
+                   for c in review.get("coverage", [])
+                   if isinstance(c, dict)}
+            judged = sum(1 for b in batches[0]["hunk_refs"]
+                         if cov.get((b["file"], b["hunk"])) == "judged")
+            total = len(batches[0]["hunk_refs"])
+            summary.append({
+                "batch_id": batches[0]["id"],
+                "status": ("completed" if judged == total else
+                           "failed" if judged == 0 else "partial"),
+                "hunks": total,
+                "verdicts": len(review.get("verdicts", [])),
+                "tokens_in": (review.get("stats") or {}).get("tokens_in", 0),
+                "tokens_out": (review.get("stats") or {}).get("tokens_out", 0),
+                "reused": False})
+        return review, summary
+    batches_dir = Path(batches_dir) if batches_dir else None
+    reuse: dict = {}
+    if batches_dir is not None:
+        for b in batches:
+            path = batches_dir / f"{b['id']}.json"
+            if not path.exists():
+                continue
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("status") == "completed":
+                reuse[b["id"]] = data
+
+    def _on_batch(batch_result):
+        if batches_dir is None:
+            return
+        batches_dir.mkdir(parents=True, exist_ok=True)
+        runtime.write_json(batches_dir / f"{batch_result['batch_id']}.json",
+                           batch_result)
+
+    def _page_resolver(batch):
+        view = batch_report_view(report, batch)
+        return lambda page, _v=view: get_report_page(_v, page, 20)
+
+    result = reviewer.review_batches(
+        diff_text, report, batches, page_resolver=_page_resolver,
+        on_batch=_on_batch, reuse=reuse, mr_description=mr_description)
+    review = result.to_dict() if hasattr(result, "to_dict") else dict(result)
+    return review, list(getattr(reviewer, "last_batch_summary", []) or [])
+
+
 class Runner:
     def __init__(self, engine, reviewer, assembler, budget=None, snapshot_fn=None,
                  runs_dir=None, require_approval=False):
@@ -201,6 +271,7 @@ class Runner:
         self.require_approval = require_approval
         self._model_info = None
         self._registry_run_id = None
+        self._last_batches: list = []
 
     # ------------------------------------------------------------ registry
 
@@ -311,7 +382,16 @@ class Runner:
                             "rows": stat.get("items", 0), "ms": stat.get("ms", 0)})
         return out
 
-    def _run_reviewer(self, diff_text, report, mr_description):
+    def _run_reviewer(self, diff_text, report, mr_description, packet=None,
+                      output_dir=None):
+        if packet is not None:
+            review, summary = review_with_batches(
+                self.reviewer, diff_text=diff_text, report=report,
+                packet=packet, mr_description=mr_description,
+                batches_dir=(Path(output_dir) / "batches"
+                             if output_dir else None))
+            self._last_batches = summary
+            return review
         result = self.reviewer.review(diff_text, report, mr_description)
         return result.to_dict() if hasattr(result, "to_dict") else dict(result)
 
@@ -498,7 +578,9 @@ class Runner:
                     return None, record.to_dict()
                 review_dict = self._stage(
                     record, "reviewer",
-                    lambda: self._run_reviewer(diff_text, report_dict, mr_description))
+                    lambda: self._run_reviewer(diff_text, report_dict, mr_description,
+                                               packet=packet, output_dir=output_dir))
+                record.batches = list(getattr(self, "_last_batches", []) or [])
                 record.model_requests = self._reviewer_model_requests(review_dict)
                 record.spot_checks = self._reviewer_spot_checks()
                 self._check_duration(started)

@@ -160,6 +160,15 @@ def assemble(report_dict, review_dict, hunk_refs=None):
 
     review["verdicts"] = kept
 
+    # -- coverage follows kept verdicts ----------------------------------
+    # A dropped verdict must not leave its hunk marked judged: rebuild
+    # coverage from the verdicts that survived (no verdict ids are
+    # stored in coverage, so renumbering needs no remap). When the
+    # caller did not pass hunk_refs, coverage is left as-is.
+    if hunk_refs is not None and isinstance(review.get("coverage"), list) \
+            and review["coverage"]:
+        review["coverage"] = schemas.build_coverage(kept, hunk_refs)
+
     # -- completeness ------------------------------------------------------
     if hunk_set is not None:
         covered = {_hunk_key(v) for v in kept}

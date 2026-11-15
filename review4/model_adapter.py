@@ -50,6 +50,55 @@ _BROWSER_UA = ("Mozilla/5.0 (X11; Linux x86_64) "
                "Chrome/126.0.0.0 Safari/537.36")
 
 
+def normalize_usage(usage) -> dict:
+    """Normalise a provider usage dict to canonical token keys.
+
+    OpenAI completions returns prompt_tokens/completion_tokens; the
+    Responses API returns input_tokens/output_tokens. Keep every raw
+    key (total_tokens, *_details, ...) and add the canonical
+    input_tokens/output_tokens so callers never have to know which API
+    produced the numbers. Missing counts are 0.
+
+    (Before 2026-11-15 the reviewer read only prompt_tokens, so every
+    Responses-API run reported tokens_in = 0 and the 30k budget never
+    fired.)
+    """
+    raw = dict(usage or {})
+    tokens_in = raw.get("input_tokens")
+    if tokens_in is None:
+        tokens_in = raw.get("prompt_tokens") or 0
+    tokens_out = raw.get("output_tokens")
+    if tokens_out is None:
+        tokens_out = raw.get("completion_tokens") or 0
+    raw["input_tokens"] = int(tokens_in)
+    raw["output_tokens"] = int(tokens_out)
+    return raw
+
+
+def estimate_tokens(messages) -> int:
+    """Pre-request input estimate (chars / 3, same estimator as
+    report.item_token_cost).
+
+    This is an ESTIMATE, not a guarantee: chars/3 can under-count
+    non-ASCII text, so the post-request usage (normalize_usage) is
+    the billed truth. It exists to refuse a request that is certain
+    to overflow the model's context window before any tokens are
+    spent — it must never be used to claim a request fits.
+    """
+    chars = 0
+    for m in messages or []:
+        content = m.get("content")
+        if isinstance(content, str):
+            chars += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    chars += len(part["text"])
+        for tc in (m.get("tool_calls") or []):
+            chars += len(json.dumps(tc, ensure_ascii=False, default=str))
+    return (chars + 2) // 3
+
+
 @dataclass
 class ModelConfig:
     provider: str
@@ -291,12 +340,18 @@ class ModelAdapter:
         Returns (content, tool_calls, usage):
           content: str | None (assistant text, None when only tool calls)
           tool_calls: [{"id", "name", "arguments": dict, "arguments_raw": str}]
-          usage: dict as returned by the provider (may be {})
+          usage: dict with canonical input_tokens/output_tokens (plus
+            the provider's raw keys); may be {} when the provider
+            reports nothing.
         Raises ModelAdapterError on HTTP / network / malformed responses.
         """
         if self.config.api == "openai-completions":
-            return self._call_completions(messages, tools, response_format, timeout)
-        return self._call_responses(messages, tools, response_format, timeout)
+            content, tool_calls, usage = self._call_completions(
+                messages, tools, response_format, timeout)
+        else:
+            content, tool_calls, usage = self._call_responses(
+                messages, tools, response_format, timeout)
+        return content, tool_calls, normalize_usage(usage)
 
     # -- completions ----------------------------------------------------
 
@@ -496,4 +551,4 @@ class MockAdapter:
                 "arguments_raw": json.dumps(tc.get("arguments") or {},
                                             ensure_ascii=False),
             })
-        return content, tool_calls, dict(reply.get("usage") or {})
+        return content, tool_calls, normalize_usage(reply.get("usage") or {})

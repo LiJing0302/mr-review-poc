@@ -585,7 +585,8 @@ def retry_reviewer_only(work, repo, base, head, diff_text, reviewer, assembler):
     from review4 import schemas
     from review4.diffparse import parse_diff
     from review4.report import get_report_page
-    from review4.runner import real_snapshot_fn, run_spot_check, snapshot_manifest
+    from review4.runner import (real_snapshot_fn, review_with_batches,
+                               run_spot_check, snapshot_manifest)
     from review4.snapshot import remove_snapshot
 
     sys.path.insert(0, str(IMPL))
@@ -607,8 +608,10 @@ def retry_reviewer_only(work, repo, base, head, diff_text, reviewer, assembler):
         reviewer.spot_check = (
             lambda req, _d=snap_dir: run_spot_check(_d, req))
         t1 = time.monotonic()
-        result = reviewer.review(diff_text, report, None)
-        review = result.to_dict() if hasattr(result, "to_dict") else dict(result)
+        review, batches = review_with_batches(
+            reviewer, diff_text=diff_text, report=report, packet=packet,
+            mr_description=None, batches_dir=work / "batches")
+        record["batches"] = batches
         record["stages"].append({"name": "reviewer", "status": "completed",
                                  "ms": int((time.monotonic() - t1) * 1000)})
         assembled, actions = assembler.assemble(

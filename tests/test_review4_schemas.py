@@ -89,6 +89,43 @@ class TestSchemas(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertEqual(len(a), 64)
 
+    def test_coverage_validation(self):
+        d = _review_dict()
+        d["coverage"] = [{"hunk_ref": {"file": "src/chat.ts", "hunk": 1,
+                                       "header": "@@ -1,3 +1,4 @@"},
+                          "status": "judged"}]
+        self.assertEqual(schemas.validate_review(d, _report_dict()), [])
+        d["coverage"][0]["status"] = "unknown"
+        errs = schemas.validate_review(d, _report_dict())
+        self.assertTrue(any("status" in e for e in errs))
+
+    def test_additional_hunk_refs_validation(self):
+        d = _review_dict()
+        d["verdicts"][0]["additional_hunk_refs"] = [
+            {"file": "src/chat.ts", "hunk": 2, "header": "@@ -10,2 +11,3 @@"}]
+        self.assertEqual(schemas.validate_review(d, _report_dict()), [])
+        d["verdicts"][0]["additional_hunk_refs"] = [{"file": "src/chat.ts"}]
+        errs = schemas.validate_review(d, _report_dict())
+        self.assertTrue(any("additional_hunk_refs" in e for e in errs))
+
+    def test_build_coverage(self):
+        hunks = [{"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@", "page": 1},
+                 {"file": "src/chat.ts", "hunk": 2, "header": "@@ -10,2 +11,3 @@", "page": 1},
+                 {"file": "src/chat.ts", "hunk": 3, "header": "@@ -20,1 +21,1 @@", "page": 1}]
+        verdicts = [
+            {"hunk_ref": {"file": "src/chat.ts", "hunk": 1}, "verdict": "risk"},
+            {"hunk_ref": {"file": "src/chat.ts", "hunk": 2},
+             "verdict": "undetermined", "undetermined_kind": "model"},
+            {"hunk_ref": {"file": "src/chat.ts", "hunk": 3},
+             "verdict": "undetermined", "undetermined_kind": "failed"},
+        ]
+        cov = schemas.build_coverage(verdicts, hunks)
+        self.assertEqual([c["status"] for c in cov],
+                         ["judged", "judged", "failed"])
+        cov = schemas.build_coverage(verdicts[:1], hunks)
+        self.assertEqual([c["status"] for c in cov],
+                         ["judged", "not_executed", "not_executed"])
+
 
 if __name__ == "__main__":
     unittest.main()

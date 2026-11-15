@@ -147,6 +147,15 @@ class TestGetReportPage(unittest.TestCase):
         with self.assertRaises(ValueError):
             report.get_report_page(d, 1, 0)
 
+    def test_item_token_cost_honors_dict_cost_tokens(self):
+        # A report dict (after to_dict) still carries cost_tokens;
+        # it must be honored, not re-estimated from text.
+        item = {"summary": "s", "source": "x", "file": "a.ts",
+                "symbol": "f", "cost_tokens": 100}
+        self.assertEqual(report.item_token_cost(item), 100)
+        item["cost_tokens"] = 0
+        self.assertGreater(report.item_token_cost(item), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

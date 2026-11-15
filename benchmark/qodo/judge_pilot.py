@@ -26,8 +26,11 @@ Matching rule (fixed, no double counting):
   at all is "unmatched" and counts only in the overall P.
 - P = TP / (TP + FP) = TP / risk_count (null when risk_count == 0).
   R = TP / GT_total. F1 = harmonic mean (null when P or R is null/0).
-- Judge calls: one per pair, no retries on unparseable output (counts as
-  non-match); transport errors are recorded as judge_error (non-match).
+- Judge calls: one per pair, no retries on unparseable output.
+  A pair whose judgement is unparseable/judge_error is NOT scored:
+  it is excluded from TP/FP/FN and reported separately
+  (judge_errors, unscored_issues, unscored_verdicts). A failed
+  judgement is a measurement gap, not evidence the review was wrong.
 
 Writes the model's totals file (pilot_results.json for the legacy
 model, pilot_results_<model-key>.json otherwise; --pilot-results
@@ -241,6 +244,9 @@ def load_categories(path=None):
     return cats
 
 
+ERROR_JUDGEMENTS = ("unparseable", "judge_error")
+
+
 def score_from_pairs(risk, issues, pair_rows, categories):
     """Pure scoring from judged pairs (shared by live judging and offline
     rescoring of stored judge.json files).
@@ -253,6 +259,13 @@ def score_from_pairs(risk, issues, pair_rows, categories):
     any YES pair is a TP for its issue; a group with none is one FP.
     An FP is attributed to the category of the first issue it was paired
     with; a risk paired with no issue is 'unmatched' (overall P only).
+
+    Judge failures are NOT scored: a pair whose judgement is
+    unparseable/judge_error is excluded from TP/FP/FN and reported
+    separately (judge_errors, unscored_issues, unscored_verdicts).
+    A failed judgement is a measurement gap, not evidence the review
+    was wrong — counting it as non-match would mix eval-service
+    faults into model performance.
     """
     groups = group_duplicate_verdicts(risk)
     duplicate_of = {d: g["representative_id"] for g in groups
@@ -264,8 +277,15 @@ def score_from_pairs(risk, issues, pair_rows, categories):
             group_of[vid] = g["representative_id"]
     for v in risk:
         group_of.setdefault(v["id"], v["id"])
+    error_by_verdict: dict[str, list] = {}
+    for row in pair_rows:
+        if row.get("judgement") in ERROR_JUDGEMENTS:
+            error_by_verdict.setdefault(row["verdict_id"], []).append(row)
+    judge_errors = sum(len(rows) for rows in error_by_verdict.values())
     pairs_by_verdict = {}
     for row in pair_rows:
+        if row.get("judgement") in ERROR_JUDGEMENTS:
+            continue
         pairs_by_verdict.setdefault(row["verdict_id"], []).append(row)
     matched_issues = set()
     matched_verdicts = set()
@@ -278,10 +298,21 @@ def score_from_pairs(risk, issues, pair_rows, categories):
     # V-009, not from the first member V-002).
     matched_groups = {group_of[vid] for vid in matched_verdicts if vid in group_of}
     tp = len(matched_issues)
-    fn = len(issues) - tp
+    # An issue whose pairs all failed to judge is unscored, not a FN:
+    # the review was never actually measured against it.
+    rows_by_issue: dict[int, list] = {}
+    for row in pair_rows:
+        rows_by_issue.setdefault(int(row["issue_idx"]), []).append(row)
+    unscored_issues = sum(
+        1 for idx in range(len(issues))
+        if idx not in matched_issues and rows_by_issue.get(idx)
+        and all(r.get("judgement") in ERROR_JUDGEMENTS
+                for r in rows_by_issue[idx]))
+    fn = len(issues) - tp - unscored_issues
     # One FP per non-matching group (not per verdict).
     fp_by_cat = {c: 0 for c in CATEGORIES}
     unmatched_fp = 0
+    unscored_verdicts = 0
     seen_reps = set(matched_groups)
     for v in risk:
         rep = group_of[v["id"]]
@@ -294,6 +325,9 @@ def score_from_pairs(risk, issues, pair_rows, categories):
             first_issue = min(int(r["issue_idx"]) for r in member_rows)
             cat = categories.get(first_issue, "undecided")
             fp_by_cat[cat] = fp_by_cat.get(cat, 0) + 1
+        elif any(error_by_verdict.get(m["id"])
+                 for m in risk if group_of[m["id"]] == rep):
+            unscored_verdicts += 1
         else:
             unmatched_fp += 1
     fp = sum(fp_by_cat.values()) + unmatched_fp
@@ -312,6 +346,9 @@ def score_from_pairs(risk, issues, pair_rows, categories):
     return {"tp": tp, "fp": fp, "fn": fn, "precision": p, "recall": r,
             "f1": f1, "duplicate_count": duplicate_count,
             "duplicate_of": duplicate_of, "unmatched_fp": unmatched_fp,
+            "judge_errors": judge_errors,
+            "unscored_issues": unscored_issues,
+            "unscored_verdicts": unscored_verdicts,
             "by_category": by_category}
 
 
@@ -412,6 +449,9 @@ def main():
             print(f"cal-{n}: TP={res['tp']} FP={res['fp']} FN={res['fn']} "
                   f"P={res['precision']} R={res['recall']} F1={res['f1']} "
                   f"dup={res.get('duplicate_count', 0)} "
+                  f"je={res.get('judge_errors', 0)} "
+                  f"unscored={res.get('unscored_issues', 0)}i/"
+                  f"{res.get('unscored_verdicts', 0)}v "
                   f"({res['judge_s']}s)", flush=True)
             all_results.setdefault("prs", {})[f"cal-{n}"] = res
     if not dry_run:
@@ -441,6 +481,15 @@ def main():
                                     for v in prs_scored.values()),
                                 "unmatched_fp": sum(
                                     v.get("unmatched_fp", 0)
+                                    for v in prs_scored.values()),
+                                "judge_errors": sum(
+                                    v.get("judge_errors", 0)
+                                    for v in prs_scored.values()),
+                                "unscored_issues": sum(
+                                    v.get("unscored_issues", 0)
+                                    for v in prs_scored.values()),
+                                "unscored_verdicts": sum(
+                                    v.get("unscored_verdicts", 0)
                                     for v in prs_scored.values()),
                                 "by_category": by_category}
         all_results["provider"] = provider

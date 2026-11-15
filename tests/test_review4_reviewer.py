@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import threading
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -355,7 +356,10 @@ class TestModelConfig(unittest.TestCase):
         ])
         content, tc, usage = mock.call([{"role": "user", "content": "hi"}])
         self.assertEqual(content, "first")
-        self.assertEqual(usage, {"prompt_tokens": 1})
+        # MockAdapter normalises usage to canonical keys (same contract
+        # as the real adapter).
+        self.assertEqual(usage, {"prompt_tokens": 1, "input_tokens": 1,
+                                 "output_tokens": 0})
         _, tc2, _ = mock.call([{"role": "user", "content": "hi"}])
         self.assertEqual(tc2[0]["name"], "get_report_page")
         self.assertEqual(tc2[0]["arguments"], {"page": 2})
@@ -761,6 +765,121 @@ class TestReviewer(unittest.TestCase):
                             and "garbage-one" in lim for lim in out["limitations"]))
         self.assertTrue(any("structured repair reply did not parse as verdict JSON" in lim
                             and "garbage-two" in lim for lim in out["limitations"]))
+
+
+class TestTokenMetering(unittest.TestCase):
+    def test_responses_usage_counts_tokens_in(self):
+        # Regression: the Responses API returns input_tokens, not
+        # prompt_tokens; the old code counted 0 and the 30k budget
+        # never fired.
+        mock = model_adapter.MockAdapter([
+            {"content": _verdicts_json(),
+             "usage": {"input_tokens": 5000, "output_tokens": 200}}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict(), "fix retry")
+        self.assertEqual(out["stats"]["tokens_in"], 5000)
+        self.assertEqual(out["stats"]["tokens_out"], 200)
+        self.assertGreater(out["stats"]["tokens_in_estimated"], 0)
+        self.assertIsNone(out["stats"]["context_window"])
+
+    def test_input_guard_refuses_oversized_first_message(self):
+        mock = model_adapter.MockAdapter([
+            {"content": _verdicts_json()}])
+        mock.config = types.SimpleNamespace(context_window=100,
+                                            max_tokens=10)
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict(), "fix retry")
+        self.assertEqual(len(mock.calls), 0)
+        self.assertEqual(out["stats"]["model_requests"], 0)
+        self.assertTrue(all(v["verdict"] == "undetermined"
+                            for v in out["verdicts"]))
+        self.assertTrue(all(v["undetermined_kind"] == "not_executed"
+                            for v in out["verdicts"]))
+        self.assertTrue(any("context window" in (lim or "")
+                            for lim in out["limitations"]))
+
+
+class TestUndeterminedKind(unittest.TestCase):
+    def test_model_undetermined_kind(self):
+        mock = model_adapter.MockAdapter([
+            {"content": _verdicts_json(undetermined_hunk=1)}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict(), "fix retry")
+        v1 = out["verdicts"][0]
+        self.assertEqual(v1["verdict"], "undetermined")
+        self.assertEqual(v1["undetermined_kind"], "model")
+        self.assertEqual(out["stats"]["undetermined_by_kind"], {"model": 1})
+
+    def test_fill_gaps_kinds(self):
+        rev = reviewer.Reviewer(model_adapter.MockAdapter([]))
+        hunks = [{"file": "a.ts", "hunk": 1, "header": "@@ -1 +1 @@",
+                  "page": 1}]
+        vs, _ = rev._fill_gaps([], hunks, "model error: boom")
+        self.assertEqual(vs[0]["undetermined_kind"], "failed")
+        vs, _ = rev._fill_gaps([], hunks, "model output unparseable")
+        self.assertEqual(vs[0]["undetermined_kind"], "failed")
+        vs, _ = rev._fill_gaps([], hunks, "reviewer budget")
+        self.assertEqual(vs[0]["undetermined_kind"], "not_executed")
+        vs, _ = rev._fill_gaps([], hunks, None)
+        self.assertEqual(vs[0]["undetermined_kind"], "not_executed")
+
+
+class TestReviewBatches(unittest.TestCase):
+    def _one_verdict_json(self, hunk, verdict="not_risk"):
+        header = ("@@ -1,3 +1,4 @@ " if hunk == 1
+                  else "@@ -10,2 +11,3 @@ export function sendMessage(msg: string) {")
+        v = {"id": "V-001",
+             "hunk_ref": {"file": "src/chat.ts", "hunk": hunk, "header": header},
+             "report_item_refs": ["R-001" if hunk == 1 else "R-002"],
+             "verdict": verdict, "scope": "introduced",
+             "reason": "safe", "missing": None}
+        return json.dumps({"verdicts": [v]}, ensure_ascii=False)
+
+    def test_two_batches_merge_and_coverage(self):
+        from review4 import batches
+        packet = diffparse.parse_diff(DIFF)
+        plan = batches.plan_batches(packet, max_hunks=1)
+        self.assertEqual(len(plan), 2)
+        mock = model_adapter.MockAdapter([
+            {"content": self._one_verdict_json(1, "risk")},
+            {"content": self._one_verdict_json(2)},
+        ])
+        rev = reviewer.Reviewer(mock)
+        persisted = []
+        out = rev.review_batches(DIFF, _report_dict(), plan,
+                                 on_batch=persisted.append)
+        self.assertEqual([v["id"] for v in out["verdicts"]], ["V-001", "V-002"])
+        self.assertEqual([v["verdict"] for v in out["verdicts"]],
+                         ["risk", "not_risk"])
+        self.assertEqual([c["status"] for c in out["coverage"]],
+                         ["judged", "judged"])
+        self.assertEqual([b["status"] for b in persisted],
+                         ["completed", "completed"])
+        self.assertEqual(out["stats"]["model_requests"], 2)
+        self.assertEqual(len(mock.calls), 2)
+
+    def test_reuse_skips_model_call(self):
+        from review4 import batches
+        packet = diffparse.parse_diff(DIFF)
+        plan = batches.plan_batches(packet, max_hunks=1)
+        reused = {"batch_id": "B-002", "status": "completed",
+                  "failure_reason": None,
+                  "verdicts": [json.loads(self._one_verdict_json(2))["verdicts"][0]],
+                  "limitations": [],
+                  "stats": {"model_requests": 1, "tokens_in": 10,
+                            "tokens_out": 5, "tokens_in_estimated": 10,
+                            "duration_ms": 1, "spot_checks_used": 0}}
+        mock = model_adapter.MockAdapter([
+            {"content": self._one_verdict_json(1, "risk")},
+        ])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review_batches(DIFF, _report_dict(), plan,
+                                 reuse={"B-002": reused})
+        self.assertEqual(len(mock.calls), 1)
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertEqual([c["status"] for c in out["coverage"]],
+                         ["judged", "judged"])
+        self.assertTrue(any(s["reused"] for s in rev.last_batch_summary))
 
 
 if __name__ == "__main__":

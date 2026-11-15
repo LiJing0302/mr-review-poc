@@ -15,7 +15,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from review4.model_adapter import (
-    ModelAdapter, ModelAdapterError, ModelConfig)
+    ModelAdapter, ModelAdapterError, ModelConfig, estimate_tokens,
+    normalize_usage)
 
 
 def _config():
@@ -167,6 +168,39 @@ class TestCurlFallback(unittest.TestCase):
             content, _, _ = ModelAdapter(_config()).call(
                 [{"role": "user", "content": "hi"}])
         self.assertEqual(content, "OK")
+
+
+class TestNormalizeUsage(unittest.TestCase):
+    def test_responses_keys(self):
+        u = normalize_usage({"input_tokens": 5000, "output_tokens": 200,
+                             "total_tokens": 5200})
+        self.assertEqual(u["input_tokens"], 5000)
+        self.assertEqual(u["output_tokens"], 200)
+        self.assertEqual(u["total_tokens"], 5200)
+
+    def test_completions_keys(self):
+        u = normalize_usage({"prompt_tokens": 100, "completion_tokens": 50})
+        self.assertEqual(u["input_tokens"], 100)
+        self.assertEqual(u["output_tokens"], 50)
+        self.assertEqual(u["prompt_tokens"], 100)
+
+    def test_empty_usage(self):
+        self.assertEqual(normalize_usage({}),
+                         {"input_tokens": 0, "output_tokens": 0})
+        self.assertEqual(normalize_usage(None),
+                         {"input_tokens": 0, "output_tokens": 0})
+
+
+class TestEstimateTokens(unittest.TestCase):
+    def test_chars_over_three(self):
+        self.assertEqual(estimate_tokens(
+            [{"role": "user", "content": "x" * 300}]), 100)
+
+    def test_tool_calls_counted(self):
+        self.assertGreater(estimate_tokens(
+            [{"role": "assistant", "content": None,
+              "tool_calls": [{"id": "1", "name": "get_report_page",
+                              "arguments": {"page": 2}}]}]), 0)
 
 
 if __name__ == "__main__":

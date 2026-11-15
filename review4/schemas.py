@@ -159,6 +159,17 @@ class Verdict:
                                     # preexisting_unaffected | out_of_scope
     reason: str = ""
     missing: str | None = None      # only for undetermined: what fact is missing
+    undetermined_kind: str = ""     # "" = n/a (risk/not_risk) or legacy;
+                                    # undetermined: model | not_executed | failed
+                                    #   model: the model judged it unjudgeable
+                                    #   not_executed: the run never reached it
+                                    #     (budget out, input guard, early submit)
+                                    #   failed: the run tried and broke
+                                    #     (model error, timeout, unparseable)
+    additional_hunk_refs: list = field(default_factory=list)
+                                    # extra hunks this verdict also covers
+                                    # (a risk spanning several hunks); the
+                                    # primary hunk stays in hunk_ref.
 
 
 @dataclass
@@ -168,6 +179,11 @@ class Review:
     limitations: list[str] = field(default_factory=list)
     stats: dict = field(default_factory=dict)   # model_requests, tokens_in/out,
                                                 # duration_ms, spot_checks_used
+    coverage: list[dict] = field(default_factory=list)
+                                                # one entry per diff hunk:
+                                                # {"hunk_ref", "status"} with
+                                                # status judged | not_executed
+                                                # | failed (see build_coverage)
     protocol: str = PROTOCOL
     protocol_version: str = PROTOCOL_VERSION
 
@@ -184,8 +200,47 @@ class Review:
         return cls(header=d.get("header", {}), verdicts=verdicts,
                    limitations=list(d.get("limitations", [])),
                    stats=dict(d.get("stats", {})),
+                   coverage=[dict(c) for c in d.get("coverage", [])],
                    protocol=d.get("protocol", PROTOCOL),
                    protocol_version=d.get("protocol_version", PROTOCOL_VERSION))
+
+
+COVERAGE_STATUSES = ("judged", "not_executed", "failed")
+
+
+def build_coverage(verdicts: list, hunk_refs: list) -> list[dict]:
+    """One coverage entry per diff hunk, derived from the verdicts.
+
+    judged: a verdict exists and it is not a gap-filled failure —
+      risk / not_risk, or undetermined-kind=model (the model looked
+      and could not decide).
+    not_executed: undetermined-kind=not_executed, or no verdict at all.
+    failed: undetermined-kind=failed (the run tried and broke).
+    No verdict id is stored (ids are renumbered by the assembler);
+    the dashboard joins coverage to verdicts by hunk_ref.
+    """
+    by_hunk: dict = {}
+    for v in verdicts or []:
+        h = (v or {}).get("hunk_ref") or {}
+        by_hunk[(h.get("file"), h.get("hunk"))] = v
+    out = []
+    for h in hunk_refs or []:
+        key = (h.get("file"), h.get("hunk"))
+        v = by_hunk.get(key)
+        if v is None:
+            status = "not_executed"
+        elif v.get("verdict") == "undetermined":
+            kind = v.get("undetermined_kind") or ""
+            status = ("failed" if kind == "failed"
+                      else "not_executed" if kind == "not_executed"
+                      else "judged")
+        else:
+            status = "judged"
+        out.append({"hunk_ref": {"file": h.get("file"), "hunk": h.get("hunk"),
+                                 "header": h.get("header"),
+                                 "page": h.get("page")},
+                    "status": status})
+    return out
 
 
 def validate_review(d: dict, report: dict | None = None) -> list[str]:
@@ -227,6 +282,14 @@ def validate_review(d: dict, report: dict | None = None) -> list[str]:
             errors.append(f"verdicts[{i}]: undetermined requires a missing string")
         if v.get("verdict") != "undetermined" and v.get("missing") is not None:
             errors.append(f"verdicts[{i}]: missing is only for undetermined")
+        kind = v.get("undetermined_kind", "")
+        if v.get("verdict") == "undetermined" and kind not in (
+                "model", "not_executed", "failed", ""):
+            errors.append(f"verdicts[{i}].undetermined_kind must be one of "
+                          f"model/not_executed/failed (\"\" = legacy)")
+        if v.get("verdict") != "undetermined" and kind not in ("", None):
+            errors.append(f"verdicts[{i}].undetermined_kind must be empty "
+                          f"unless undetermined")
         hunk = v.get("hunk_ref")
         if not isinstance(hunk, dict) or not isinstance(hunk.get("file"), str) \
                 or not isinstance(hunk.get("hunk"), int) or not isinstance(hunk.get("header"), str):
@@ -240,6 +303,29 @@ def validate_review(d: dict, report: dict | None = None) -> list[str]:
                     errors.append(f"verdicts[{i}] cites unknown report item {r}")
         if not isinstance(v.get("reason"), str) or not v["reason"]:
             errors.append(f"verdicts[{i}].reason must be a non-empty string")
+        extra = v.get("additional_hunk_refs", [])
+        if not isinstance(extra, list) or any(
+                not isinstance(x, dict) or not isinstance(x.get("file"), str)
+                or not isinstance(x.get("hunk"), int)
+                or not isinstance(x.get("header"), str) for x in extra):
+            errors.append(f"verdicts[{i}].additional_hunk_refs must be a "
+                          f"list of hunk refs")
+    coverage = d.get("coverage", [])
+    if not isinstance(coverage, list):
+        errors.append("coverage must be a list")
+    else:
+        for i, c in enumerate(coverage):
+            if not isinstance(c, dict):
+                errors.append(f"coverage[{i}] must be an object")
+                continue
+            hunk = c.get("hunk_ref")
+            if not isinstance(hunk, dict) or not isinstance(hunk.get("file"), str) \
+                    or not isinstance(hunk.get("hunk"), int) \
+                    or not isinstance(hunk.get("header"), str):
+                errors.append(f"coverage[{i}].hunk_ref must have file/hunk/header")
+            if c.get("status") not in COVERAGE_STATUSES:
+                errors.append(f"coverage[{i}].status must be one of "
+                              f"{COVERAGE_STATUSES}")
     return errors
 
 
@@ -255,6 +341,10 @@ class RunRecord:
     fact_queries: list[dict] = field(default_factory=list)  # module/query/rows/ms
     model_requests: list[dict] = field(default_factory=list)
     spot_checks: list[dict] = field(default_factory=list)
+    batches: list[dict] = field(default_factory=list)
+                                                # one summary per review batch:
+                                                # {batch_id, status, hunks,
+                                                #  verdicts, tokens_in/out}
     verification: dict = field(default_factory=dict)
     protocol: str = PROTOCOL
     protocol_version: str = PROTOCOL_VERSION
@@ -270,6 +360,7 @@ class RunRecord:
                    fact_queries=list(d.get("fact_queries", [])),
                    model_requests=list(d.get("model_requests", [])),
                    spot_checks=list(d.get("spot_checks", [])),
+                   batches=list(d.get("batches", [])),
                    verification=dict(d.get("verification", {})),
                    protocol=d.get("protocol", PROTOCOL),
                    protocol_version=d.get("protocol_version", PROTOCOL_VERSION))

@@ -38,7 +38,10 @@ def estimate_tokens(text: str) -> int:
 def item_token_cost(item) -> int:
     """Token cost of one report item (uses cost_tokens when set,
     otherwise estimates from summary + source + file + symbol)."""
-    cost = getattr(item, "cost_tokens", 0) or 0
+    if isinstance(item, dict):
+        cost = item.get("cost_tokens") or 0
+    else:
+        cost = getattr(item, "cost_tokens", 0) or 0
     if cost:
         return cost
     if isinstance(item, dict):

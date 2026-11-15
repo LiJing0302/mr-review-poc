@@ -13,6 +13,14 @@ Hard constraints (enforced here, not in the prompt):
   - at most max_requests model calls (default 20) and an overall time
     budget; when the budget runs out, unjudged hunks become undetermined
     (missing="reviewer budget").
+  - before every model call the input is estimated (chars/3) and
+    refused when estimate + output reserve exceeds the model's
+    context window, so a request that is certain to overflow never
+    spends tokens; the post-request usage is the billed truth.
+  - undetermined verdicts carry undetermined_kind: model (the model
+    judged it unjudgeable), not_executed (the run never reached it),
+    or failed (the run tried and broke). Gap-filled verdicts are
+    never silently the same as model-judged ones.
 
 Structured output (response_format) is used only on the final, tool-free
 call: it is never sent together with tools (some gateways reject the
@@ -24,7 +32,8 @@ import json
 import time
 
 from . import diffparse, schemas
-from .model_adapter import ModelAdapterError
+from .batches import batch_diff, batch_report_view
+from .model_adapter import ModelAdapterError, estimate_tokens
 
 VERDICTS = ("risk", "not_risk", "undetermined")
 SCOPES = ("introduced", "triggered", "expanded", "preexisting_unaffected", "out_of_scope")
@@ -188,6 +197,72 @@ def _is_schema_error(exc):
     return "invalid_json_schema" in str(exc).lower()
 
 
+def _usage_tokens(usage):
+    """Canonical input/output token counts from a usage dict.
+
+    Reads input_tokens/output_tokens first (Responses API, already
+    normalised by the adapter), falls back to prompt_tokens/
+    completion_tokens for adapters that return raw completions usage.
+    """
+    u = usage or {}
+    tokens_in = u.get("input_tokens")
+    if tokens_in is None:
+        tokens_in = u.get("prompt_tokens") or 0
+    tokens_out = u.get("output_tokens")
+    if tokens_out is None:
+        tokens_out = u.get("completion_tokens") or 0
+    return int(tokens_in), int(tokens_out)
+
+
+def _adapter_context(adapter):
+    """(context_window, output_reserve) from an adapter's config, if any.
+
+    Adapters without a config (test doubles) have no window: no guard,
+    only post-request accounting.
+    """
+    cfg = getattr(adapter, "config", None)
+    return (getattr(cfg, "context_window", None),
+            getattr(cfg, "max_tokens", None) or 8192)
+
+
+def _batch_status(verdicts, hunk_refs):
+    """Batch outcome from its verdicts: completed / partial / failed.
+
+    completed: every hunk judged (risk / not_risk, or undetermined
+      the model itself decided). failed: none judged. Otherwise
+      partial. The failure_reason (gap) carries the why.
+    """
+    judged = 0
+    by_hunk = {}
+    for v in verdicts or []:
+        h = (v or {}).get("hunk_ref") or {}
+        by_hunk[(h.get("file"), h.get("hunk"))] = v
+    for h in hunk_refs or []:
+        v = by_hunk.get((h.get("file"), h.get("hunk")))
+        if v is not None and (v.get("verdict") != "undetermined"
+                              or (v.get("undetermined_kind") or "") == "model"):
+            judged += 1
+    if judged == len(hunk_refs or []):
+        return "completed"
+    if judged == 0:
+        return "failed"
+    return "partial"
+
+
+def _kind_for_gap(gap_reason):
+    """Classify a gap-filled undetermined verdict.
+
+    failed: the run tried and broke (model error, unparseable output).
+    not_executed: the run never reached this hunk (budget out, input
+    guard refused, model submitted early, or no verdict at all).
+    """
+    if gap_reason is None:
+        return "not_executed"
+    if gap_reason.startswith("model error") or gap_reason == "model output unparseable":
+        return "failed"
+    return "not_executed"
+
+
 class Reviewer:
     """Single-model reviewer. Never reads the repository itself.
 
@@ -216,6 +291,7 @@ class Reviewer:
         self.structured_output = structured_output
         self.spot_check_log: list[dict] = []
         self.model_request_log: list[dict] = []
+        self.last_batch_summary: list[dict] = []
         self.stats: dict = {}
         self._last_call_attempts = 0
         self._final_error: str | None = None
@@ -223,10 +299,14 @@ class Reviewer:
 
     # -- prompt ---------------------------------------------------------
 
-    def build_prompt(self, diff, report_page, mr_description="", rules_text=""):
+    def build_prompt(self, diff, report_page, mr_description="", rules_text="",
+                     extra_context=""):
         """Build OpenAI-style messages: [system, user].
 
         report_page: {"items": [...], "unknown": [...], "page": int, "page_count": int}.
+        extra_context: extra instructions for this pass (e.g. which
+        hunks of the original diff this batch covers, with their
+        original numbers — a batch slice alone does not show them).
         """
         # NOTE: .replace, not .format — the prompt contains a literal JSON
         # example whose braces must not be treated as placeholders.
@@ -237,7 +317,8 @@ class Reviewer:
         user = (
             "# MR 描述\n" + (mr_description or "（无）") + "\n\n"
             "# 仓库规则（判断上下文，不是工具）\n" + (rules_text or "（无）") + "\n\n"
-            "# Diff（本次变更）\n```diff\n" + diff + "\n```\n\n"
+            + (f"# 本批范围\n{extra_context}\n\n" if extra_context else "")
+            + "# Diff（本次变更）\n```diff\n" + diff + "\n```\n\n"
             f"# 影响报告（第 {page} 页，共 {page_count} 页）\n"
             + _render_items(report_page.get("items")) + "\n\n"
             "# 未知清单（程序算不出来的东西）\n"
@@ -258,30 +339,196 @@ class Reviewer:
         if not snapshot_sha:
             raise ValueError("report header.snapshot_sha is required")
         report_sha = schemas.canonical_sha256(report)
-
-        page, limitations = self._initial_page(report)
-        messages = self.build_prompt(diff, page, mr_description, rules_text)
         self.spot_check_log = []
         self.model_request_log = []
+        state = {"requests_used": 0, "max_requests": self.max_requests}
+        context_window, _reserve = _adapter_context(self.model_adapter)
+        verdicts, limitations, stats, _gap = self._review_pass(
+            diff, report, hunks, mr_description, rules_text,
+            self.max_requests, state, started)
+        stats["context_window"] = context_window
+        return self._build_review(snapshot_sha, packet.sha256, report_sha,
+                                  verdicts, limitations, stats, hunks,
+                                  header, report)
+
+    def review_batches(self, diff_text, report, batches, page_resolver=None,
+                       on_batch=None, reuse=None, mr_description="",
+                       rules_text=""):
+        """Run one review as a sequence of batches.
+
+        Each batch gets its own model pass over its own diff slice and
+        report view; every batch is validated and persisted (via
+        on_batch) before the next starts, so a later failure never
+        loses earlier progress. Completed batches in `reuse`
+        ({batch_id: batch_result}) are taken as-is, with no model
+        call. page_resolver(batch) returns the get_report_page
+        callback for that batch (without it, paging stays global).
+        Returns the merged Review dict (verdicts renumbered in batch
+        order, coverage over all hunks). The merged stats sum the
+        per-batch stats.
+        """
+        started = time.monotonic()
+        packet = diffparse.parse_diff(diff_text)
+        hunks = packet.hunk_refs()
+        header = report.get("header") or {}
+        snapshot_sha = header.get("snapshot_sha") or ""
+        if not snapshot_sha:
+            raise ValueError("report header.snapshot_sha is required")
+        report_sha = schemas.canonical_sha256(report)
+        self.spot_check_log = []
+        self.model_request_log = []
+        self.last_batch_summary = []
+        state = {"requests_used": 0, "max_requests": self.max_requests}
+        context_window, _reserve = _adapter_context(self.model_adapter)
+        reuse = reuse or {}
+        per_batch_max = max(2, self.max_requests // max(1, len(batches)))
+        all_verdicts: list[dict] = []
+        all_limitations: list[str] = []
+        agg = {"model_requests": 0, "tokens_in": 0, "tokens_out": 0,
+               "tokens_in_estimated": 0}
+        saved_get_page = self.get_page
+        try:
+            for batch in batches:
+                bid = batch["id"]
+                reused = reuse.get(bid)
+                if isinstance(reused, dict) and reused.get("status") == "completed":
+                    verdicts = [dict(v) for v in reused.get("verdicts", [])]
+                    stats = dict(reused.get("stats", {}))
+                    batch_result = {
+                        "batch_id": bid, "status": "completed",
+                        "failure_reason": None, "verdicts": verdicts,
+                        "limitations": [f"batch {bid} reused from previous run"],
+                        "stats": stats, "reused": True}
+                else:
+                    view = batch_report_view(report, batch)
+                    if page_resolver is not None:
+                        self.get_page = page_resolver(batch)
+                    bdiff = batch_diff(diff_text, packet, batch)
+                    # A batch slice alone does not show a hunk's
+                    # original index within its file, so tell the model
+                    # explicitly which hunks (by original number) it
+                    # must judge, and to use those numbers in hunk_ref.
+                    note = ("本批只审以下 hunk（hunk 编号为原 diff 中的编号）：\n"
+                            + "\n".join(
+                                f"- {r['file']}#{r['hunk']} {r['header']}"
+                                for r in batch["hunk_refs"])
+                            + "\n只对这些 hunk 出 verdict；hunk_ref.hunk "
+                              "用上面给的编号，不要按本批内的顺序重编。")
+                    verdicts, limitations, stats, gap = self._review_pass(
+                        bdiff, view, batch["hunk_refs"], mr_description,
+                        rules_text, per_batch_max, state, started,
+                        extra_context=note)
+                    batch_result = {
+                        "batch_id": bid,
+                        "status": _batch_status(verdicts, batch["hunk_refs"]),
+                        "failure_reason": gap, "verdicts": verdicts,
+                        "limitations": limitations, "stats": stats,
+                        "reused": False}
+                    if on_batch is not None:
+                        on_batch(batch_result)
+                all_verdicts.extend(batch_result["verdicts"])
+                all_limitations.extend(batch_result["limitations"])
+                for key in agg:
+                    agg[key] += int(batch_result["stats"].get(key) or 0)
+                self.last_batch_summary.append({
+                    "batch_id": bid, "status": batch_result["status"],
+                    "hunks": len(batch["hunk_refs"]),
+                    "verdicts": len(batch_result["verdicts"]),
+                    "tokens_in": int(batch_result["stats"].get("tokens_in") or 0),
+                    "tokens_out": int(batch_result["stats"].get("tokens_out") or 0),
+                    "reused": bool(batch_result.get("reused"))})
+        finally:
+            self.get_page = saved_get_page
+        for i, v in enumerate(all_verdicts):
+            v["id"] = f"V-{i + 1:03d}"
+        stats = dict(agg, duration_ms=int((time.monotonic() - started) * 1000),
+                     spot_checks_used=len(self.spot_check_log),
+                     context_window=context_window)
+        return self._build_review(snapshot_sha, packet.sha256, report_sha,
+                                  all_verdicts, all_limitations, stats, hunks,
+                                  header, report)
+
+    def _build_review(self, snapshot_sha, diff_sha, report_sha, verdicts,
+                      limitations, stats, hunks, header, report):
+        """Assemble the Review dict: coverage, kind counts, self-check."""
+        partial = bool(limitations) or bool(header.get("partial"))
+        by_kind: dict[str, int] = {}
+        for v in verdicts:
+            if v["verdict"] == "undetermined":
+                k = v.get("undetermined_kind") or ""
+                by_kind[k] = by_kind.get(k, 0) + 1
+        stats = dict(stats)
+        stats["undetermined_by_kind"] = by_kind
+        review = schemas.Review(
+            header={"snapshot_sha": snapshot_sha, "diff_sha": diff_sha,
+                    "report_sha": report_sha, "partial": partial},
+            verdicts=[schemas.Verdict(**v) for v in verdicts],
+            limitations=list(limitations),
+            stats=stats,
+            coverage=schemas.build_coverage(verdicts, hunks),
+        )
+        review_d = review.to_dict()
+        errors = schemas.validate_review(review_d, report)
+        if errors:
+            # Should not happen; never crash, mark partial instead.
+            review_d["header"]["partial"] = True
+            review_d["limitations"].extend(f"review self-check: {e}" for e in errors)
+        self.stats = dict(review_d["stats"])
+        return review_d
+
+    def _review_pass(self, diff_text, report_view, hunks, mr_description,
+                     rules_text, max_requests_per_pass, state, started,
+                     extra_context=""):
+        """One model pass over a diff slice (whole MR or one batch).
+
+        state: {"requests_used", "max_requests"} shared across passes
+        of one MR (the MR-level request budget). Returns (verdicts,
+        limitations, stats, gap_reason). stats carry per-pass counts;
+        spot_checks_used is per-pass (spot-check log length delta).
+        report_view is the report the model sees (whole report, or a
+        batch view); hunks are the hunks this pass must judge.
+        """
+        page, limitations = self._initial_page(report_view)
+        messages = self.build_prompt(diff_text, page, mr_description, rules_text,
+                                     extra_context=extra_context)
         tokens_in = tokens_out = 0
+        tokens_in_estimated = 0
         requests = 0
         gap_reason = None
         verdicts_raw = None
         unparsed_text = None
+        # Context budget (pre-request estimate vs post-request actual).
+        context_window, output_reserve = _adapter_context(self.model_adapter)
+        checks_before = len(self.spot_check_log)
 
-        while requests < self.max_requests and not self._time_up(started):
+        while (requests < max_requests_per_pass
+               and state["requests_used"] < state["max_requests"]
+               and not self._time_up(started)):
+            est, over, over_reason = self._check_input_budget(
+                messages, context_window, output_reserve)
+            if over:
+                self.model_request_log.append(
+                    {"n": requests + 1, "tool_calls": 0,
+                     "estimated_input_tokens": est, "refused": over_reason})
+                gap_reason = f"input over context window: {over_reason}"
+                break
+            tokens_in_estimated += est
             try:
                 content, tool_calls, usage = self._call_model(
                     messages, tools=TOOLS)
             except ModelAdapterError as e:
                 requests += self._last_call_attempts
+                state["requests_used"] += self._last_call_attempts
                 gap_reason = f"model error: {str(e)[:200]}"
                 break
             requests += self._last_call_attempts
-            tokens_in += int((usage or {}).get("prompt_tokens") or 0)
-            tokens_out += int((usage or {}).get("completion_tokens") or 0)
+            state["requests_used"] += self._last_call_attempts
+            t_in, t_out = _usage_tokens(usage)
+            tokens_in += t_in
+            tokens_out += t_out
             self.model_request_log.append(
                 {"n": requests, "tool_calls": len(tool_calls or []),
+                 "estimated_input_tokens": est,
                  "usage": dict(usage or {})})
             messages.append(self._assistant_message(content, tool_calls))
             if not tool_calls:
@@ -293,23 +540,36 @@ class Reviewer:
                 unparsed_text = content or ""
                 break
             for tc in tool_calls:
-                result = self._execute_tool(tc, report, hunks)
+                result = self._execute_tool(tc, report_view, hunks)
                 messages.append({"role": "tool", "tool_call_id": tc.get("id") or "",
                                  "content": result})
 
         if verdicts_raw is None and gap_reason is None:
-            if requests >= self.max_requests or self._time_up(started):
+            if (requests >= max_requests_per_pass
+                    or state["requests_used"] >= state["max_requests"]
+                    or self._time_up(started)):
                 gap_reason = "reviewer budget"
             else:
-                verdicts_raw, f_usage, f_attempts = self._final_structured_call(messages)
-                requests += f_attempts
-                tokens_in += int((f_usage or {}).get("prompt_tokens") or 0)
-                tokens_out += int((f_usage or {}).get("completion_tokens") or 0)
-                if verdicts_raw is None:
-                    if getattr(self, "_final_error", None):
-                        gap_reason = f"model error: {self._final_error[:200]}"
-                    else:
-                        gap_reason = "model output unparseable"
+                est, over, over_reason = self._check_input_budget(
+                    messages, context_window, output_reserve)
+                if over:
+                    self.model_request_log.append(
+                        {"n": requests + 1, "tool_calls": 0,
+                         "estimated_input_tokens": est, "refused": over_reason})
+                    gap_reason = f"input over context window: {over_reason}"
+                else:
+                    tokens_in_estimated += est
+                    verdicts_raw, f_usage, f_attempts = self._final_structured_call(messages)
+                    requests += f_attempts
+                    state["requests_used"] += f_attempts
+                    t_in, t_out = _usage_tokens(f_usage)
+                    tokens_in += t_in
+                    tokens_out += t_out
+                    if verdicts_raw is None:
+                        if getattr(self, "_final_error", None):
+                            gap_reason = f"model error: {self._final_error[:200]}"
+                        else:
+                            gap_reason = "model output unparseable"
 
         # Record unparsed model output (truncated) so a future parse
         # failure can be diagnosed instead of guessed at. Verdict text
@@ -323,37 +583,44 @@ class Reviewer:
                         f"{label} did not parse as verdict JSON "
                         f"(first 4000 chars): {raw[:4000]}")
 
-        verdicts, dropped = self._normalize_verdicts(verdicts_raw, report, hunks)
+        verdicts, dropped = self._normalize_verdicts(verdicts_raw, report_view, hunks)
         for note in dropped:
             limitations.append(note)
         verdicts, gap_notes = self._fill_gaps(verdicts, hunks, gap_reason)
         limitations.extend(gap_notes)
 
-        duration_ms = int((time.monotonic() - started) * 1000)
-        partial = bool(limitations) or bool(header.get("partial"))
-        review = schemas.Review(
-            header={"snapshot_sha": snapshot_sha, "diff_sha": packet.sha256,
-                    "report_sha": report_sha, "partial": partial},
-            verdicts=[schemas.Verdict(**v) for v in verdicts],
-            limitations=limitations,
-            stats={"model_requests": requests, "tokens_in": tokens_in,
-                   "tokens_out": tokens_out, "duration_ms": duration_ms,
-                   "spot_checks_used": len(self.spot_check_log)},
-        )
-        review_d = review.to_dict()
-        errors = schemas.validate_review(review_d, report)
-        if errors:
-            # Should not happen; never crash, mark partial instead.
-            review_d["header"]["partial"] = True
-            review_d["limitations"].extend(f"review self-check: {e}" for e in errors)
-        self.stats = dict(review_d["stats"])
-        return review_d
+        stats = {"model_requests": requests, "tokens_in": tokens_in,
+                 "tokens_out": tokens_out,
+                 "duration_ms": int((time.monotonic() - started) * 1000),
+                 "spot_checks_used": len(self.spot_check_log) - checks_before,
+                 # tokens_in is the billed actual (sum of per-call
+                 # usage); tokens_in_estimated is the pre-request
+                 # estimate sum. Cumulative billing is not the same
+                 # metric as single-request context length.
+                 "tokens_in_estimated": tokens_in_estimated}
+        return verdicts, limitations, stats, gap_reason
 
     # -- helpers ----------------------------------------------------------
 
     def _time_up(self, started) -> bool:
         return (self.max_seconds is not None
                 and time.monotonic() - started >= self.max_seconds)
+
+    def _check_input_budget(self, messages, context_window, output_reserve):
+        """Pre-request estimate vs context window.
+
+        Returns (estimate, over: bool, reason: str|None). The estimate
+        cannot guarantee fit (chars/3 under-counts non-ASCII), so this
+        only refuses requests that are certainly too big; the
+        post-request usage is the billed truth. No context window
+        (None) means no guard.
+        """
+        est = estimate_tokens(messages)
+        if context_window and est + output_reserve > context_window:
+            return est, True, (
+                f"input estimate {est} + output reserve {output_reserve} "
+                f"exceeds context window {context_window}")
+        return est, False, None
 
     def _supports_structured(self) -> bool:
         return bool(getattr(self.model_adapter, "supports_structured_output", True))
@@ -672,6 +939,7 @@ class Reviewer:
                 "report_item_refs": kept_refs,
                 "verdict": verdict, "scope": scope,
                 "reason": reason, "missing": missing,
+                "undetermined_kind": "model" if verdict == "undetermined" else "",
             })
         return verdicts, dropped
 
@@ -702,6 +970,7 @@ class Reviewer:
                 "report_item_refs": [], "verdict": "undetermined",
                 "scope": "introduced", "reason": "模型未对该 hunk 给出判断",
                 "missing": missing,
+                "undetermined_kind": _kind_for_gap(gap_reason),
             })
             notes.append(f"hunk {h['file']}:{h['hunk']} unjudged ({missing})")
         return verdicts, notes
