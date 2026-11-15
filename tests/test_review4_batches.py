@@ -3,7 +3,9 @@
 - plan_batches: file grouping, hunk cap, chars cap, oversized hunk alone.
 - batch_diff: verbatim slice, re-parses to the same hunk refs.
 - batch_report_view: items filtered to batch files, unknown kept.
-- review_with_batches: per-batch persistence + resume of completed batches.
+- review_with_batches: batching DISABLED 2026-11-15 (user decision) —
+  always a single classic pass; batch planning/persistence machinery
+  (batches.py, reviewer.review_batches) kept for the later rework.
 No network, no API key.
 """
 import hashlib
@@ -145,15 +147,16 @@ class TestBatchReportView(unittest.TestCase):
 
 
 class TestReviewWithBatches(unittest.TestCase):
-    def test_persists_and_resumes(self):
-        # 21 hunks in one file -> 2 batches under the default 20 cap.
+    def test_batching_disabled_single_pass(self):
+        # Batching disabled 2026-11-15 (user decision): 21 hunks in one
+        # file would plan 2 batches, but review_with_batches must run a
+        # single classic pass over the whole diff and write no batch files.
         text = _diff(1, 21)
         packet = diffparse.parse_diff(text)
         report = _report_dict(["src/f0.ts"])
-        first = [("src/f0.ts", h) for h in range(1, 21)]
+        all_hunks = [("src/f0.ts", h) for h in range(1, 22)]
         mock = model_adapter.MockAdapter([
-            {"content": _verdicts_json(first)},
-            {"content": _verdicts_json([("src/f0.ts", 21)])},
+            {"content": _verdicts_json(all_hunks)},
         ])
         rev = reviewer.Reviewer(mock)
         with tempfile.TemporaryDirectory() as tmp:
@@ -166,18 +169,12 @@ class TestReviewWithBatches(unittest.TestCase):
                              [f"V-{i + 1:03d}" for i in range(21)])
             self.assertEqual([c["status"] for c in review["coverage"]],
                              ["judged"] * 21)
-            self.assertEqual(sorted(p.name for p in bdir.iterdir()),
-                             ["B-001.json", "B-002.json"])
-            self.assertEqual(len(mock.calls), 2)
-            # Second run reuses both completed batches: no model calls.
-            mock2 = model_adapter.MockAdapter([])
-            rev2 = reviewer.Reviewer(mock2)
-            review2, summary2 = review_with_batches(
-                rev2, diff_text=text, report=report, packet=packet,
-                batches_dir=bdir)
-            self.assertEqual(len(mock2.calls), 0)
-            self.assertEqual(len(review2["verdicts"]), 21)
-            self.assertTrue(all(s["reused"] for s in summary2))
+            self.assertEqual(len(mock.calls), 1)
+            self.assertFalse(bdir.exists())
+            self.assertEqual(len(summary), 1)
+            self.assertEqual(summary[0]["hunks"], 21)
+            self.assertEqual(summary[0]["status"], "completed")
+            self.assertFalse(summary[0]["reused"])
 
 
 if __name__ == "__main__":

@@ -13,7 +13,8 @@ Output kinds:
 The head/base symbol tables are stored in ctx.shared ("symbols" and
 "base_symbols") so later modules reuse one parse; ctx.shared also gets
 "changed_symbols" (added + modified, with file/line) for impact_graph
-and test_mapping.
+and test_mapping, "imports" (head import lists per changed file) for
+import_cycles, and "strings" (head UI strings per changed file) for i18n.
 
 When node/typescript is unavailable the module returns status=skipped
 with a reason; it never fabricates symbols.
@@ -28,18 +29,23 @@ import tempfile
 import time
 from pathlib import Path
 
+from .. import langspec
 from ..schemas import ReportItem
 from ..scratch import scratch_root
 from ..snapshot import resolve_tool
 from .base import CmdResult, ModuleResult, ModuleContext, failed, log_query, run_cmd, skipped
 
 _HELPER = Path(__file__).resolve().parent.parent / "ts_ast.js"
-_TS_EXTS = (".ts", ".tsx")
 _DEFAULT_NAME = ("DEFAULT", "_DEFAULT")
 
 
 def _is_ts(path: str | None) -> bool:
-    return bool(path) and path.endswith(_TS_EXTS) and not path.endswith(".d.ts")
+    """True for files the TS AST helper can parse: claimed by a spec
+    whose ast_helper is ts_ast, excluding declaration files."""
+    if not path or path.endswith(".d.ts"):
+        return False
+    spec = langspec.spec_for_path(path)
+    return spec is not None and spec.ast_helper == "ts_ast"
 
 
 def _is_default_name(name: str) -> bool:
@@ -55,8 +61,12 @@ def _key(sym: dict) -> tuple:
     return (sym.get("parent") or "", sym["kind"], sym["name"])
 
 
-def _run_helper(node_bin: str, node_path: str, files: list[str]) -> dict:
-    """Run ts_ast.js on `files`; returns the parsed JSON output."""
+def run_ts_ast(node_bin: str, node_path: str, files: list[str]) -> dict:
+    """Run ts_ast.js on `files`; returns the parsed JSON output.
+
+    Public helper: other modules (import_cycles) reuse it to parse files
+    that ast_changes did not see (unchanged files on the import graph).
+    """
     env = dict(os.environ)
     env["NODE_PATH"] = node_path
     res = run_cmd([node_bin, str(_HELPER), *files], timeout=120, env=env)
@@ -68,6 +78,9 @@ def _run_helper(node_bin: str, node_path: str, files: list[str]) -> dict:
         return json.loads(res.stdout)
     except json.JSONDecodeError as e:
         raise RuntimeError(f"ts_ast.js output is not JSON: {e}")
+
+
+_run_helper = run_ts_ast
 
 
 def _read_lines(path: str) -> list[str]:
@@ -177,6 +190,20 @@ def run(ctx: ModuleContext) -> ModuleResult:
                 table[rel] = syms
             return table
 
+        def imports_of(out: dict, rels: list[str]) -> dict[str, list[dict]]:
+            """Map rel path -> import list (head only; used by import_cycles)."""
+            table: dict[str, list[dict]] = {}
+            for entry, rel in zip(out.get("files", []), rels):
+                table[rel] = [dict(i) for i in entry.get("imports", [])]
+            return table
+
+        def strings_of(out: dict, rels: list[str]) -> dict[str, list[dict]]:
+            """Map rel path -> UI strings (head only; used by i18n)."""
+            table: dict[str, list[dict]] = {}
+            for entry, rel in zip(out.get("files", []), rels):
+                table[rel] = [dict(s) for s in entry.get("strings", [])]
+            return table
+
         head_roots = {rel: str(snap_dir / rel) for rel in head_rel}
         base_roots = {rel: str(Path(tmpdir) / rel) for rel in base_rel}
         head_table = build(head_out, head_rel, head_roots)
@@ -184,6 +211,8 @@ def run(ctx: ModuleContext) -> ModuleResult:
 
         ctx.shared["symbols"] = head_table
         ctx.shared["base_symbols"] = base_table
+        ctx.shared["imports"] = imports_of(head_out, head_rel)
+        ctx.shared["strings"] = strings_of(head_out, head_rel)
 
         items: list[ReportItem] = []
         changed_symbols: list[dict] = []

@@ -1,0 +1,17 @@
+# 弱哈希算法 md5/sha1（确定性模式）。
+#
+# crypto.createHash("md5") / ("sha1")：两者都已被碰撞攻击攻破，不应用于
+# 密码、签名、完整性校验。只命中算法名是 md5/sha1 字面量的；变量传算法名
+# 时不命中（静态看不出值），留给评审员。sha256 及以上不命中。
+id: weak-hash
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "弱哈希算法 md5/sha1 已被碰撞攻击攻破，请改用 sha256 及以上"
+pattern:
+  any:
+    - pattern: $OBJ.createHash($ALGO)
+    - pattern: createHash($ALGO)
+constraints:
+  ALGO:
+    regex: ^["'](md5|sha1)["']$

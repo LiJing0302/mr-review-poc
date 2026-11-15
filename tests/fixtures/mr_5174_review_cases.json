@@ -33,14 +33,6 @@
           "kind": "caller",
           "module": "impact_graph",
           "symbol": null
-        },
-        {
-          "description": "会话恢复的默认行为/契约：重挂载后是否恢复会话（无明确契约时属显式未知）",
-          "file": null,
-          "id": "F-CL-04",
-          "kind": "default",
-          "module": "contracts",
-          "symbol": null
         }
       ],
       "hunks": [],
@@ -67,14 +59,6 @@
           "id": "F-MT-02",
           "kind": "component",
           "module": "ast_changes",
-          "symbol": null
-        },
-        {
-          "description": "测试断言与组件实现的一致性对照（不一致即候选）",
-          "file": null,
-          "id": "F-MT-03",
-          "kind": "assertion",
-          "module": "contracts",
           "symbol": null
         }
       ],
@@ -103,14 +87,6 @@
           "kind": "caller",
           "module": "impact_graph",
           "symbol": null
-        },
-        {
-          "description": "生产入口：Mock 是否接入生产入口（需求与生产入口未知时属显式未知）",
-          "file": null,
-          "id": "F-MD-03",
-          "kind": "entry",
-          "module": "contracts",
-          "symbol": null
         }
       ],
       "hunks": [],
@@ -137,14 +113,6 @@
           "id": "F-CA-02",
           "kind": "api_call",
           "module": "impact_graph",
-          "symbol": null
-        },
-        {
-          "description": "后端方法与契约：GET/SSE 对应的后端方法与请求/响应契约",
-          "file": null,
-          "id": "F-CA-03",
-          "kind": "contract",
-          "module": "contracts",
           "symbol": null
         },
         {

@@ -4,8 +4,7 @@ Sorting follows IMPLEMENTATION.md §4.5 (starting values, to be calibrated
 on !5174 replays):
   1. tsc type breaks
   2. signature change with many callers
-  3. default-value semantic change + contract evidence
-     (default_modified, contract_order, contract_default)
+  3. default-value semantic change (default_modified)
   4. unknown list
   5. the rest, weighted by caller count + no-test coverage
 
@@ -69,25 +68,30 @@ def _rank(item, caller_counts: dict[str, int]) -> tuple:
     summary = item.summary if not isinstance(item, dict) else item.get("summary", "")
     file = (item.file if not isinstance(item, dict) else item.get("file")) or ""
     line = (item.line if not isinstance(item, dict) else item.get("line")) or 0
-    if kind == "type_break":
+    if kind in ("type_break", "secret"):
+        # A type break and a leaked credential are the most urgent items.
         return (0, 0, file, line, sym or "")
     if kind == "symbol_modified" and caller_counts.get(sym or "", 0) >= _MANY_CALLERS:
         return (1, -caller_counts[sym], file, line, sym or "")
     if kind == "default_modified":
         return (2, 0, file, line, sym or "")
-    if kind in ("contract_order", "contract_default"):
-        # Contract evidence is what lets the reviewer judge a semantic
-        # change, so it rides with the default-change tier.
-        return (2, 0, file, line, sym or "")
-    if kind in ("symbol_modified", "symbol_added", "symbol_deleted"):
+    if kind in ("symbol_modified", "symbol_added", "symbol_deleted",
+                "import_cycle"):
         return (3, 0, file, line, sym or "")
-    if kind in ("caller", "callee", "impact"):
+    if kind in ("caller", "callee", "impact", "local_capture"):
         return (4, 0, file, line, sym or "")
     if kind == "test":
         # No-test coverage first within the test group.
         no_test = 0 if "no direct test" in (summary or "") else 1
         return (5, no_test, file, line, sym or "")
-    return (6, 0, file, line, sym or "")
+    # Everything else (Phase 1 kinds + rule hits), sub-ordered so the
+    # reviewer sees deterministic rule hits first, then lint, then build
+    # config, then i18n.
+    _sub = {"rule_hit": 0, "unused": 1, "unreachable": 1,
+            "build_setting": 2, "dependency": 2, "script": 2,
+            "build_config_changed": 2, "i18n_missing_key": 3,
+            "hardcoded_string": 3}
+    return (6, _sub.get(kind, 4), file, line, sym or "")
 
 
 def sort_items(items) -> list:

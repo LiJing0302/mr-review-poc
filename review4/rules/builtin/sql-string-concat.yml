@@ -1,0 +1,17 @@
+# SQL 语句字符串拼接（确定性模式）。
+#
+# db.query 里拼进变量的 SELECT/INSERT/UPDATE/DELETE：字符串拼接（+）或
+# 模板插值（${}）把外部输入直接拼进 SQL，就是注入口。只命中语句里含拼接
+# 或插值的；纯静态语句与 ? 占位参数化写法不命中。全污点追踪不在此列。
+id: sql-string-concat
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "SQL 语句用字符串拼接/模板插值拼了变量，请改用 ? 占位参数"
+pattern:
+  any:
+    - pattern: $DB.query($SQL)
+    - pattern: $DB.query($SQL, $$$REST)
+constraints:
+  SQL:
+    regex: (?i)(SELECT|INSERT|UPDATE|DELETE).*(\+|\$\{)

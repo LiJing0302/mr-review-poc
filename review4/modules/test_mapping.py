@@ -20,6 +20,7 @@ import re
 import time
 from pathlib import Path
 
+from .. import langspec
 from ..schemas import ReportItem
 from ..snapshot import resolve_tool
 from .base import ModuleContext, ModuleResult, log_query, run_cmd
@@ -32,18 +33,24 @@ def _is_test_file(path: str) -> bool:
 
 
 def _convention_tests(snapshot_dir: Path, rel: str) -> list[str]:
-    """Test files implied by naming convention (must exist on disk)."""
+    """Test files implied by naming convention (must exist on disk).
+    Suffixes and test dirs come from the file's language spec."""
+    spec = langspec.spec_for_path(rel)
+    if spec is None or not spec.test_suffixes:
+        return []
     p = Path(rel)
     stem = p.name.rsplit(".", 1)[0]
-    candidates = [
-        str(p.parent / f"{stem}.test.ts"),
-        str(p.parent / f"{stem}.test.tsx"),
-        str(p.parent / f"{stem}.spec.ts"),
-        str(p.parent / f"{stem}.spec.tsx"),
-        str(p.parent / "__tests__" / f"{stem}.test.ts"),
-        str(p.parent / "__tests__" / f"{stem}.test.tsx"),
-    ]
+    candidates = [str(p.parent / f"{stem}{suffix}")
+                  for suffix in spec.test_suffixes]
+    for d in spec.test_dirs:
+        candidates.extend(str(p.parent / d / f"{stem}{suffix}")
+                          for suffix in spec.test_suffixes)
     return [c for c in candidates if (snapshot_dir / c).is_file()]
+
+
+def _has_test_conventions(path: str) -> bool:
+    spec = langspec.spec_for_path(path)
+    return spec is not None and bool(spec.test_suffixes)
 
 
 def run(ctx: ModuleContext) -> ModuleResult:
@@ -54,7 +61,7 @@ def run(ctx: ModuleContext) -> ModuleResult:
     snap_dir = Path(ctx.snapshot_dir)
 
     changed_files = [f for f in ctx.diff.changed_files()
-                     if f and f.endswith((".ts", ".tsx")) and not _is_test_file(f)]
+                     if f and _has_test_conventions(f) and not _is_test_file(f)]
     changed_symbols = [s for s in (ctx.shared.get("changed_symbols") or [])
                        if not _is_test_file(s.get("file", ""))]
     if not changed_files and not changed_symbols:

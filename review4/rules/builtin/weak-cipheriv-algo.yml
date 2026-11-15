@@ -1,0 +1,18 @@
+# createCipheriv 配弱算法 DES/RC4（确定性模式）。
+#
+# DES 密钥只有 56 位、RC4 有已知偏差攻击，配在 createCipheriv 里同样弱。
+# 只命中算法名是 DES/RC4 字面量（des-cbc、des-ede3-cbc、rc4 等前缀命中）；
+# 变量传算法名时不命中，留给评审员。Math.random 不在此列：随机数用途
+# 静态看不出来（抽奖和密钥完全是两回事），报了全是噪音。
+id: weak-cipheriv-algo
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "createCipheriv 配了弱算法 DES/RC4，请改用 aes-256-gcm 等"
+pattern:
+  any:
+    - pattern: $OBJ.createCipheriv($ALGO, $$$REST)
+    - pattern: createCipheriv($ALGO, $$$REST)
+constraints:
+  ALGO:
+    regex: ^["'](des|rc4)

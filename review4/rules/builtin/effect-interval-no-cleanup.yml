@@ -1,0 +1,27 @@
+# effect 里建了 setInterval 却没有清理（确定性模式）。
+#
+# useEffect 回调里调 setInterval 但没有 return 清理函数：组件卸载后定时器
+# 继续跑，回调里读到的 state/props 是旧的（闭包旧值），还会 setState 已
+# 卸载的组件。只命中定时器写在 effect 回调里的写法；定时器包在回调内的
+# 嵌套函数里时也可能命中（取的是最近的无 return 箭头祖先），留给评审员
+# 判断。effect 回调不是箭头函数时不命中。命中节点是 setInterval 调用本身
+#（行号即新增的那行），不是整个 useEffect。
+id: effect-interval-no-cleanup
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "useEffect 里建了 setInterval 却没有 return 清理函数，卸载后定时器继续跑"
+pattern:
+  all:
+    - pattern: setInterval($$$ARGS)
+    - inside:
+        kind: arrow_function
+        stopBy: end
+        not:
+          has:
+            kind: statement_block
+            has:
+              kind: return_statement
+    - inside:
+        pattern: useEffect($FN, $DEPS)
+        stopBy: end

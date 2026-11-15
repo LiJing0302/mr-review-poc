@@ -21,6 +21,20 @@ BUILTIN_IDS = {
     "no-direct-async-storage",
     "subscribe-return-discarded",
     "no-new-any",
+    # Phase 1 defect coverage (2026-11-15): items 29-34, 41, 42.
+    "tautological-condition",
+    "assignment-in-condition",
+    "effect-interval-no-cleanup",
+    "effect-listener-no-cleanup",
+    "floating-promise",
+    "infinite-loop-no-exit",
+    "recursion-no-base-case",
+    "duplicate-call-same-block",
+    "dangerous-inner-html",
+    "sql-string-concat",
+    "weak-hash",
+    "deprecated-create-cipher",
+    "weak-cipheriv-algo",
 }
 
 NAV_CODE = """export function a(navigation: any, id: string) {
@@ -119,13 +133,203 @@ TSX_CODE = """export function Screen(navigation: any, id: string) {
 """
 
 ALL_CODE = """import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useEffect } from "react";
+import crypto from "crypto";
 export async function load(navigation: Nav, url: string, store: Store, fn: () => void) {
   navigation.navigate('Detail' + 'x');
   await fetch(url);
   await AsyncStorage.getItem('k');
   store.subscribe(fn);
   const v: any = 1;
+  fetch(url);
+  if (true) { return v; }
   return v;
+}
+export function conds(x: number, y: number) {
+  if (x = 5) { return x; }
+  return y;
+}
+export function eff() {
+  useEffect(() => {
+    const id = setInterval(() => console.log("t"), 1000);
+  }, []);
+  useEffect(() => {
+    window.addEventListener("resize", () => console.log("r"));
+  }, []);
+  return null;
+}
+export function loops() {
+  for (;;) { console.log("loop"); }
+}
+export function rec(n: number) {
+  return rec(n - 1);
+}
+export function dups() {
+  foo(1);
+  foo(1);
+  return 0;
+}
+export async function sql(db: any, id: string) {
+  return db.query("SELECT * FROM t WHERE id = " + id);
+}
+export function hashes(input: string) {
+  return crypto.createHash("md5").update(input).digest("hex");
+}
+export function ciphers(key: string, iv: string) {
+  const c1 = crypto.createCipher("aes-128-ecb", key);
+  const c2 = crypto.createCipheriv("des-cbc", key, iv);
+  return [c1, c2];
+}
+"""
+
+ALL_TSX_CODE = """import React from "react";
+export function View(props: { html: string }) {
+  return <div dangerouslySetInnerHTML={{ __html: props.html }} />;
+}
+"""
+
+TAUT_CODE = """export function a(cond: boolean) {
+  if (true) { return 1; }
+  if (false) { return 2; }
+  if (cond) { return 3; }
+  while (true) { break; }
+  while (cond) { break; }
+  return 0;
+}
+"""
+
+ASSIGN_CODE = """export function a(x: number, y: number) {
+  if (x = 5) { return 1; }
+  if (x == 5) { return 2; }
+  if ((x = 6) === y) { return 3; }
+  while (y = 7) { break; }
+  return 0;
+}
+"""
+
+EFFECT_TIMER_CODE = """import { useEffect } from "react";
+export function a() {
+  useEffect(() => {
+    const id = setInterval(() => console.log("tick"), 1000);
+  }, []);
+  useEffect(() => {
+    const id = setInterval(() => console.log("tick"), 1000);
+    return () => clearInterval(id);
+  }, []);
+  useEffect(() => { console.log("ok"); }, []);
+  return null;
+}
+"""
+
+EFFECT_LISTENER_CODE = """import { useEffect } from "react";
+export function a() {
+  useEffect(() => {
+    window.addEventListener("resize", () => console.log("r"));
+  }, []);
+  useEffect(() => {
+    window.addEventListener("resize", () => console.log("r"));
+    return () => window.removeEventListener("resize", () => {});
+  }, []);
+  return null;
+}
+"""
+
+FLOAT_CODE = """export async function a(url: string) {
+  fetch(url);
+  const r = await fetch(url);
+  fetch(url).then((res) => res.json());
+  return fetch(url);
+  const p = Promise.all([fetch(url)]);
+  Promise.all([fetch(url)]);
+  axios.get(url);
+  await axios.get(url);
+  return 0;
+}
+"""
+
+LOOP_CODE = """export function a(cond: boolean) {
+  while (true) { console.log("loop"); }
+  while (true) { if (cond) break; }
+  while (true) { return; }
+  for (;;) { console.log("for"); }
+  for (;;) { break; }
+  while (cond) { console.log("x"); }
+  return;
+}
+"""
+
+RECUR_CODE = """export function bad(n: number) {
+  return bad(n - 1);
+}
+export function ok(n: number) {
+  if (n <= 0) return 0;
+  return ok(n - 1);
+}
+export function ternary(n: number) {
+  return n <= 0 ? 0 : ternary(n - 1);
+}
+export const arrowBad = (n: number) => {
+  return arrowBad(n - 1);
+};
+export const arrowOk = (n: number) => {
+  if (n <= 0) return 0;
+  return arrowOk(n - 1);
+};
+export function annotated(n: number): number {
+  return annotated(n - 1);
+}
+"""
+
+DUP_CODE = """export function a() {
+  foo(1);
+  foo(1);
+  bar(2);
+  foo(2);
+  foo(2);
+}
+export function b() {
+  foo(1);
+  foo(2);
+  bar(1);
+}
+"""
+
+INNERHTML_CODE = """import React from "react";
+export function View(props: { html: string }) {
+  const safe = <div dangerouslySetInnerHTML={{ __html: "<b>static</b>" }} />;
+  const risky = <div dangerouslySetInnerHTML={{ __html: props.html }} />;
+  return <>{safe}{risky}</>;
+}
+"""
+
+SQL_CODE = """export async function loadUser(db: any, id: string) {
+  const a = await db.query("SELECT * FROM users WHERE id = " + id);
+  const b = await db.query(`SELECT * FROM users WHERE id = ${id}`);
+  const c = await db.query("SELECT * FROM users");
+  const d = await db.query("SELECT * FROM users WHERE id = ?", [id]);
+  const e = await db.query("DELETE FROM t WHERE id = " + id);
+  return [a, b, c, d, e];
+}
+"""
+
+HASH_CODE = """import crypto from "crypto";
+export function hashes(input: string) {
+  const h1 = crypto.createHash("md5").update(input).digest("hex");
+  const h2 = crypto.createHash("sha256").update(input).digest("hex");
+  const h3 = crypto.createHash("sha1").update(input).digest("hex");
+  const algo = "md5";
+  const h4 = crypto.createHash(algo).update(input).digest("hex");
+  return [h1, h2, h3, h4];
+}
+"""
+
+CIPHER_CODE = """import crypto from "crypto";
+export function ciphers(key: string, iv: string) {
+  const c1 = crypto.createCipher("aes-128-ecb", key);
+  const c2 = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const c3 = crypto.createCipheriv("des-ede3-cbc", key, iv);
+  const c4 = crypto.createCipheriv("rc4", key, iv);
+  return [c1, c2, c3, c4];
 }
 """
 
@@ -345,18 +549,117 @@ class TestBuiltinRules(RulesTestBase):
 
     def test_all_builtin_rules_together(self):
         self._code("all.ts", ALL_CODE)
-        items, unknown, status = run_rules(self.snap, ["all.ts"], None)
+        self._code("all.tsx", ALL_TSX_CODE)
+        items, unknown, status = run_rules(self.snap, ["all.ts", "all.tsx"], None)
         self.assertEqual(status, "done")
         self.assertEqual(unknown, [])
         by_rule = {}
         for it in items:
             by_rule.setdefault(it.source, []).append(it.line)
         self.assertEqual(set(by_rule), {f"rule {i}" for i in BUILTIN_IDS})
-        self.assertEqual(by_rule["rule no-string-route-navigation"], [3])
-        self.assertEqual(by_rule["rule fetch-requires-signal"], [4])
-        self.assertEqual(by_rule["rule no-direct-async-storage"], [5])
-        self.assertEqual(by_rule["rule subscribe-return-discarded"], [6])
-        self.assertEqual(by_rule["rule no-new-any"], [7])
+        self.assertEqual(by_rule["rule no-string-route-navigation"], [5])
+        self.assertEqual(by_rule["rule fetch-requires-signal"], [6, 10])
+        self.assertEqual(by_rule["rule no-direct-async-storage"], [7])
+        self.assertEqual(by_rule["rule subscribe-return-discarded"], [8])
+        self.assertEqual(by_rule["rule no-new-any"], [9, 38])
+        self.assertEqual(by_rule["rule floating-promise"], [10])
+        self.assertEqual(by_rule["rule tautological-condition"], [11])
+        self.assertEqual(by_rule["rule assignment-in-condition"], [15])
+        self.assertEqual(by_rule["rule effect-interval-no-cleanup"], [20])
+        self.assertEqual(by_rule["rule effect-listener-no-cleanup"], [23])
+        self.assertEqual(by_rule["rule infinite-loop-no-exit"], [28])
+        self.assertEqual(by_rule["rule recursion-no-base-case"], [31])
+        self.assertEqual(by_rule["rule duplicate-call-same-block"], [33])
+        self.assertEqual(by_rule["rule sql-string-concat"], [39])
+        self.assertEqual(by_rule["rule weak-hash"], [42])
+        self.assertEqual(by_rule["rule deprecated-create-cipher"], [45])
+        self.assertEqual(by_rule["rule weak-cipheriv-algo"], [46])
+        self.assertEqual(by_rule["rule dangerous-inner-html"], [3])
+
+
+class TestNewBuiltinRules(RulesTestBase):
+    """Phase 1 defect coverage: items 29-34, 41, 42 (2026-11-15)."""
+
+    def test_tautological_condition(self):
+        items = self._check_rule("tautological-condition", TAUT_CODE)
+        self.assertEqual(self._lines(items), [2, 3, 5])
+
+    def test_assignment_in_condition(self):
+        items = self._check_rule("assignment-in-condition", ASSIGN_CODE)
+        # line 4 nests the assignment inside === : deliberate, not a hit.
+        self.assertEqual(self._lines(items), [2, 5])
+
+    def test_effect_interval_no_cleanup(self):
+        items = self._check_rule("effect-interval-no-cleanup", EFFECT_TIMER_CODE)
+        self.assertEqual(self._lines(items), [4])
+
+    def test_effect_listener_no_cleanup(self):
+        items = self._check_rule("effect-listener-no-cleanup", EFFECT_LISTENER_CODE)
+        self.assertEqual(self._lines(items), [4])
+
+    def test_floating_promise(self):
+        items = self._check_rule("floating-promise", FLOAT_CODE)
+        self.assertEqual(self._lines(items), [2, 7, 8])
+
+    def test_infinite_loop_no_exit(self):
+        items = self._check_rule("infinite-loop-no-exit", LOOP_CODE)
+        self.assertEqual(self._lines(items), [2, 5])
+
+    def test_recursion_no_base_case(self):
+        items = self._check_rule("recursion-no-base-case", RECUR_CODE)
+        # line 19 (annotated) is a documented gap: ast-grep patterns
+        # cannot express a return-type annotation, so it is not matched.
+        self.assertEqual(self._lines(items), [2, 12])
+
+    def test_duplicate_call_same_block(self):
+        items = self._check_rule("duplicate-call-same-block", DUP_CODE)
+        self.assertEqual(self._lines(items), [1])
+
+    def test_dangerous_inner_html(self):
+        items = self._check_rule("dangerous-inner-html", INNERHTML_CODE, "t.tsx")
+        # static HTML is flagged too: the API itself is worth a look.
+        self.assertEqual(self._lines(items), [3, 4])
+
+    def test_sql_string_concat(self):
+        items = self._check_rule("sql-string-concat", SQL_CODE)
+        self.assertEqual(self._lines(items), [2, 3, 6])
+
+    def test_weak_hash(self):
+        items = self._check_rule("weak-hash", HASH_CODE)
+        self.assertEqual(self._lines(items), [3, 5])
+
+    def test_deprecated_create_cipher_and_weak_cipheriv(self):
+        items = self._check_rule("deprecated-create-cipher", CIPHER_CODE)
+        self.assertEqual(self._lines(items), [3])
+        items = self._check_rule("weak-cipheriv-algo", CIPHER_CODE)
+        self.assertEqual(self._lines(items), [5, 6])
+
+    def test_constraints_reach_ast_grep(self):
+        # The engine must pass top-level `constraints` through to the
+        # inline ast-grep document (nested under `rule:` ast-grep rejects
+        # the document). The sql/hash hit/miss tests above prove the
+        # plumbing end to end; here we check the loader keeps the field.
+        loaded = load_rules(None)
+        by_id = {r.id: r for r in loaded.rules}
+        self.assertEqual(by_id["sql-string-concat"].constraints,
+                         {"SQL": {"regex": "(?i)(SELECT|INSERT|UPDATE|DELETE).*"
+                                           "(\\+|\\$\\{)"}})
+        self.assertEqual(by_id["weak-hash"].constraints,
+                         {"ALGO": {"regex": "^[\"'](md5|sha1)[\"']$"}})
+        self.assertEqual(by_id["tautological-condition"].constraints, {})
+
+    def test_invalid_constraints_rejected(self):
+        self._rule_file("bad.yml", """id: bad-constraints
+scope: global
+message: "bad"
+pattern:
+  pattern: fetch($URL)
+constraints: not-a-dict
+""")
+        loaded = load_rules(self.rules_dir)
+        self.assertNotIn("bad-constraints", {r.id for r in loaded.rules})
+        self.assertTrue(any("bad-constraints" in e and "constraints" in e
+                            for e in loaded.errors))
 
 
 class TestRunRules(RulesTestBase):

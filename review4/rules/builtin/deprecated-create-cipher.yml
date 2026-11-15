@@ -1,0 +1,13 @@
+# 已废弃的 createCipher（确定性模式）。
+#
+# crypto.createCipher 已废弃：默认 ECB 模式，同样的明文块加密后完全一样，
+# 必须改用 createCipheriv 并显式给 IV。任何参数都命中。
+id: deprecated-create-cipher
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "createCipher 已废弃（默认 ECB 模式），请改用 createCipheriv 并显式给 IV"
+pattern:
+  any:
+    - pattern: $OBJ.createCipher($$$ARGS)
+    - pattern: createCipher($$$ARGS)

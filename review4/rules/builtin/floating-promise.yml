@@ -1,0 +1,23 @@
+# 浮空 Promise：返回 Promise 的调用被当成裸语句丢弃（确定性模式）。
+#
+# fetch/Promise.all/axios 的返回值没人接：没 await、没 .then/.catch、没
+# return、没赋值——请求失败时是未捕获的 rejection，成功的结果也被丢掉。
+# 只命中裸表达式语句里的调用；await、.then 链、return、赋值、作为参数
+# 传入时都不命中。只覆盖叫得上名字的 Promise 来源（fetch、Promise.*、
+# axios.*），应用自己的异步函数不在此列，留给评审员。
+id: floating-promise
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "Promise 被丢弃了：没 await、没 .then/.catch、没 return 也没赋值"
+pattern:
+  all:
+    - any:
+        - pattern: fetch($$$ARGS)
+        - pattern: Promise.all($$$ARGS)
+        - pattern: Promise.race($$$ARGS)
+        - pattern: Promise.allSettled($$$ARGS)
+        - pattern: Promise.any($$$ARGS)
+        - pattern: axios.$METHOD($$$ARGS)
+    - inside:
+        kind: expression_statement

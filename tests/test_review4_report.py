@@ -67,6 +67,28 @@ class TestSort(unittest.TestCase):
         self.assertEqual([x.symbol for x in ordered],
                          ["DEFAULT_RETRY", "navigateToChat", "sendMessage"])
 
+    def test_phase1_kinds_ranked(self):
+        # secret with type_break; import_cycle with symbol changes;
+        # local_capture with impact; rule_hit before lint before build
+        # before i18n inside the last tier.
+        items = [
+            _item(1, "i18n", "hardcoded_string", "src/a.ts", 3, None, "hardcoded"),
+            _item(2, "build_facts", "dependency", "package.json", 1, None, "dep"),
+            _item(3, "lint", "unused", "src/a.ts", 2, None, "unused"),
+            _item(4, "rules", "rule_hit", "src/a.ts", 1, None, "rule"),
+            _item(5, "locals", "local_capture", "src/a.ts", 9, "raf1", "capture"),
+            _item(6, "import_cycles", "import_cycle", "src/a.ts", 1, None, "cycle"),
+            _item(7, "secrets", "secret", "src/a.ts", 1, None, "secret"),
+            _item(8, "typecheck", "type_break", "src/a.ts", 1, None, "type"),
+        ]
+        ordered = report.sort_items(items)
+        kinds = [x.kind for x in ordered]
+        self.assertEqual(kinds[:2], ["secret", "type_break"])
+        self.assertEqual(kinds[2], "import_cycle")
+        self.assertEqual(kinds[3], "local_capture")
+        self.assertEqual(kinds[4:], ["rule_hit", "unused", "dependency",
+                                     "hardcoded_string"])
+
     def test_no_direct_test_sorts_before_has_test(self):
         items = [
             _item(1, "test_mapping", "test", "src/chat.ts", 11, "sendMessage",

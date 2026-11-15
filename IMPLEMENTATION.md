@@ -28,7 +28,6 @@ review4/
     lint.py            # 模块 3：ESLint 改动行（Phase 3）
     impact_graph.py    # 模块 4：影响图（CodeGraph CLI）
     state_flow.py      # 模块 5：状态读写清单（Phase 3）
-    contracts.py       # 模块 6：契约证据（2026-11-14 已实现，见 §10 末）
     routes_keys.py     # 模块 7：路由表与字符串键对照（Phase 3）
     build_facts.py     # 模块 8：模块与构建事实（Phase 3）
     test_mapping.py    # 模块 9：测试映射（codegraph affected）
@@ -541,6 +540,22 @@ todo，本节不做分批。
       排序跨文件搬走仍会在丢的那边报（兄弟/测试证据通常能让评审员
       看出来是搬走不是删掉）；B 只认 true/false 字面量，枚举或命名
       常量默认值看不见。
+    - **契约模块移除（2026-11-15，用户决定，方案 A：整个拿掉）**：用户
+      认为契约层不应该存在（检测器把“可疑”包装成事实递给评审员，
+      分界被打破；每类漏报加一个检测器是枚举式增长；名字大于实质；
+      V-041 缺的是调用方证据不是 sort 信号，P1 证据包能补）。删除：
+      `review4/modules/contracts.py` 与 `tests/test_review4_contracts.py`；
+      `modules/__init__.py` 去注册；`fact_engine.py` 的 `PHASE1_MODULES`
+      去掉 contracts；`report.py` 的 `_rank` 去掉 contract_order/
+      contract_default 第 3 档分支，§4.5 列表里的两项同步去掉；
+      `tests/fixtures/mr_5174_review_cases.json` 去掉 4 条 contracts
+      事实（17→13 条），`tests/test_review4_eval.py` 的计数同步改成
+      (13, 5)、recall 5/13、missing_fact 8；`tests/test_review4_fact_engine.py`
+      改断言 contracts 不在 stats 里。`tests/test_review4_eval.py` 里一条
+      合成 fixture 数据仍用 "contracts" 作模块标签（纯属标签，不依赖
+      模块）。全量套件 410 个全过（删除前 419）。影响：cal-11 的 V-008
+      可能翻回，逻辑 TP 26→25、F1 约 0.658→0.641，待重跑验证；缺陷
+      清单 12、13 两项从 ✅ 改为 ❌/◐。
     - **Judge 语义配对（2026-11-14，用户拍板）**：`benchmark/qodo/judge_pilot.py`
       的 `candidate_pairs` 在原位置配对之外加语义配对：同文件 +
       共享特征代码标识符（长度 ≥6，如 bookingUrl），或 GT 没有
@@ -681,3 +696,222 @@ todo，本节不做分批。
         `test_start_single_builtin_env_key`），单独重跑 5 次全过、
         全量重跑后 419 全过，判定为负载下线程等待超时抖动，与
         本次改动无关（bench 不调本次改动的模块）。
+
+## 11. Phase 0+1：缺陷覆盖补齐（2026-11-15，未推）
+
+背景：按 `research_notes/defect-coverage-multi-lang-20261115.md`（§1
+范围、§2–§4 设计、§5 顺序）实现 Phase 0（语言适配层）与 Phase 1
+（TS 缺陷覆盖 14 项）。用户 2026-11-15 批准开工；Phase 2（试点语言）
+与 Phase 3 不做。契约模块已按用户决定 A 整个拿掉，本节不涉及契约；
+`LangSpec` 没有 `contract_detectors` 字段，缺陷清单 12/13 不在范围。
+本地工作副本，未推送（推送仍需用户拍板）。
+
+### Phase 0：LangSpec 注册表（TS，零行为变化）
+
+- **新增 `review4/langspec.py`**：`LangSpec` frozen dataclass，字段
+  id、name、extensions、ast_helper、typecheck_config、graph、
+  test_suffixes、test_dirs、rule_languages、unknown_patterns、
+  build_files、lint_via、i18n_call_patterns。`TYPESCRIPT` 规格：
+  扩展名 `.ts/.tsx`、ast_helper `ts_ast`、typecheck 走 `tsconfig.json`、
+  test 后缀 4 种（`.test/.spec` × `.ts/.tsx`）、test 目录 `__tests__`、
+  规则语言 `TypeScript/Tsx`、unknown 模式为原 8 条正则原样迁移、
+  build 文件 `tsconfig.json/metro.config.js/babel.config.js/package.json`、
+  lint 经 `tsc`、i18n 调用模式 `i18n.t('...')` 与独立 `t('...')`
+  （带 `(?<![\w$.])` 守卫）。API：`REGISTRY`、`register_spec`（重复
+  id 或抢占扩展名时抛错）、`spec_for_id`、`spec_for_path`（最长扩展名
+  优先）、`specs_for_files`、`unsupported_files`。
+- **接线**：`fact_engine.py` 的 `_UNKNOWN_PATTERNS` 删除，unknown
+  扫描按文件所属 spec 取模式，无 spec 的文件跳过，`retrieve()` 报告
+  unsupported 文件 limitation；`ast_changes.py` 的 `_is_ts` 改为
+  spec 判定（`ast_helper == "ts_ast"`，排除 `.d.ts`）；`typecheck.py`
+  的 tsconfig 名与 `-p` 参数取自 spec；`test_mapping.py` 的过滤与
+  `_convention_tests` 取自 spec 后缀/目录；`rules/engine.py` 的
+  `DEFAULT_LANGUAGES` 取自 `TYPESCRIPT.rule_languages`。
+- **偏差**：`test_mapping` 的 `__tests__/` 候选从仅 `.test.*` 放宽到
+  4 种后缀（有意放宽）。
+
+### Phase 1：14 项逐项状态
+
+| 项 | 内容 | 状态 | 实现 |
+|----|------|------|------|
+| 4 | 未使用变量/死代码 | ✅ 完成 | 新模块 `lint`（见下） |
+| 10 | import 循环 | ✅ 完成 | 新模块 `import_cycles` |
+| 11 | 局部变量 | ✅ 完成 | 新模块 `locals`（局部变量部分；动态部分原理上做不了） |
+| 29 | 条件/边界 | ✅ 完成（规则） | 恒真/恒假条件、条件内赋值两条规则；自比较故意不做（NaN 检查惯用法）；一般反向条件/off-by-one 仍归评审员 |
+| 30 | 异步竞态/闭包/effect 清理 | ◐ 部分 | effect 定时器/监听器无清理两条规则；effect 依赖分析 ast-grep 表达不了，仍归评审员 |
+| 31 | 错误处理 | ✅ 完成（规则） | floating promise 规则 |
+| 32 | 死循环 | ◐ 部分 | 无限循环 + 无基递归两条规则；递归规则漏掉带类型注解的函数声明与 `let` 箭头函数（ast-grep 模式限制，已记录）；一般停机问题不在范围 |
+| 33 | 资源泄漏 | ✅ 完成（规则） | effect 定时器/监听器无清理规则（subscribe 返回值丢弃规则此前已存在） |
+| 34 | 重复调用 | ✅ 完成（规则） | 同块内裸调用重复规则（仅同块） |
+| 40 | 密钥 | ✅ 完成 | 新模块 `secrets` |
+| 41 | 注入 | ✅ 完成（规则） | dangerouslySetInnerHTML + SQL 字符串拼接规则；完整污点追踪不在范围 |
+| 42 | 弱加密 | ✅ 完成（规则） | 弱哈希、已废弃 createCipher、弱 Cipheriv 算法三条规则；Math.random 故意排除（意图静态不可知） |
+| 43 | 构建配置 | ✅ 完成 | 新模块 `build_facts` |
+| 44 | i18n | ✅ 完成 | 新模块 `i18n` |
+
+### 新模块（`review4/modules/`）
+
+- **`lint`（项 4）**：跑 `tsc --noEmit -p <tsconfig>
+  --noUnusedLocals --noUnusedParameters --allowUnreachableCode false`；
+  只认 TS6133/TS6196/TS6138/TS7027 四个码；只报**新增行**上的诊断；
+  kind `unused` / `unreachable`；MAX_ITEMS=20。`typecheck.py` 改为
+  从 lint 导入 `LINT_CODES` 并排除这些码，同一未使用变量不报两遍。
+- **`import_cycles`（项 10）**：从 `ts_ast.js` 的 imports 取边，辅以
+  自身对未改动前沿文件的 BFS 解析；迭代 DFS 着色找环，旋转归一化去
+  重；只报本次 MR 新增的边参与的环（import 行在新增行内）；`import
+  type` 不计入；上限 MAX_FILES=300、MAX_ROUNDS=10、MAX_CYCLES=10；
+  kind `import_cycle`，confidence `confirmed`。
+- **`locals`（项 11）**：读共享 symbols 的 `locals`，报在嵌套回调里
+  被使用的局部变量（参数 + 直接声明的 var/catch）；kind
+  `local_capture`，confidence `confirmed`；summary 区分"只在嵌套回调
+  里用"与"函数体内也用"；MAX_ITEMS=30。未使用局部变量不报（lint 的活）。
+  动态调用/反射不在范围（unknown_scan 已覆盖）。
+- **`secrets`（项 40）**：只扫 diff 新增行。命名模式：AWS access key、
+  GitHub token/PAT、Slack token、私钥头、JWT、赋值型 api key（key/
+  secret/passwd/password/access_token `[:=]` 后带引号值 ≥8 字符）、
+  带账密的连接串；另对 20–200 字符带引号字符串做 Shannon 熵 ≥4.5
+  检查 + 随机性启发（排除含 `://`、`/`、空格者，要求大小写/数字中
+  至少两类）。命名模式命中处不重复报熵。kind `secret`，confidence
+  `heuristic`；summary 用 `_redacted` 脱敏（前 4 + `***` + 后 2，
+  ≤8 字符则前 2 + `***` + 后 1），**永不出现完整值**；MAX_ITEMS=20。
+  不读快照、不调工具。
+- **`build_facts`（项 43）**：确定性解析，**永不执行配置代码**。
+  `tsconfig.json`：只报**变化**的 watched `compilerOptions` 键（strict
+  系列、jsx、target、module、moduleResolution、allowJs/checkJs、
+  skipLibCheck、esModuleInterop 等，base → head，kind
+  `build_setting`）；新文件报现有设置；解析失败报一条。
+  `package.json`：dependencies/devDependencies 增/删/改版（kind
+  `dependency`）、scripts 增/删/改（kind `script`，summary 截断 300
+  字符）；解析失败报一条。spec `build_files` 里的 `.js` 配置
+  （metro/babel）：只报"文件变了 + 内容不解释、不执行"（kind
+  `build_config_changed`）。base 内容经本地 `git show base:path`
+  取；MAX_ITEMS=30。
+- **`i18n`（项 44）**：两项检查，均只看新增行。(1) 缺 key：新增代码
+  里的 `i18n.t('key')` / `t('key')`（spec 的 `i18n_call_patterns`）
+  对照快照里找到的 locale JSON（`*.json`，位于 locales/locale/
+  lang/i18n/translations/l10n 目录下，最多 50 个；嵌套对象展平成
+  点分 key），任一 locale 文件都没有的 key 报 `i18n_missing_key`。
+  (2) 硬编码 UI 字符串：`ts_ast.js` 的 strings（JSX 子文本、JSX
+  属性字面量、JSX 表达式容器里的字符串字面量，testID 除外）报
+  `hardcoded_string`。两项均为 `heuristic`（`t()` 可能不是 i18n
+  调用、locale 发现可能漏文件、个别硬编码串无妨）。无 locale 文件
+  时缺 key 检查跳过（details 注明），ast_changes 不可用时硬编码
+  检查跳过；MAX_ITEMS=30。
+
+### `ts_ast.js` 扩展（项 10/11/44 的共同前提）
+
+- 每文件 `imports`：静态 import、export-from、`require()`、字符串
+  字面量的动态 `import()`；字段 module、line、kind、type_only、
+  resolved（相对路径解析为绝对路径或 null；裸包名永不解析；尝试
+  `.ts/.tsx/.js/.jsx` + `index.*`）。`type_only` 标 `import type` /
+  `export type`。
+- 每函数/方法 `locals`（箭头/函数表达式作初始化器的变量符号上也有）：
+  参数 + 直接 var/catch 声明，各带 `uses: [{line, nested}]`；
+  `nested` = 嵌套函数内引用；遮蔽已处理。`ownDeclarationNames`：
+  `var` 取整个函数体，`let`/`const`/catch 只取函数体顶层（嵌套块内
+  的 `let`/`const` 不遮蔽整个嵌套函数——已记录的过度近似：该块内
+  的引用会被错归到外层同名局部变量，罕见）。
+- 每文件 `strings`：JSX 子文本、JSX 属性字符串字面量（testID 除外）、
+  JSX 表达式容器里的字符串字面量；空白文本、单字符、纯数字、路径/
+  URL 已排除。
+- 修过一个 bug：TS 5.9 没有 `ts.isParameterDeclaration`，改用
+  `ts.isParameter`。
+- `ast_changes.py`：`_run_helper` 改为公开 `run_ts_ast`（别名保留）；
+  `ctx.shared` 除 symbols 外新增 `imports` 与 `strings`（仅 head）。
+
+### 规则引擎与新规则（项 29–34、41、42）
+
+- **规则引擎改动**（`review4/rules/engine.py`）：`Rule` 加可选字段
+  `constraints: dict`（`_validate_rule` 校验必须为 dict，
+  `_run_one_rule` 在非空时写进 inline 文档）。`constraints` 是
+  ast-grep 规则文档的**顶层**字段（与 `rule:` 并列），不是嵌套在
+  `rule:` 下的——ast-grep 0.51.2 实测：嵌套写法报 "Cannot parse
+  rule INLINE_RULES"，顶层写法通过。
+- **新增 13 条内置规则**（`review4/rules/builtin/`，中文头注释）：
+  `tautological-condition`（if/while true/false/1）、
+  `assignment-in-condition`（if/while 条件内赋值）、
+  `effect-interval-no-cleanup`、`effect-listener-no-cleanup`（调用侧
+  匹配：`setInterval` / `addEventListener` 调用 + `inside` 无 return
+  的 effect 箭头）、`floating-promise`（fetch / Promise.all 等 +
+  axios 调用作表达式语句）、`infinite-loop-no-exit`（while(true/1) /
+  for(;;) 且无 break/return/throw）、`recursion-no-base-case`（无注解
+  函数声明 + `const` 箭头函数两分支）、`duplicate-call-same-block`
+  （同块内两次相同裸调用）、`dangerous-inner-html`（Tsx 专用，静态
+  字面量也报）、`sql-string-concat`（`$DB.query($SQL)` + constraints
+  限定 SQL 含拼接）、`weak-hash`（createHash md5/sha1）、
+  `deprecated-create-cipher`、`weak-cipheriv-algo`（des/rc4）。
+- **ast-grep 行为实测结论**（0.51.2，`/tmp` 探针验证）：`has` 只匹配
+  直接子节点，调用参数包在 `arguments` 节点里；`inside` 默认
+  `stopBy: neighbor`（仅直接父节点），多层祖先要 `stopBy: end`；
+  `not: {inside: ...}` 解析失败，`not` 只接受 `regex` 与 `has`；
+  同一规则对象内多个原子键是 AND；`$$$REST` 在逗号后要求 2 个以上
+  参数；`.tsx` 必须用语言 `Tsx` 扫（TypeScript 扫 JSX 得零命中）；
+  函数模式表达不了返回类型注解；重复调用的块序列模式
+  `{ $$$BEFORE $F($A); $$$MIDDLE $F($A); $$$AFTER }` 有效，整块
+  只命中一次；effect 规则必须匹配内层调用（`const id =
+  setInterval(...)` 是 `lexical_declaration` 不是表达式语句），
+  且嵌套 handler 箭头无 return 时可能满足 `inside` 检查（已知 FP
+  来源）；递归规则调用侧 v3：`$NAME($$$ARGS)` + `inside: return`
+  + 外层函数 `not: {has: if}`，三元守卫被排除。
+
+### 报告排序（`review4/report.py` 的 `_rank`）
+
+新 kind 分层：`secret` 与 `type_break` 同级（第 0 层，最优先）；
+`import_cycle` 进第 3 层（与 symbol 改动同级）；`local_capture`
+进第 4 层（与 impact 同级）；第 6 层内分子序：rule_hit → unused/
+unreachable → build_setting/dependency/script/build_config_changed
+→ i18n_missing_key/hardcoded_string。原有 0–5 层顺序不变。
+
+### 测试
+
+- 新增测试文件 6 个：`test_review4_langspec.py`（13）、
+  `test_review4_import_cycles_locals.py`（11，含临时 git 仓库端到端：
+  base 预置旧循环不报、head 新增循环报、`import type` 断环不报）、
+  `test_review4_lint.py`（3，临时仓库端到端：base 预置未使用变量不报、
+  lint 与 typecheck 不重复）、`test_review4_secrets.py`（6）、
+  `test_review4_build_facts.py`（7）、`test_review4_i18n.py`（3，
+  临时仓库端到端：locale 文件齐全时缺 key 报、已有 key 不报、硬编码
+  字符串报）。
+- 改动测试：`test_review4_rules.py`（BUILTIN_IDS 加 13 个 id、
+  `TestNewBuiltinRules` 14 个测试、all.ts/all.tsx 全规则联跑逐行断言）、
+  `test_review4_fact_engine.py`（Phase 3 占位剩 state_flow/
+  routes_keys；Phase 1 全 done 清单加 build_facts、i18n）、
+  `test_review4_report.py`（新增 Phase 1 kind 排序测试）。
+- **全量套件（不含 integration）：468 个全过**（2026-11-15，
+  357.37 秒；任务基线 410 个，净增 58 个新增测试）。逐文件结果：
+  langspec 13 过、import_cycles_locals 11 过、rules 42 过（7.87 秒）、
+  lint 3 过（37.11 秒）、secrets 6 过（0.15 秒）、build_facts 7 过
+  （0.08 秒）、i18n 3 过（12.47 秒）、report + fact_engine 25 过
+  （164.06 秒）。
+- 测试用密钥常量均为合成/文档示例值（AWS 文档示例 key、
+  `"ghp_" + "a"*36`、占位形 Slack token、裸 PEM 头字面量），无真实
+  密钥；改动文件 grep 密钥模式无真实命中。
+
+### 与方案的偏差（汇总）
+
+- Phase 0：`test_mapping` 的 `__tests__/` 候选放宽到 4 种后缀。
+- 项 30：effect 依赖分析未做（ast-grep 无法跨标识符对照），只做清理规则。
+- 项 32：递归规则漏带类型注解的函数声明与 `let` 箭头函数。
+- 项 29：自比较故意不做（NaN 检查惯用法）。
+- 项 42：Math.random 排除。
+- 项 41：`dangerouslySetInnerHTML` 静态字面量也报。
+- 项 4：lint 只报新增行；typecheck 排除 lint 的码以免重复。
+- 项 40：脱敏按方案（前 4 + 后 2）。
+- 项 43：只报变化的设置；JS 配置只注明、不解释不执行。
+- 项 34：仅同块内裸调用。
+- 规则引擎：新增顶层 `constraints` 支持（项 41/42 需要）。
+- `ts_ast.js` 的扩展超出方案最小提及（项 10/11 需要 imports + locals，项 44 需要 strings）。
+- §10 已是管理平台小节，本节按任务要求追加为 §11。
+
+### 未做的事（需用户拍板）
+
+- **Phase 2 试点语言未定**（不启动；是否先核实 MallApp 原生代码分布再定，待用户拍板）。
+- 契约移除后逻辑 F1 可能从 0.658 回落约 0.017，待 Mac 重跑验证。
+- P0 验收（1450/121/29-hunk MR）、三层数据集切分、Ghost bench 接线等此前待办不变。
+
+### 分批停用（2026-11-15，用户决定）
+
+- 分批（P0 第二步）会截断跨批上下文：diff 与报告按文件切开、评审员每批是全新对话、每批请求上限 `20 ÷ 批数`（1450 hunk 的 MR 每批只剩 2 次，连本批报告都读不完）。用户决定暂时不分批，后面再做优化（关联分组、跨批摘要、预算按批大小分）。
+- 改动：`review4/runner.py` 的 `review_with_batches` 里多批路径**注释掉**（未删除），`if True:` 恒走经典单遍评审；摘要改为覆盖全 MR 的 hunk（原先只算 `batches[0]`）。`review4/batches.py` 与 `reviewer.review_batches` 保留，待以后恢复。
+- 测试：`tests/test_review4_batches.py` 的 `test_persists_and_resumes` 改写为 `test_batching_disabled_single_pass`（21 hunk 单遍 1 次调用、判完 21 个、不写 batch 文件、摘要 hunks=21）。
+- 验证：全量套件 468 个全过（346.65 秒，与停用前同数）。

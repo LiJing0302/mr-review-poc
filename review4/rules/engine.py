@@ -71,6 +71,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..langspec import TYPESCRIPT
 from ..schemas import ReportItem, UnknownItem
 
 BUILTIN_RULES_DIR = Path(__file__).resolve().parent / "builtin"
@@ -78,7 +79,9 @@ BUILTIN_RULES_DIR = Path(__file__).resolve().parent / "builtin"
 SCOPES = ("global", "team", "repo")
 _SCOPE_RANK = {"global": 1, "team": 2, "repo": 3}
 SEVERITIES = ("error", "warning", "info", "hint")
-DEFAULT_LANGUAGES = ["TypeScript", "Tsx"]
+# Default rule languages come from the TypeScript spec (Phase 0: the only
+# registered spec). Rules that declare `languages` are unaffected.
+DEFAULT_LANGUAGES = list(TYPESCRIPT.rule_languages)
 
 # ast-grep language -> file extensions the engine scans for it.
 # A language not listed here gets all changed files and ast-grep decides.
@@ -107,6 +110,11 @@ class Rule:
     source: str                    # rule file path (for diagnostics / override order)
     source_rank: int               # 1 = builtin, 2 = project rules dir
     abstract: bool = False         # base-only: never executed directly
+    # ast-grep metavariable constraints (regex/kind per $VAR). This is a
+    # TOP-LEVEL field of the ast-grep rule document (sibling of `rule:`),
+    # not part of the `rule:` mapping: nested under `rule:` ast-grep
+    # rejects the document. Verified 2026-11-15 on ast-grep 0.51.2.
+    constraints: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -305,13 +313,16 @@ def _validate_rule(raw: dict, source_path: Path, source_rank: int) -> tuple[Rule
     pattern = raw.get("pattern")
     if not isinstance(pattern, dict) or not pattern:
         return None, f"{source_path}: rule {rule_id!r} requires a non-empty 'pattern' mapping (ast-grep rule)"
+    constraints = raw.get("constraints", {})
+    if not isinstance(constraints, dict):
+        return None, f"{source_path}: rule {rule_id!r} 'constraints' must be a mapping"
     abstract = raw.get("abstract", False)
     if not isinstance(abstract, bool):
         return None, f"{source_path}: rule {rule_id!r} 'abstract' must be a boolean"
     return Rule(id=rule_id, scope=scope, message=message, severity=severity,
                 languages=list(languages), pattern=pattern,
                 source=str(source_path), source_rank=source_rank,
-                abstract=abstract), None
+                abstract=abstract, constraints=constraints), None
 
 
 # ---------------------------------------------------------------- ast-grep
@@ -350,6 +361,8 @@ def _run_one_rule(cmd: list[str], rule: Rule, language: str,
 
     doc = {"id": rule.id, "language": language, "severity": rule.severity,
            "message": rule.message, "rule": rule.pattern}
+    if rule.constraints:
+        doc["constraints"] = rule.constraints
     rule_text = yaml.dump(doc, allow_unicode=True, sort_keys=False)
     argv = list(cmd) + ["scan", "--inline-rules", rule_text, "--json", *rel_files]
     try:

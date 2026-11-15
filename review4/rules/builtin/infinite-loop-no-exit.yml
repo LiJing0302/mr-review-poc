@@ -1,0 +1,19 @@
+# 无出口的死循环（确定性模式）。
+#
+# while (true) / while (1) / for (;;) 循环体内没有任何 break/return/throw：
+# 循环永远退不出来。排除条件用的是整段循环文本里有没有这三个关键字——
+# 写在嵌套回调里的 return/break 也会被算成出口（漏报不断言，宁可少报）；
+# 循环体内有 if 但 if 里没有出口时仍命中（if 本身不算出口）。
+id: infinite-loop-no-exit
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "死循环：循环体内没有任何 break/return/throw，永远退不出来"
+pattern:
+  all:
+    - any:
+        - pattern: while (true) { $$$BODY }
+        - pattern: while (1) { $$$BODY }
+        - pattern: for (;;) { $$$BODY }
+    - not:
+        regex: \b(break|return|throw)\b

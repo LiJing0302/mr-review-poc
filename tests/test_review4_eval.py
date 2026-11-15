@@ -201,17 +201,18 @@ class TestEvaluate(unittest.TestCase):
         self.assertTrue(result["snapshot_match"])
         self.assertEqual(result["annotations"]["status"], "draft")
         self.assertEqual(result["annotations"]["cases"], 5)
-        # 17 draft facts; 5 match by module+kind (facts pin no file/symbol).
+        # 13 draft facts (contracts facts removed 2026-11-15 with the
+        # module); 5 match by module+kind (facts pin no file/symbol).
         self.assertEqual((result["fact_recall"]["total"],
-                          result["fact_recall"]["matched"]), (17, 5))
-        self.assertAlmostEqual(result["fact_recall"]["recall"], 5 / 17)
+                          result["fact_recall"]["matched"]), (13, 5))
+        self.assertAlmostEqual(result["fact_recall"]["recall"], 5 / 13)
         # Draft facts pin no file, so no verdict can be attributed: all unjudged.
         acc = result["judgment_accuracy"]
         self.assertEqual(acc["judged"], 0)
         self.assertIsNone(acc["accuracy"])
         self.assertEqual(acc["unjudged"], 5)
         unresolved_types = [u["type"] for u in result["unresolved"]]
-        self.assertEqual(unresolved_types.count("missing_fact"), 12)
+        self.assertEqual(unresolved_types.count("missing_fact"), 8)
         self.assertEqual(unresolved_types.count("unjudged_case"), 5)
 
     def test_evaluate_rejects_snapshot_mismatch(self):

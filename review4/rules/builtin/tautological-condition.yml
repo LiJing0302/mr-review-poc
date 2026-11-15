@@ -1,0 +1,18 @@
+# 字面量恒真/恒假条件（确定性模式）。
+#
+# if (true) / while (false) 这种条件写死后分支永远只走一边：另一边是死代码，
+# 或者条件本该是变量却被写成了字面量（复制粘贴/调试残留）。只命中字面量
+# true/false/1，不碰变量比较——一般的“条件写反”要知道本意，留给评审员。
+# 注意：自比较（x === x）不在此列：那是 NaN 检查的惯用写法，不是恒真。
+id: tautological-condition
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "条件是字面量恒真/恒假，分支永远只走一边"
+pattern:
+  any:
+    - pattern: if (true) { $$$BODY }
+    - pattern: if (false) { $$$BODY }
+    - pattern: while (true) { $$$BODY }
+    - pattern: while (false) { $$$BODY }
+    - pattern: while (1) { $$$BODY }

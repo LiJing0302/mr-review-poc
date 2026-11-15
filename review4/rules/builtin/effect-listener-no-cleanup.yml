@@ -1,0 +1,26 @@
+# effect 里 addEventListener 却没有清理（确定性模式）。
+#
+# useEffect 回调里调 addEventListener 但没有 return 清理函数：组件卸载后
+# 监听器还挂着，事件触发时回调继续跑（读旧闭包、重复 setState、内存泄漏）。
+# 只命中监听写在 effect 回调里的写法；包在回调内的嵌套函数里时也可能命中
+#（取的是最近的无 return 箭头祖先），留给评审员判断。effect 回调不是箭头
+# 函数时不命中。命中节点是 addEventListener 调用本身。
+id: effect-listener-no-cleanup
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "useEffect 里 addEventListener 却没有 return 清理函数，卸载后监听器继续跑"
+pattern:
+  all:
+    - pattern: $TARGET.addEventListener($$$ARGS)
+    - inside:
+        kind: arrow_function
+        stopBy: end
+        not:
+          has:
+            kind: statement_block
+            has:
+              kind: return_statement
+    - inside:
+        pattern: useEffect($FN, $DEPS)
+        stopBy: end

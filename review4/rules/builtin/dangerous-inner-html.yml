@@ -1,0 +1,14 @@
+# dangerouslySetInnerHTML（确定性模式）。
+#
+# 把 HTML 字符串直接插进 DOM：字符串里一旦混进用户输入就是 XSS。规则命中
+# 所有 dangerouslySetInnerHTML 的用法（包括纯静态字符串——静态串本身安全，
+# 但出现这个 API 就值得评审员看一眼 HTML 从哪来）；HTML 是否经过消毒、
+# 是否用户可控，留给评审员判断。Tsx 专属：TypeScript 语言扫不了 JSX。
+id: dangerous-inner-html
+scope: global
+languages: [Tsx]
+severity: warning
+message: "dangerouslySetInnerHTML 把 HTML 直接插进 DOM，请确认 HTML 来源与消毒"
+pattern:
+  kind: jsx_attribute
+  regex: dangerouslySetInnerHTML

@@ -23,11 +23,10 @@ Invariants:
 from __future__ import annotations
 
 import os
-import re
 import time
 from datetime import datetime, timezone
 
-from . import ENGINE_VERSION
+from . import ENGINE_VERSION, langspec
 from .diffparse import DiffPacket
 from .modules import MODULE_ORDER, REGISTRY
 from .modules.base import ModuleContext, ModuleResult
@@ -36,31 +35,18 @@ from .schemas import ImpactReport, ModuleStat, ReportItem, UnknownItem
 from .snapshot import Snapshot
 
 PHASE1_MODULES = ("ast_changes", "typecheck", "impact_graph", "test_mapping",
-                  "contracts", "unknown_scan")
-PHASE3_MODULES = ("lint", "state_flow", "routes_keys", "build_facts")
+                  "import_cycles", "locals", "lint", "secrets", "build_facts",
+                  "i18n", "unknown_scan")
+PHASE3_MODULES = ("state_flow", "routes_keys")
 
 # SHA of git's empty tree: used as base_sha when a snapshot has no base
 # (e.g. reviewing the initial commit). `git show <empty-tree>:<path>`
 # fails, so every file is treated as added — which is correct.
 EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
-# Deterministic patterns for the unknown-list scan (added lines only).
-# Each entry: (compiled regex, category, impact_estimate).
-_UNKNOWN_PATTERNS: list[tuple[re.Pattern, str, str]] = [
-    (re.compile(r"\bimport\s*\("), "dynamic_dispatch", "medium"),
-    (re.compile(r"\brequire\s*\(\s*[^'\"]"), "dynamic_dispatch", "medium"),
-    (re.compile(r"\beval\s*\("), "dynamic_dispatch", "medium"),
-    (re.compile(r"\b(?:navigate|navigateTo|push|replace|goTo)\s*\([^)]*\+"),
-     "string_route", "medium"),
-    (re.compile(r"\b(?:navigate|navigateTo|push|replace|goTo)\s*\([^)]*`[^`]*\$\{"),
-     "string_route", "medium"),
-    (re.compile(r"\b(?:emit|on|off|once)\s*\(\s*['\"][^'\"]*['\"]\s*\+"),
-     "dynamic_dispatch", "medium"),
-    (re.compile(r"\b(?:emit|on|off|once)\s*\(\s*`[^`]*\$\{"),
-     "dynamic_dispatch", "medium"),
-    (re.compile(r"\b(?:callNative|NativeModules|NativeEventEmitter)\b"),
-     "native_bridge", "high"),
-]
+# Deterministic unknown-list patterns live in the language spec
+# (langspec.TYPESCRIPT.unknown_patterns); _scan_unknown compiles nothing
+# itself, it only applies the per-file spec's patterns.
 
 _CATEGORY_LABEL = {
     "dynamic_dispatch": "dynamic dispatch",
@@ -80,7 +66,9 @@ def _enclosing_symbol(symbols: list[dict], line: int) -> str | None:
 def _scan_unknown(ctx: ModuleContext) -> tuple[list[UnknownItem], int]:
     """Deterministic scan of added lines for patterns the static
     computation cannot resolve (dynamic dispatch, string routes,
-    native bridge). Returns (unknown items, ms)."""
+    native bridge). Patterns come from the per-file language spec;
+    files with no spec are skipped here (retrieve() reports them as
+    unsupported instead). Returns (unknown items, ms)."""
     started = time.monotonic()
     items: list[UnknownItem] = []
     seen: set[tuple] = set()
@@ -88,12 +76,15 @@ def _scan_unknown(ctx: ModuleContext) -> tuple[list[UnknownItem], int]:
     for f in ctx.diff.files:
         if not f.path:
             continue
+        spec = langspec.spec_for_path(f.path)
+        if spec is None or not spec.unknown_patterns:
+            continue
         for hunk in f.hunks:
             for line in hunk.added_lines():
                 if line.new_no is None:
                     continue
                 text = line.text
-                for pattern, category, estimate in _UNKNOWN_PATTERNS:
+                for pattern, category, estimate in spec.unknown_patterns:
                     if not pattern.search(text):
                         continue
                     key = (category, f.path, line.new_no)
@@ -226,6 +217,12 @@ class FactEngine:
             limitations.append(
                 "Phase 3 modules not implemented in Phase 1 (skipped): "
                 + ", ".join(pending))
+        unsupported = langspec.unsupported_files(
+            [f.path for f in diff_packet.files if f.path])
+        if unsupported:
+            limitations.append(
+                "files without a language adapter (diff only, no fact "
+                f"modules): {', '.join(sorted(unsupported))}")
         for name in PHASE1_MODULES:
             res = results.get(name)
             if res is not None and res.status in ("failed", "unknown"):

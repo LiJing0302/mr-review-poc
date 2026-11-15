@@ -1,0 +1,45 @@
+# 无基例的递归（确定性模式）。
+#
+# 函数里唯一的 return 就是直接 return 自己（return f(n - 1)），且函数体
+# 顶层没有任何 if：没有基例，任何输入都会无限递归直到栈溢出。三元表达式
+# 和 && 短路守卫不命中（递归调用不在 return 的直接子节点里）；顶层有 if
+# 时不命中（if 里可能就是基例）。
+# 覆盖缺口：ast-grep 的 pattern 写不出带返回类型注解的函数声明
+#（function f(): number { ... } 里 ": number" 无法表达），所以带返回类型
+# 注解的函数声明不在此列；无注解的函数声明和 const 箭头函数在列（let
+# 声明的箭头函数同样不在此列）。命中节点是递归调用本身（行号即新增的那行）。
+id: recursion-no-base-case
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "递归没有基例：唯一的 return 就是直接 return 自己，会无限递归"
+pattern:
+  any:
+    - all:
+        - pattern: $NAME($$$ARGS)
+        - inside:
+            kind: return_statement
+        - inside:
+            pattern: function $NAME($$$PARAMS) { $$$BODY }
+            stopBy: end
+            not:
+              has:
+                kind: statement_block
+                has:
+                  kind: if_statement
+    - all:
+        - pattern: $NAME($$$ARGS)
+        - inside:
+            kind: return_statement
+        - inside:
+            pattern: const $NAME = ($$$PARAMS) => { $$$BODY }
+            stopBy: end
+            not:
+              has:
+                kind: variable_declarator
+                has:
+                  kind: arrow_function
+                  has:
+                    kind: statement_block
+                    has:
+                      kind: if_statement

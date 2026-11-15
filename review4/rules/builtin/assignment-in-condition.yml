@@ -1,0 +1,23 @@
+# 条件里写了赋值（确定性模式）。
+#
+# if (x = 5) 永远按 5 的真值走，x 还被顺手改掉：十有八九是把 == 写成了 =。
+# 只命中赋值表达式直接作为整个条件的写法（if/while 后括号里就是一个赋值）；
+# 赋值嵌在更大表达式里（如 if ((x = f()) === y)）是有意写法，不命中。
+# 另见：while 里的赋值同样命中。
+id: assignment-in-condition
+scope: global
+languages: [TypeScript, Tsx]
+severity: warning
+message: "条件里写了赋值，可能是把 == 写成了 ="
+pattern:
+  any:
+    - kind: if_statement
+      has:
+        kind: parenthesized_expression
+        has:
+          kind: assignment_expression
+    - kind: while_statement
+      has:
+        kind: parenthesized_expression
+        has:
+          kind: assignment_expression
