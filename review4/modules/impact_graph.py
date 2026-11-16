@@ -2,27 +2,31 @@
 
 Runs the CodeGraph CLI (program, not MCP) once per changed symbol:
 ``query`` (existence / definition check) then ``callers`` + ``callees``
-+ ``impact`` --json. Output kinds: caller / callee / impact.
+--json. Output kinds: caller / callee -- one hop only, by user decision
+(2026-11-16). The transitive ``impact`` query was removed: beyond one
+hop the signal is speculative noise, and the reviewer must not chase the
+call chain further (see the one-hop rule in the reviewer prompt).
 
 CodeGraph binary resolution: <snapshot>/node_modules/.bin/codegraph
 first, then PATH, then <origin>/node_modules/.bin/codegraph.
 When the index is missing it is built (``codegraph init --index --yes``).
 
-confidence: a resolved edge is "confirmed"; an edge whose metadata
-marks it synthesized/dynamic (low confidence, or resolvedBy in
-heuristic/dynamic/synthetic/inferred) is "heuristic".
-
 When codegraph is unavailable, or the index cannot be built, the module
 returns status=skipped with a reason; it never fabricates edges.
 
-Per-symbol cap: a ubiquitous symbol (e.g. RN ``styles``, referenced by
-nearly every component) can produce hundreds of impact items and drown
-the report (2026-11-13 layout MR: 713 of 753 items were ``styles``).
-At most ``MAX_IMPACT_PER_SYMBOL`` impact items are kept per symbol;
-the rest are dropped but counted, and one summary item per capped
-symbol records the omitted total, so the reviewer still sees the scale.
-Direct caller/callee edges are not capped (they are few and each is a
-concrete call site).
+Queries are pinned to one definition: ``query`` returns every node with
+the changed symbol's name, and the change's file + line (from
+ast_changes) pick the one this change refers to. ``query`` defaults to
+10 results, but a ubiquitous name can have ~1000 definitions in a big
+repo (cal-3: ``handler`` 997, ``update`` over 1000), so the query runs
+with ``--limit 1000`` -- otherwise the true definition never reaches
+the list and pinning silently falls back to the union. callers/callees
+then only report that definition's edges; when the definition cannot be
+pinned down the module falls back to the union of all same-named
+definitions (the old behaviour) instead of dropping evidence.
+
+Direct caller/callee edges are not capped (each is a concrete call
+site).
 """
 from __future__ import annotations
 
@@ -35,11 +39,10 @@ from ..schemas import ReportItem
 from ..snapshot import resolve_tool
 from .base import ModuleContext, ModuleResult, failed, log_query, run_cmd, skipped
 
-_HEURISTIC_RESOLVED_BY = {"heuristic", "dynamic", "synthetic", "inferred"}
-_CONFIDENCE_FLOOR = 0.8
-# Max impact items kept per changed symbol; the rest are counted, not shown.
-MAX_IMPACT_PER_SYMBOL = 5
-
+# ``codegraph query`` caps results at 10 by default; pinning needs the
+# true definition in the list, so ask for far more (cal-3: handler 997,
+# update >1000 definitions).
+QUERY_LIMIT = 1000
 
 def _parse_json(text: str):
     """Parse CLI --json output; None when the output is not JSON
@@ -48,17 +51,6 @@ def _parse_json(text: str):
         return json.loads(text)
     except (json.JSONDecodeError, TypeError):
         return None
-
-
-def _edge_confidence(edge: dict) -> str:
-    meta = edge.get("metadata") or {}
-    conf = meta.get("confidence")
-    resolved_by = str(meta.get("resolvedBy") or "").lower()
-    if isinstance(conf, (int, float)) and conf < _CONFIDENCE_FLOOR:
-        return "heuristic"
-    if resolved_by in _HEURISTIC_RESOLVED_BY:
-        return "heuristic"
-    return "confirmed"
 
 
 def _cg(ctx: ModuleContext, codegraph: str, *args: str, timeout: int = 120):
@@ -83,9 +75,9 @@ def _definitions(parsed) -> list[dict]:
     return []
 
 
-def _entries(parsed, key: str) -> list[dict]:
+def _entries(parsed, key: str, target_id=None) -> list[dict]:
     out: list[dict] = []
-    for d in _definitions(parsed):
+    for d in _definitions_for_target(parsed, target_id):
         for e in d.get(key) or []:
             if isinstance(e, dict):
                 out.append(e)
@@ -95,6 +87,59 @@ def _entries(parsed, key: str) -> list[dict]:
 def _is_call(entry: dict) -> bool:
     rels = entry.get("relationships") or []
     return "calls" in rels or "references" in rels
+
+
+def _norm_path(p) -> str:
+    return os.path.normpath(str(p or "")).replace("\\", "/")
+
+
+def _pick_target_id(query_nodes, name, symbol_file, symbol_line):
+    """Pin the query to the one definition this change refers to.
+
+    ``codegraph query`` returns every node with this name (``handler`` can
+    be defined in many files). The changed symbol carries its file + line
+    (from ast_changes), so pick the node in that file -- by line when the
+    file holds more than one same-named definition. Returns (node id,
+    candidate count); the id is None when it cannot be pinned down, and
+    callers then fall back to the union of all definitions.
+    """
+    cands = [n.get("node") or {} for n in query_nodes
+             if isinstance(n, dict) and (n.get("node") or {}).get("name") == name]
+    total = len(cands)
+    if not cands:
+        return None, total
+    if symbol_file:
+        want = _norm_path(symbol_file)
+        by_file = [c for c in cands if _norm_path(c.get("filePath")) == want]
+        if not by_file:
+            by_file = [c for c in cands
+                       if _norm_path(c.get("filePath")).endswith("/" + want)
+                       or want.endswith("/" + _norm_path(c.get("filePath")))]
+        if by_file:
+            cands = by_file
+        else:
+            return None, total
+    if len(cands) == 1:
+        return cands[0].get("id"), total
+    if symbol_line is not None:
+        by_line = [c for c in cands if c.get("startLine") == symbol_line]
+        if len(by_line) == 1:
+            return by_line[0].get("id"), total
+    return None, total
+
+
+def _definitions_for_target(parsed, target_id):
+    """Definitions of one command's reply, restricted to the pinned
+    definition. Wrappers without an identity (old stubs / unknown shape)
+    stay included: failing open beats dropping evidence."""
+    defs = _definitions(parsed)
+    if target_id is None:
+        return defs
+    picked = [d for d in defs if (d.get("definition") or {}).get("id") == target_id]
+    if not picked:
+        return defs
+    unknown = [d for d in defs if not (d.get("definition") or {}).get("id")]
+    return picked + unknown
 
 
 def run(ctx: ModuleContext) -> ModuleResult:
@@ -137,9 +182,7 @@ def run(ctx: ModuleContext) -> ModuleResult:
     items: list[ReportItem] = []
     seen: set[tuple] = set()
     failures: list[str] = []
-    impact_kept: dict[str, int] = {}
-    impact_dropped: dict[str, int] = {}
-    symbol_file: dict[str, str | None] = {}
+    selection: list[dict] = []
 
     def add(kind: str, symbol: str, file: str | None, line: int | None,
             summary: str, source: str, confidence: str = "confirmed") -> None:
@@ -155,21 +198,28 @@ def run(ctx: ModuleContext) -> ModuleResult:
 
     for sym in changed:
         name = sym["name"]
-        symbol_file[name] = sym.get("file")
         # 1. query: does the symbol exist in the index?
-        parsed, ms, err = _cg(ctx, codegraph, "query", name, "--json")
-        log_query(ctx, module, f"codegraph query {name} --json",
+        parsed, ms, err = _cg(ctx, codegraph, "query", name,
+                              "--limit", str(QUERY_LIMIT), "--json")
+        log_query(ctx, module, f"codegraph query {name} --limit {QUERY_LIMIT} --json",
                   len(parsed) if isinstance(parsed, list) else 0, ms, err)
         if not isinstance(parsed, list) or not any(
                 isinstance(n, dict) and (n.get("node") or {}).get("name") == name
                 for n in parsed):
             failures.append(f"{name}: not in codegraph index")
             continue
+        # Pin the one definition this change refers to (file + line from
+        # ast_changes); the commands below then only report its edges.
+        target_id, n_candidates = _pick_target_id(
+            parsed, name, sym.get("file"), sym.get("line"))
+        selection.append({"symbol": name, "file": sym.get("file"),
+                          "candidates": n_candidates, "target_id": target_id,
+                          "fallback_union": target_id is None})
         # 2. callers + callees.
         for key, kind, verb in (("callers", "caller", "calls"),
                                 ("callees", "callee", "calls")):
             parsed, ms, err = _cg(ctx, codegraph, key, name, "--json")
-            entries = _entries(parsed, key) if parsed is not None else []
+            entries = _entries(parsed, key, target_id) if parsed is not None else []
             log_query(ctx, module, f"codegraph {key} {name} --json", len(entries), ms, err)
             if parsed is None:
                 failures.append(f"{name} {key}: {err or 'no output'}")
@@ -185,61 +235,10 @@ def run(ctx: ModuleContext) -> ModuleResult:
                     summary = f"{name} calls {other} ({f}:{line})"
                 add(kind, name, f, line, summary,
                     f"codegraph {key} {name} --json")
-        # 3. impact (transitive reach).
-        parsed, ms, err = _cg(ctx, codegraph, "impact", name, "--json")
-        defs = _definitions(parsed) if parsed is not None else []
-        affected = [e for d in defs for e in d.get("affected") or []]
-        edges = [e for d in defs for e in d.get("edges") or []]
-        log_query(ctx, module, f"codegraph impact {name} --json", len(affected), ms, err)
-        if parsed is None:
-            failures.append(f"{name} impact: {err or 'no output'}")
-            continue
-        edge_by_source: dict[str, list[dict]] = {}
-        for e in edges:
-            edge_by_source.setdefault(e.get("source"), []).append(e)
-        for node in affected:
-            if node.get("kind") == "file":
-                continue
-            if node.get("name") == name and node.get("filePath") == sym.get("file"):
-                continue  # the changed symbol itself
-            f, line = node.get("filePath"), node.get("startLine")
-            summary = f"changing {name} may affect {node.get('name')} ({f}:{line})"
-            # confidence from the edge(s) leaving this node, if any.
-            conf = "confirmed"
-            for e in edge_by_source.get(node.get("id"), []):
-                if _edge_confidence(e) == "heuristic":
-                    conf = "heuristic"
-                    break
-            # Skip nodes already covered by a direct caller item.
-            if any(i.file == f and i.line == line and i.kind == "caller" for i in items):
-                continue
-            # Per-symbol cap: keep the first MAX_IMPACT_PER_SYMBOL sites,
-            # count the rest (reported once per symbol below).
-            if impact_kept.get(name, 0) >= MAX_IMPACT_PER_SYMBOL:
-                impact_dropped[name] = impact_dropped.get(name, 0) + 1
-                continue
-            before = len(items)
-            add("impact", name, f, line, summary,
-                f"codegraph impact {name} --json", confidence=conf)
-            if len(items) > before:
-                impact_kept[name] = impact_kept.get(name, 0) + 1
-
-    # One summary item per capped symbol, so the omitted total stays visible.
-    for name in sorted(impact_dropped):
-        dropped = impact_dropped[name]
-        if not dropped:
-            continue
-        items.append(ReportItem(id="", module=module, kind="impact",
-                                file=symbol_file.get(name), line=None,
-                                symbol=name,
-                                summary=(f"{name}: {dropped} further impact "
-                                         f"sites omitted (showing "
-                                         f"{MAX_IMPACT_PER_SYMBOL} per symbol)"),
-                                source="impact_graph cap",
-                                confidence="heuristic"))
-
     ms = int((time.monotonic() - started) * 1000)
     result = ModuleResult(module=module, status="done", items=items, ms=ms)
+    if selection:
+        result.details["definition_selection"] = selection
     if failures:
         result.details["failures"] = failures
     return result

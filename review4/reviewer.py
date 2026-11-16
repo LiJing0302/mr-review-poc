@@ -152,6 +152,7 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 - 只引用报告里有的条目编号；不许引用报告里没有的东西；不许凭空编造文件、行号、调用关系。
 - 报告条目 confidence=heuristic 的是启发式事实，引用它判 risk 要谨慎；判不了就写 undetermined + missing。
 - 未知清单（U-xxx）里的是程序算不出来的东西：不要假装它不存在；判断每个未知重不重要，重要的写进 verdict 的 reason 或 missing。
+- 只查一跳：报告里的调用关系只有直接调用者（caller）和直接被调用者（callee），没有传递影响。不要顺着调用链再往外追，也不要用 spot_check 去查调用者的调用者；超出一跳的怀疑不作为判 risk 的依据，一跳内的证据不够就判 undetermined + missing。
 
 # 输出格式
 查完就判。最后一次回复只输出 JSON，不要任何解释、不要 markdown 围栏、不要多余文字：

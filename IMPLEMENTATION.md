@@ -639,6 +639,30 @@ todo，本节不做分批。
         2026-11-13 布局 MR：753 条里 713 条是 `styles`。测试：
         `tests/test_review4_impact_graph.py`（8 条 → 5+1 汇总、
         3 条全留、恰好 5 条无汇总、限流按符号各自算）。
+        （2026-11-16 已随 impact 查询一起删除，见下条。）
+      - **3. 按定义身份查调用者（2026-11-16）**：`impact_graph.py` 不再按裸名取并集。
+        `codegraph callers/callees <名字>` 返回 `ambiguous: true` + 按定义分组的
+        `definitions`（每组带定义的文件、行号、id）；模块先用 `query` 返回的节点对上本次改动的
+        文件（同文件多个同名定义时再按行号），只取该定义那组的边；对不上时回落到并集，不丢证据。
+        选定结果记在 `result.details["definition_selection"]`。验证：沙箱装 codegraph 1.6.2，
+        两个文件各定义一个 `handler` 的最小仓库实测，callers 确实按定义分组（impact 同样
+        分组，实测时一并确认，但 impact 查询已删除，见下条）。
+        测试：`tests/test_review4_impact_graph.py` 新增 `DefinitionPinningTests`
+        （双文件只报改动那边的、文件对不上回落并集、同文件按行号区分、单定义照常）。
+      - **4. 只查一跳（2026-11-16，用户决定）**：`impact_graph.py` 删掉 `impact`（传递）查询，
+        只留 caller/callee；`MAX_IMPACT_PER_SYMBOL` 限流、汇总 item、`_edge_confidence`
+        随之删除。验证：三层链子最小仓库实测，impact 默认深度就是两跳（`--depth 2` 与默认
+        输出相同，`--depth 1` 只剩直接调用者，`--depth 3` 才带进三跳节点），即事实引擎
+        本来就没查二跳以外，超两跳的追查只可能来自模型自己。评审员系统提示（`reviewer.py`
+        的证据规则）加一跳边界：报告里只有直接调用关系，不要顺着调用链再往外追，也不要用
+        spot_check 查调用者的调用者；超出一跳的怀疑不作为判 risk 的依据。测试：
+        `tests/test_review4_impact_graph.py` 删掉 `ImpactCapTests`，`DefinitionPinningTests`
+        去掉 impact 断言并加"无 impact 条目"断言。
+        （2026-11-16 当天补：`query` 默认只回 10 条，通用名定义数远超 10 个导致回落并集；
+        加 `QUERY_LIMIT = 1000`（`--limit 1000`）后 cal-3 重跑验证，impact_graph 总数
+        804→163，handler 446→24、update 128→22、loadModule 86→5，53/59 符号对上定义；
+        剩余 6 个回落（prismaClient、organizer、evt、recurringEventId、result，多为变量/参数，
+        暂不处理）。新增测试断言 query 带 --limit 1000，全量 482 全过。）
 
     - **P0 第一步（2026-11-15，Codex 第二轮拍板后开工，未推送）**：
       先修 token 计量、失败状态、judge 错误统计，再做批次持久化
