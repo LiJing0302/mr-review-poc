@@ -386,7 +386,10 @@ class _Handler(BaseHTTPRequestHandler):
         report their own record. Each entry: provider, base_url, api,
         models, custom, key_configured, key_source
         ("memory"|"env"|"none"), key_env_var, overridden,
-        overridden_fields, defaults. A broken base models.json
+        overridden_fields, defaults, thinking (the provider-level
+        thinking switch in force, or null when no model declares
+        samplingParams.enable_thinking), thinking_models (the model
+        ids the switch applies to). A broken base models.json
         degrades to builtins=[] with a warning instead of failing
         the endpoint.
         """
@@ -419,7 +422,11 @@ class _Handler(BaseHTTPRequestHandler):
         Body: {"base_url": "...", "models": ["..."] | "a, b",
                "api": "openai-completions" | "openai-responses",
                "key": "..." (optional, empty = keep),
-               "key_env_var": "..." (optional, empty = back to default)}.
+               "key_env_var": "..." (optional, empty = back to default),
+               "thinking": true | false (built-ins only: the
+               provider-level thinking switch; providers whose models
+               do not declare samplingParams.enable_thinking reject
+               it with 400)}.
         Only fields present in the body are changed. Custom providers
         edit their own record; built-ins get an override record (the
         base models.json is never written). The key is kept in serve
@@ -442,7 +449,9 @@ class _Handler(BaseHTTPRequestHandler):
             if store.get(provider_id) is not None:
                 info = store.update_custom(provider_id, **kwargs)
             elif provider_id in custom_mod.builtin_providers(base):
-                info = store.set_override(provider_id, base, **kwargs)
+                info = store.set_override(provider_id, base,
+                                          thinking=body.get("thinking"),
+                                          **kwargs)
             else:
                 return self._send_json(
                     404, {"error": f"未知的 provider：{provider_id}"})

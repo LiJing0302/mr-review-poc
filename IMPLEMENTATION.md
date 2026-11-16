@@ -337,6 +337,23 @@ todo，本节不做分批。
     一次编辑辅助函数吃掉了 `load_base_config` 的定义行、一次覆盖记录
     写回漏了、一次 `updated_at` 导致空覆盖记录删不掉；另把旧 create
     测试改成自带假 SUOXIE_API_KEY（新 key 检查是任务要求的预期行为）。
+- **思考模式开关（2026-11-16，dashscope qwen 模型）**：`examples/models.json`
+  里三个 qwen 模型默认 `"samplingParams": {"enable_thinking": false}`（默认
+  关闭）；适配器本来就会把 samplingParams 顶层合并进 completions 请求体
+  （`_call_completions` 的 setdefault），不用改适配器。实测依据：通用域名上
+  带 `stream:false` + `max_tokens` 的体 + `enable_thinking:false` 返回 200、
+  usage 只有 text_tokens、无 reasoning_tokens、服务端 954ms；之前不带
+  stream/max_tokens 的体全被拒（"Required body invalid"），二分证明是体里缺
+  这两个字段、不是代理/HTTP 版本问题。控制台模型编辑里加了“思考模式”复选框
+  （只对声明了 `samplingParams.enable_thinking` 的模型显示，即 dashscope 三
+  个 qwen）；开关是 provider 级覆盖字段 `"thinking"`，只写进
+  `custom_models.json` 的 overrides、与默认值相同自动剪掉、“恢复默认”清掉，
+  只对声明了该开关的模型生效；模型列表里每个适用模型后标“思考开/关”。
+  - **测试**：新增 11 个（`test_review4_model_edit.py` 9 个：store 层 5 个——
+    默认关/只作用于适用模型/改回默认剪掉/无开关拒绝/持久化与恢复默认，接口
+    层 4 个——列表显示默认关、开关开再关剪掉、suoxie 拒绝、创建评审时合并配
+    置带到子进程；`test_review4_model_adapter.py` 2 个——解析默认关、请求体
+    带 `enable_thinking:false`）。全量 479 个通过（基线 468 + 新增 11）。
 
   - **Benchmark 管理（2026-11-14，cal.com 评估进 dashboard）**：
     新模块 `review4/bench.py`（`BenchRunner`）+ serve 端点 + dashboard

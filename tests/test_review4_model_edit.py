@@ -35,6 +35,16 @@ BASE_CONFIG = {"providers": {
                 "api": "openai-responses", "apiKey": "$PLAIN_P_KEY",
                 "models": [{"id": "plain-model"}]}}}
 
+THINK_CONFIG = {"providers": {
+    "think-p": {"baseUrl": "https://think.example/v1",
+                "api": "openai-completions", "apiKey": "$THINK_P_KEY",
+                "models": [{"id": "think-model", "maxTokens": 100,
+                            "samplingParams": {"enable_thinking": False}},
+                           {"id": "plain-model"}]},
+    "plain-p": {"baseUrl": "https://plain.example/v1",
+                "api": "openai-completions", "apiKey": "$PLAIN_P_KEY",
+                "models": [{"id": "plain-model"}]}}}
+
 GIT = shutil.which("git")
 
 
@@ -272,6 +282,79 @@ class TestBuiltinOverrides(unittest.TestCase):
                                     base_url="https://x.example/v1")
 
 
+class TestThinkingOverride(unittest.TestCase):
+    """The provider-level thinking switch (custom_models overrides)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.runs_root = Path(self._tmp.name) / "runs"
+        self.store = CustomModelStore(self.runs_root)
+
+    def test_thinking_default_off_and_applicable_models(self):
+        info = self.store.public_provider_info("think-p", THINK_CONFIG)
+        self.assertEqual(info["thinking"], False)
+        self.assertEqual(info["thinking_models"], ["think-model"])
+        self.assertEqual(info["defaults"]["thinking"], False)
+        self.assertFalse(info["overridden"])
+        eff = self.store.effective_provider("think-p", THINK_CONFIG)
+        self.assertEqual(
+            eff["models"][0]["samplingParams"], {"enable_thinking": False})
+        self.assertEqual(eff["models"][0]["maxTokens"], 100)
+        self.assertNotIn("samplingParams", eff["models"][1])
+        # A provider with no thinking model reports None.
+        plain = self.store.public_provider_info("plain-p", THINK_CONFIG)
+        self.assertIsNone(plain["thinking"])
+        self.assertEqual(plain["thinking_models"], [])
+
+    def test_thinking_on_applies_only_to_applicable_models(self):
+        info = self.store.set_override("think-p", THINK_CONFIG, thinking=True)
+        self.assertEqual(info["thinking"], True)
+        self.assertTrue(info["overridden"])
+        self.assertEqual(info["overridden_fields"], ["thinking"])
+        eff = self.store.effective_provider("think-p", THINK_CONFIG)
+        self.assertEqual(
+            eff["models"][0]["samplingParams"], {"enable_thinking": True})
+        self.assertEqual(eff["models"][0]["maxTokens"], 100)
+        self.assertNotIn("samplingParams", eff["models"][1])
+        # The merged config a review child reads carries it too.
+        self.store.set_key("think-p", "test-key-abc123", THINK_CONFIG)
+        merged = self.store.merged_config(THINK_CONFIG, "think-p")
+        prov = merged["providers"]["think-p"]
+        self.assertEqual(
+            prov["models"][0]["samplingParams"], {"enable_thinking": True})
+        self.assertNotIn("test-key-abc123", json.dumps(merged))
+
+    def test_thinking_back_to_default_prunes_override(self):
+        self.store.set_override("think-p", THINK_CONFIG, thinking=True)
+        self.assertTrue(self.store.has_override("think-p"))
+        self.store.set_override("think-p", THINK_CONFIG, thinking=False)
+        self.assertFalse(self.store.has_override("think-p"))
+        self.assertEqual(
+            self.store.overridden_fields("think-p", THINK_CONFIG), [])
+        eff = self.store.effective_provider("think-p", THINK_CONFIG)
+        self.assertEqual(
+            eff["models"][0]["samplingParams"], {"enable_thinking": False})
+
+    def test_thinking_rejected_without_switch_or_bad_type(self):
+        with self.assertRaises(ValueError):
+            self.store.set_override("plain-p", THINK_CONFIG, thinking=True)
+        with self.assertRaises(ValueError):
+            self.store.set_override("think-p", THINK_CONFIG,
+                                    thinking="true")
+
+    def test_thinking_persists_and_clear_restores_default(self):
+        self.store.set_override("think-p", THINK_CONFIG, thinking=True)
+        fresh = CustomModelStore(self.runs_root)
+        self.assertEqual(
+            fresh.public_provider_info("think-p", THINK_CONFIG)["thinking"],
+            True)
+        fresh.clear_override("think-p")
+        self.assertEqual(
+            fresh.public_provider_info("think-p", THINK_CONFIG)["thinking"],
+            False)
+
+
 class TestEditEndpoint(unittest.TestCase):
     def setUp(self):
         if not GIT:
@@ -349,6 +432,42 @@ class TestEditEndpoint(unittest.TestCase):
                          "https://suoxie.codes/v1")
         self.assertEqual(info["defaults"]["key_env_var"], "SUOXIE_API_KEY")
         self.assertNotIn("apiKey", json.dumps(by_id))
+
+    # -- thinking switch (dashscope qwen, real models.json) ---------------
+
+    def test_list_shows_dashscope_thinking_off(self):
+        by_id = self._get_models()
+        info = by_id["dashscope"]
+        self.assertEqual(info["thinking"], False)
+        self.assertEqual(info["thinking_models"],
+                         ["qwen3.6-plus", "qwen3.7-plus", "qwen3.8-flash"])
+        self.assertEqual(info["defaults"]["thinking"], False)
+        self.assertFalse(info["overridden"])
+        # suoxie models do not declare the switch.
+        self.assertIsNone(by_id["suoxie"]["thinking"])
+        self.assertEqual(by_id["suoxie"]["thinking_models"], [])
+
+    def test_edit_dashscope_thinking_on_then_off_prunes(self):
+        status, data = self._put_edit("dashscope", thinking=True)
+        self.assertEqual(status, 200, data)
+        info = data["provider"]
+        self.assertEqual(info["thinking"], True)
+        self.assertTrue(info["overridden"])
+        self.assertEqual(info["overridden_fields"], ["thinking"])
+        by_id = self._get_models()
+        self.assertEqual(by_id["dashscope"]["thinking"], True)
+        # Back to the built-in default (off) drops the override.
+        status, data = self._put_edit("dashscope", thinking=False)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["provider"]["thinking"], False)
+        self.assertFalse(data["provider"]["overridden"])
+        self.assertEqual(data["provider"]["overridden_fields"], [])
+
+    def test_edit_thinking_rejected_for_suoxie_and_bad_type(self):
+        status, data = self._put_edit("suoxie", thinking=True)
+        self.assertEqual(status, 400, data)
+        status, data = self._put_edit("dashscope", thinking="true")
+        self.assertEqual(status, 400, data)
 
     # -- PUT /api/models/<provider> ----------------------------------------
 
@@ -533,6 +652,23 @@ class TestEditEndpoint(unittest.TestCase):
         merged = json.loads(models_path.read_text(encoding="utf-8"))
         self.assertEqual(merged["providers"]["suoxie"]["apiKey"],
                          "$REVIEW4_TEST_SUOXIE_RUN")
+        self.assertIsNone(call["env_extra"])
+
+    def test_create_run_dashscope_thinking_override_reaches_child(self):
+        # Thinking on (via the dashboard switch) flows into the merged
+        # config the review child reads; the default is off.
+        self._put_edit("dashscope", thinking=True)
+        with mock.patch.dict(os.environ,
+                             {"DASHSCOPE_API_KEY": "test-key-env"}):
+            status, data = self._create_run("dashscope", "qwen3.6-plus")
+        self.assertEqual(status, 201, data)
+        call = self.calls[0]
+        self.assertIn("--models-config", call["argv"])
+        models_path = Path(call["argv"][call["argv"].index("--models-config") + 1])
+        merged = json.loads(models_path.read_text(encoding="utf-8"))
+        qwen = merged["providers"]["dashscope"]["models"][0]
+        self.assertEqual(qwen["id"], "qwen3.6-plus")
+        self.assertEqual(qwen["samplingParams"], {"enable_thinking": True})
         self.assertIsNone(call["env_extra"])
 
     def test_create_run_builtin_unknown_model_is_400(self):

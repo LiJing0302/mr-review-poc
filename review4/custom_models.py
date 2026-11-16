@@ -18,6 +18,14 @@ memory key). The same memory-key rules apply: a key typed in the
 dashboard lives only in ``_keys`` and reaches a review child only
 through its environment.
 
+One override field is the provider-level "thinking" switch: when set,
+every model of the provider that declares
+``samplingParams.enable_thinking`` in the built-in config gets that
+value (e.g. dashscope's qwen models, whose built-in default is off).
+The switch is exposed in the dashboard model editor; the merged
+config a review child reads already carries the effective
+samplingParams, so no adapter change is needed.
+
 At review launch the server builds a merged models.json (base config
 + the one custom provider) into the run's own registry directory and
 starts the runner with ``--models-config`` pointing at it. The key
@@ -129,8 +137,49 @@ def _normalise_model_list(value) -> list[str]:
     return items
 
 
+def _thinking_models(provider: dict) -> list[str]:
+    """Model ids that support the thinking switch: their built-in
+    entry declares ``samplingParams.enable_thinking`` (a bool)."""
+    out: list[str] = []
+    models = provider.get("models") if isinstance(provider, dict) else None
+    if isinstance(models, list):
+        for m in models:
+            if not isinstance(m, dict) or not m.get("id"):
+                continue
+            sp = m.get("samplingParams")
+            if isinstance(sp, dict) \
+                    and isinstance(sp.get("enable_thinking"), bool):
+                out.append(m["id"])
+    return out
+
+
+def _thinking_default(provider: dict) -> bool | None:
+    """The provider's built-in thinking default: the first applicable
+    model's ``samplingParams.enable_thinking``; None when no model
+    declares the switch."""
+    models = provider.get("models") if isinstance(provider, dict) else None
+    if isinstance(models, list):
+        for m in models:
+            if not isinstance(m, dict):
+                continue
+            sp = m.get("samplingParams")
+            if isinstance(sp, dict) \
+                    and isinstance(sp.get("enable_thinking"), bool):
+                return sp["enable_thinking"]
+    return None
+
+
+def _effective_thinking(provider: dict, override: dict) -> bool | None:
+    """The thinking value in force: the override wins, otherwise the
+    built-in default; None when no model declares the switch."""
+    if isinstance(override, dict) \
+            and isinstance(override.get("thinking"), bool):
+        return override["thinking"]
+    return _thinking_default(provider)
+
+
 def _defaults_of(provider: dict) -> dict:
-    """The four editable fields of a provider dict, in store shape."""
+    """The five editable fields of a provider dict, in store shape."""
     api_key = provider.get("apiKey") if isinstance(provider, dict) else None
     models = provider.get("models") if isinstance(provider, dict) else None
     return {
@@ -141,6 +190,7 @@ def _defaults_of(provider: dict) -> dict:
                   if isinstance(models, list) else [],
         "key_env_var": api_key[1:] if isinstance(api_key, str)
                         and api_key.startswith("$") else None,
+        "thinking": _thinking_default(provider),
     }
 
 
@@ -225,6 +275,8 @@ class CustomModelStore:
                     clean["models"] = [str(m) for m in rec["models"]]
                 if isinstance(rec.get("key_env_var"), str):
                     clean["key_env_var"] = rec["key_env_var"]
+                if isinstance(rec.get("thinking"), bool):
+                    clean["thinking"] = rec["thinking"]
                 if clean:
                     self._overrides[pid] = clean
 
@@ -321,19 +373,48 @@ class CustomModelStore:
                              for mid in ov["models"]]
         if "key_env_var" in ov:
             eff["apiKey"] = f"${ov['key_env_var']}"
+        if "thinking" in ov:
+            # The switch applies only to models whose built-in entry
+            # declares samplingParams.enable_thinking; other models
+            # (e.g. a newly added id) are left untouched.
+            builtin_by_id = {m.get("id"): m for m in
+                             (builtin.get("models") or [])
+                             if isinstance(m, dict)}
+            for entry in eff.get("models") or []:
+                if not isinstance(entry, dict):
+                    continue
+                base_entry = builtin_by_id.get(entry.get("id"))
+                if base_entry is None:
+                    continue
+                sp = base_entry.get("samplingParams")
+                if isinstance(sp, dict) \
+                        and isinstance(sp.get("enable_thinking"), bool):
+                    merged_sp = dict(entry.get("samplingParams") or {})
+                    merged_sp["enable_thinking"] = ov["thinking"]
+                    entry["samplingParams"] = merged_sp
         return eff
 
     def overridden_fields(self, provider_id: str,
                           base_config: dict) -> list[str]:
         """Editable fields whose effective value differs from the
-        built-in default (used for the '已覆盖' markers)."""
+        built-in default (used for the '已覆盖' markers).
+
+        "thinking" is compared against the override record directly:
+        _defaults_of(eff) would report None when the applicable
+        models were removed from the list, which is not an override.
+        """
         builtin = builtin_providers(base_config).get(provider_id)
         if builtin is None:
             return []
         eff = self.effective_provider(provider_id, base_config)
         d0, d1 = _defaults_of(builtin), _defaults_of(eff)
-        return [f for f in ("base_url", "api", "models", "key_env_var")
-                if d0.get(f) != d1.get(f)]
+        fields = [f for f in ("base_url", "api", "models", "key_env_var")
+                  if d0.get(f) != d1.get(f)]
+        ov = self._overrides.get(provider_id) or {}
+        if isinstance(ov.get("thinking"), bool) \
+                and ov["thinking"] != _thinking_default(builtin):
+            fields.append("thinking")
+        return fields
 
     def _prune_override(self, provider_id: str, base_config: dict) -> None:
         """Drop override fields equal to the built-in default, and drop
@@ -346,10 +427,12 @@ class CustomModelStore:
         builtin = builtin_providers(base_config).get(provider_id)
         if builtin is not None:
             defaults = _defaults_of(builtin)
-            for field in ("base_url", "api", "models", "key_env_var"):
+            for field in ("base_url", "api", "models", "key_env_var",
+                          "thinking"):
                 if field in record and record[field] == defaults.get(field):
                     del record[field]
-        real = [f for f in ("base_url", "api", "models", "key_env_var")
+        real = [f for f in ("base_url", "api", "models", "key_env_var",
+                            "thinking")
                 if f in record]
         if real:
             record["updated_at"] = runtime.now()
@@ -358,13 +441,18 @@ class CustomModelStore:
 
     def set_override(self, provider_id: str, base_config: dict, *,
                      base_url=None, api=None, models=None,
-                     key_env_var=None, key=None) -> dict:
+                     key_env_var=None, key=None, thinking=None) -> dict:
         """Edit a built-in provider. Only fields that differ from the
         built-in default are kept in the override record.
 
         Each field: None = leave unchanged, "" = clear this override
         field (back to the built-in default). ``key`` (non-empty) is
-        stored in memory only. Returns the public provider info.
+        stored in memory only. ``thinking`` (bool) flips the
+        provider-level thinking switch for every model that declares
+        ``samplingParams.enable_thinking``; setting it back to the
+        built-in default drops the override field. Providers whose
+        models do not declare the switch reject it. Returns the
+        public provider info.
         """
         builtin = builtin_providers(base_config).get(provider_id)
         if builtin is None:
@@ -390,6 +478,13 @@ class CustomModelStore:
                 record.pop("key_env_var", None)
             else:
                 record["key_env_var"] = validate_env_var_name(key_env_var)
+        if thinking is not None:
+            if not isinstance(thinking, bool):
+                raise ValueError("思考模式必须是 true/false")
+            if not _thinking_models(builtin):
+                raise ValueError(
+                    f"该 provider 的模型不支持思考模式开关：{provider_id!r}")
+            record["thinking"] = thinking
         secret = key.strip() if isinstance(key, str) else ""
         if secret:
             self._keys[provider_id] = secret
@@ -606,6 +701,11 @@ class CustomModelStore:
             "overridden": False,
             "overridden_fields": [],
             "defaults": None,
+            # Custom providers never declare samplingParams, so the
+            # thinking switch does not apply (same shape as built-ins
+            # so the dashboard can read the field unconditionally).
+            "thinking": None,
+            "thinking_models": [],
         }
 
     def public_provider_info(self, provider_id: str,
@@ -647,6 +747,11 @@ class CustomModelStore:
             "overridden": bool(fields),
             "overridden_fields": fields,
             "defaults": _defaults_of(builtin),
+            # Effective thinking value (None = this provider's models
+            # do not declare the switch) and the models it applies to.
+            "thinking": _effective_thinking(
+                builtin, self._overrides.get(provider_id) or {}),
+            "thinking_models": _thinking_models(builtin),
         }
 
 
@@ -724,4 +829,6 @@ def public_builtin_info(provider_id: str, provider: dict) -> dict:
         "key_configured": configured,
         "key_source": "env" if configured else "none",
         "key_env_var": api_key[1:] if isinstance(api_key, str) and api_key.startswith("$") else None,
+        "thinking": _thinking_default(provider),
+        "thinking_models": _thinking_models(provider),
     }

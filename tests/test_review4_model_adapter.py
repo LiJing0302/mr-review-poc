@@ -6,6 +6,7 @@ with error 1010. Uses a stubbed urlopen; no network.
 """
 import io
 import json
+import os
 import sys
 import unittest
 import urllib.error
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from review4.model_adapter import (
     ModelAdapter, ModelAdapterError, ModelConfig, estimate_tokens,
-    normalize_usage)
+    load_models_config, normalize_usage, resolve_model)
 
 
 def _config():
@@ -201,6 +202,56 @@ class TestEstimateTokens(unittest.TestCase):
             [{"role": "assistant", "content": None,
               "tool_calls": [{"id": "1", "name": "get_report_page",
                               "arguments": {"page": 2}}]}]), 0)
+
+
+class TestSamplingParams(unittest.TestCase):
+    """samplingParams from models.json reach the completions payload.
+
+    The dashscope qwen models ship with enable_thinking:false (the
+    dashboard default); the adapter merges samplingParams top-level
+    into every /chat/completions body, which is what DashScope
+    accepts (verified against the live gateway 2026-11-16: the same
+    body with stream:false + max_tokens returned 200 with no
+    reasoning tokens).
+    """
+
+    def test_resolve_dashscope_qwen_thinking_off(self):
+        path = Path(__file__).resolve().parents[1] / "examples" / "models.json"
+        config = load_models_config(path)
+        with mock.patch.dict(os.environ,
+                             {"DASHSCOPE_API_KEY": "test-key-dashscope"}):
+            for model in ("qwen3.6-plus", "qwen3.7-plus", "qwen3.8-flash"):
+                resolved = resolve_model(config, "dashscope", model)
+                self.assertEqual(resolved.sampling_params,
+                                 {"enable_thinking": False})
+                self.assertEqual(resolved.api, "openai-completions")
+                self.assertEqual(resolved.max_tokens_field, "max_tokens")
+
+    def test_completions_payload_carries_enable_thinking(self):
+        seen = {}
+
+        def fake_urlopen(req, timeout=None):
+            seen["payload"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResponse(
+                {"choices": [{"message": {"content": "OK",
+                                          "role": "assistant"},
+                              "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+        cfg = ModelConfig(
+            provider="dashscope", model="qwen3.6-plus",
+            base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+            api="openai-completions", api_key="<redacted>",
+            max_tokens=8192, max_tokens_field="max_tokens",
+            sampling_params={"enable_thinking": False})
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            content, calls, usage = ModelAdapter(cfg).call(
+                [{"role": "user", "content": "Say hello."}])
+        self.assertEqual(content, "OK")
+        self.assertEqual(seen["payload"]["model"], "qwen3.6-plus")
+        self.assertIs(seen["payload"]["enable_thinking"], False)
+        self.assertIs(seen["payload"]["stream"], False)
+        self.assertEqual(seen["payload"]["max_tokens"], 8192)
 
 
 if __name__ == "__main__":

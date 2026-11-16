@@ -143,7 +143,7 @@
         <thead><tr><th>provider</th><th>模型</th><th>接口</th><th>base_url</th><th>key</th><th></th></tr></thead>
         <tbody id="model-rows"><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
       </table>
-      <p class="muted">内置 provider 可以编辑：改 base_url、模型名、接口类型、key 或环境变量名，改动只写覆盖记录到 ~/.cache/review4/custom_models.json，不改 models.json；点“恢复默认”回到 models.json 原值。自定义模型保存在同一个文件里（不含 key），编辑改它自己的配置。key 只在 serve 内存里，重启后需重新输入。</p>
+      <p class="muted">内置 provider 可以编辑：改 base_url、模型名、接口类型、key 或环境变量名，改动只写覆盖记录到 ~/.cache/review4/custom_models.json，不改 models.json；点“恢复默认”回到 models.json 原值。支持思考模式的模型（如 dashscope 的 qwen）还能在编辑里开关思考，默认关闭。自定义模型保存在同一个文件里（不含 key），编辑改它自己的配置。key 只在 serve 内存里，重启后需重新输入。</p>
       <div id="edit-model-form" hidden style="margin-top:12px;border-top:1px solid #e5e7eb;padding-top:12px">
         <h3 style="margin:0 0 10px">编辑模型 <span id="edit-model-name" class="mono"></span></h3>
         <div class="row">
@@ -154,6 +154,9 @@
         <div class="row" style="margin-top:8px">
           <label>key（留空表示不改）<br><input id="edit-key" type="password" placeholder="只存内存，不写盘" style="width:340px" autocomplete="off"></label>
           <label>环境变量名 <span id="edit-key-env-tag"></span><br><input id="edit-key-env" type="text" placeholder="留空表示用默认" style="width:200px"></label>
+        </div>
+        <div class="row" id="edit-thinking-row" hidden style="margin-top:8px">
+          <label><input id="edit-thinking" type="checkbox"> 思考模式 <span id="edit-thinking-tag"></span><br><span class="muted">开启后模型先思考再回答，调用更慢、token 更多；关闭则直接回答。只对下面列出的模型生效。</span></label>
         </div>
         <p class="muted" id="edit-model-note"></p>
         <div class="row" style="margin-top:8px">
@@ -665,8 +668,14 @@ function renderModelTable(providers) {
       ? ` <button class="secondary" data-reset-model="${esc(p.provider)}">恢复默认</button>` : "";
     const del = p.custom
       ? ` <button class="secondary" data-del-model="${esc(p.provider)}">删除</button>` : "";
+    const thinkingModels = new Set(p.thinking_models || []);
+    const modelCell = (p.models || []).map((m) => {
+      if (!thinkingModels.has(m)) return esc(m);
+      const state = p.thinking === true ? "思考开" : "思考关";
+      return esc(m) + ` <span class="muted">（${state}）</span>`;
+    }).join("<br>");
     return `<tr><td class="mono">${esc(p.provider)}${p.custom ? "（自定义）" : ""}${ov}</td>` +
-      `<td class="mono">${(p.models || []).map(esc).join("<br>")}</td>` +
+      `<td class="mono">${modelCell}</td>` +
       `<td>${esc(p.api || "")}</td><td class="mono">${esc(p.base_url || "")}</td>` +
       `<td>${esc(keyText)}</td><td>${edit}${reset}${del}</td></tr>`;
   }).join("");
@@ -713,6 +722,19 @@ function openEditModel(pid) {
   $("edit-models-tag").innerHTML = fieldTag(info, "models");
   $("edit-api-tag").innerHTML = fieldTag(info, "api");
   $("edit-key-env-tag").innerHTML = fieldTag(info, "key_env_var");
+  // Thinking switch: only providers whose models declare
+  // samplingParams.enable_thinking (dashscope qwen) show it.
+  const thinkingModels = info.thinking_models || [];
+  $("edit-thinking-row").hidden = thinkingModels.length === 0;
+  if (thinkingModels.length) {
+    $("edit-thinking").checked = info.thinking === true;
+    const def = (info.defaults || {}).thinking;
+    const defText = def === true ? "开启" : def === false ? "关闭" : "—";
+    const overridden = (info.overridden_fields || []).includes("thinking");
+    $("edit-thinking-tag").innerHTML =
+      `<span class="muted">默认：${defText}（${thinkingModels.map(esc).join("、")}）</span>` +
+      (overridden ? ` <span class="badge b-waiting">已覆盖</span>` : "");
+  }
   $("edit-model-note").textContent = info.custom
     ? "自定义模型：保存后直接改它自己的配置；key 只存内存，服务重启后要重填。"
     : "内置模型：保存后只写覆盖记录到 ~/.cache/review4/custom_models.json，不改 models.json；key 只存内存，服务重启后要重填。点“恢复默认”可清掉覆盖回到 models.json 原值。";
@@ -728,16 +750,22 @@ async function submitEditModel() {
   $("btn-edit-save").disabled = true;
   try {
     if (!editingProvider) throw new Error("请先点某一行的“编辑”");
+    const body = {
+      base_url: $("edit-base-url").value.trim(),
+      models: $("edit-models").value.split(",").map((s) => s.trim()).filter(Boolean),
+      api: $("edit-api").value,
+      key: $("edit-key").value,
+      key_env_var: $("edit-key-env").value.trim(),
+    };
+    // Only send the switch when the provider supports it; omitting
+    // it leaves the override unchanged.
+    if (!$("edit-thinking-row").hidden) {
+      body.thinking = $("edit-thinking").checked;
+    }
     await api("/api/models/" + encodeURIComponent(editingProvider), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        base_url: $("edit-base-url").value.trim(),
-        models: $("edit-models").value.split(",").map((s) => s.trim()).filter(Boolean),
-        api: $("edit-api").value,
-        key: $("edit-key").value,
-        key_env_var: $("edit-key-env").value.trim(),
-      }),
+      body: JSON.stringify(body),
     });
     $("edit-status").textContent = "已保存";
     $("edit-model-form").hidden = true;
