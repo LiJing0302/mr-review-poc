@@ -395,6 +395,7 @@ class BenchRunner:
                 "gt_count": entry["gt_count"],
                 "status": status,
                 "review_s": meta.get("review_s"),
+                "model_requests": meta.get("model_requests"),
                 "risk": meta.get("risk_verdicts"),
                 "verdicts": meta.get("verdicts"),
                 "judged": {

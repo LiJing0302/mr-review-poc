@@ -51,7 +51,9 @@ class RunnerTimeoutError(RuntimeError):
 @dataclass
 class RunnerBudget:
     # Starting values; calibrate by shadow counting before hardening (v3 §7).
-    max_model_requests: int = 40      # v2 Agent 1 request threshold
+    # max_model_requests is None: the reviewer budget is time-only
+    # (2026-11-16), so there is no request-count check here either.
+    max_model_requests: int | None = None
     max_tokens_in: int = 200_000
     max_tokens_out: int = 50_000
     max_duration_seconds: int = 1800  # 30 min, v2 global limit
@@ -437,8 +439,8 @@ class Runner:
                            ("tokens_out", self.budget.max_tokens_out),
                            ("spot_checks_used", self.budget.max_spot_checks)):
             value = stats.get(key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool) \
-                    and value > limit:
+            if limit is not None and isinstance(value, (int, float)) \
+                    and not isinstance(value, bool) and value > limit:
                 exceeded.append(f"{key} {value} > {limit}")
         return exceeded
 

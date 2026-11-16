@@ -958,7 +958,7 @@ async function loadBench() {
       const cls = BENCH_STATUS_CLASS[status] || "b-pending";
       const time = status === "running"
         ? `${esc(row.stage || "")} · 已用 ${esc(fmtSeconds(row.elapsed_s))}`
-        : esc(fmtSeconds(row.review_s));
+        : esc(fmtSeconds(row.review_s)) + (row.model_requests != null ? ` · ${esc(row.model_requests)}次请求` : "");
       const risk = row.risk != null
         ? `<strong style="color:#991b1b">${esc(row.risk)} 风险</strong> · ${esc(row.verdicts ?? "—")} 条结论`
         : "—";

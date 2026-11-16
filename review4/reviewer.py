@@ -10,9 +10,13 @@ Hard constraints (enforced here, not in the prompt):
   - at most max_spot_checks spot checks per MR (default 10);
   - every spot check must anchor to an unknown-list item id (U-xxx) or a
     diff hunk (hunk:<file>:<n>);
-  - at most max_requests model calls (default 20) and an overall time
-    budget; when the budget runs out, unjudged hunks become undetermined
-    (missing="reviewer budget").
+  - the only budget is time (max_seconds, default 600): there is no
+    request-count cap (max_requests=None by default; an explicit cap
+    still works for tests and callers that pass one). Exploration
+    stops final_reserve_seconds (default 60) before the deadline so
+    the final, tool-free submission call always gets a chance; only
+    when the whole time budget is gone do unjudged hunks become
+    undetermined (missing="reviewer budget").
   - before every model call the input is estimated (chars/3) and
     refused when estimate + output reserve exceeds the model's
     context window, so a request that is certain to overflow never
@@ -39,9 +43,12 @@ VERDICTS = ("risk", "not_risk", "undetermined")
 SCOPES = ("introduced", "triggered", "expanded", "preexisting_unaffected", "out_of_scope")
 
 DEFAULT_MAX_SPOT_CHECKS = 10
-DEFAULT_MAX_REQUESTS = 20
 DEFAULT_TIMEOUT = 120
 DEFAULT_MAX_SECONDS = 600
+# Seconds kept back from the time budget for the final, tool-free
+# submission call: exploration stops at max_seconds - reserve, so a
+# model that keeps paging still gets one chance to hand in verdicts.
+FINAL_RESERVE_SECONDS = 60
 MAX_TOOL_RESULT_CHARS = 12000
 
 # suoxie (2026-11-13 probe) validates this schema in strict shape: EVERY
@@ -277,17 +284,21 @@ class Reviewer:
 
     def __init__(self, model_adapter, spot_check=None, get_page=None,
                  max_spot_checks=DEFAULT_MAX_SPOT_CHECKS,
-                 max_requests=DEFAULT_MAX_REQUESTS,
+                 max_requests=None,
                  timeout=DEFAULT_TIMEOUT,
                  max_seconds=DEFAULT_MAX_SECONDS,
+                 final_reserve_seconds=FINAL_RESERVE_SECONDS,
                  structured_output=True):
         self.model_adapter = model_adapter
         self.spot_check = spot_check
         self.get_page = get_page
         self.max_spot_checks = max_spot_checks
+        # None means no request-count cap: only the time budget limits
+        # the run. An explicit int still caps (kept for tests/callers).
         self.max_requests = max_requests
         self.timeout = timeout
         self.max_seconds = max_seconds
+        self.final_reserve_seconds = final_reserve_seconds
         self.structured_output = structured_output
         self.spot_check_log: list[dict] = []
         self.model_request_log: list[dict] = []
@@ -381,7 +392,8 @@ class Reviewer:
         state = {"requests_used": 0, "max_requests": self.max_requests}
         context_window, _reserve = _adapter_context(self.model_adapter)
         reuse = reuse or {}
-        per_batch_max = max(2, self.max_requests // max(1, len(batches)))
+        per_batch_max = (None if self.max_requests is None
+                         else max(2, self.max_requests // max(1, len(batches))))
         all_verdicts: list[dict] = []
         all_limitations: list[str] = []
         agg = {"model_requests": 0, "tokens_in": 0, "tokens_out": 0,
@@ -501,9 +513,10 @@ class Reviewer:
         context_window, output_reserve = _adapter_context(self.model_adapter)
         checks_before = len(self.spot_check_log)
 
-        while (requests < max_requests_per_pass
-               and state["requests_used"] < state["max_requests"]
-               and not self._time_up(started)):
+        while (self._under_cap(requests, max_requests_per_pass)
+               and self._under_cap(state["requests_used"],
+                                   state["max_requests"])
+               and not self._explore_time_up(started)):
             est, over, over_reason = self._check_input_budget(
                 messages, context_window, output_reserve)
             if over:
@@ -545,9 +558,10 @@ class Reviewer:
                                  "content": result})
 
         if verdicts_raw is None and gap_reason is None:
-            if (requests >= max_requests_per_pass
-                    or state["requests_used"] >= state["max_requests"]
-                    or self._time_up(started)):
+            if (self._time_up(started)
+                    or not self._under_cap(requests, max_requests_per_pass)
+                    or not self._under_cap(state["requests_used"],
+                                           state["max_requests"])):
                 gap_reason = "reviewer budget"
             else:
                 est, over, over_reason = self._check_input_budget(
@@ -605,6 +619,21 @@ class Reviewer:
     def _time_up(self, started) -> bool:
         return (self.max_seconds is not None
                 and time.monotonic() - started >= self.max_seconds)
+
+    @staticmethod
+    def _under_cap(requests, cap) -> bool:
+        return cap is None or requests < cap
+
+    def _explore_time_up(self, started) -> bool:
+        """Exploration deadline: max_seconds minus the reserve kept for
+        the final submission call. When this hits, the tool loop stops
+        and the run falls through to _final_structured_call instead of
+        giving up with "reviewer budget"."""
+        if self.max_seconds is None:
+            return False
+        reserve = self.final_reserve_seconds or 0
+        return (time.monotonic() - started
+                >= max(0, self.max_seconds - reserve))
 
     def _check_input_budget(self, messages, context_window, output_reserve):
         """Pre-request estimate vs context window.

@@ -825,7 +825,7 @@ def main():
         from review4.runner import real_snapshot_fn
 
         adapter = ModelAdapter.from_config(models_config, provider, model)
-        reviewer = Reviewer(adapter, max_requests=8, max_seconds=600)
+        reviewer = Reviewer(adapter, max_seconds=600)
         meta["provider"] = provider
         meta["model"] = model
         diff_text = diff_path.read_text()

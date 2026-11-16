@@ -185,12 +185,17 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(len(record["run_id"]), 16)
 
     def test_budget_exceeded_is_recorded_and_surfaced(self):
-        self.reviewer.stats["model_requests"] = 45  # default budget is 40
-        review, record = self._run()
+        # An explicit request cap still flags and surfaces; the
+        # default budget has no request-count check (2026-11-16:
+        # time-only budget), so 45 requests pass silently by default.
+        self.reviewer.stats["model_requests"] = 45
+        review, record = self._run(budget=RunnerBudget(max_model_requests=40))
         self.assertEqual(record["verification"]["budget"]["exceeded"],
                          ["model_requests 45 > 40"])
         self.assertTrue(any("budget exceeded: model_requests 45 > 40" in s
                             for s in review["limitations"]))
+        _, record = self._run()
+        self.assertEqual(record["verification"]["budget"]["exceeded"], [])
 
     def test_duration_timeout_aborts_before_reviewer(self):
         runner = Runner(self.engine, self.reviewer, self.assembler,

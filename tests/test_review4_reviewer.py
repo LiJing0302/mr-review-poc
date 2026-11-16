@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import threading
+import time
 import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -623,6 +624,67 @@ class TestReviewer(unittest.TestCase):
         self.assertTrue(all(v["missing"] == "reviewer budget" for v in out["verdicts"]))
         self.assertTrue(out["header"]["partial"])
         self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+
+    def test_no_request_cap_by_default(self):
+        # 2026-11-16: the budget is time-only. A model that pages 9
+        # times and submits on the 10th call must complete with the
+        # default Reviewer (the old bench cap of 8 would have killed
+        # it); an explicit max_requests still caps.
+        page = {"tool_calls": [{"name": "get_report_page",
+                                "arguments": {"page": 2}}]}
+        mock = model_adapter.MockAdapter([page] * 9 + [{"content": _verdicts_json()}])
+        rev = reviewer.Reviewer(mock, get_page=_fake_get_page(_report_dict()))
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertEqual(out["stats"]["model_requests"], 10)
+        self.assertEqual(out["verdicts"][0]["verdict"], "risk")
+
+        capped = model_adapter.MockAdapter([page] * 9 + [{"content": _verdicts_json()}])
+        rev = reviewer.Reviewer(capped, get_page=_fake_get_page(_report_dict()),
+                                max_requests=2)
+        out = rev.review(DIFF, _report_dict())
+        self.assertTrue(all(v["verdict"] == "undetermined" for v in out["verdicts"]))
+        self.assertTrue(all(v["missing"] == "reviewer budget" for v in out["verdicts"]))
+
+    def test_explore_deadline_forces_final_call(self):
+        # 2026-11-16: a model that never stops paging must still get
+        # its submission call: exploration stops reserve-seconds
+        # before the time budget, and the final structured call runs.
+        class _PagingForeverAdapter:
+            def __init__(self):
+                self.calls = []
+
+            @property
+            def supports_structured_output(self):
+                return True
+
+            def call(self, messages, tools=None, response_format=None,
+                     timeout=120):
+                self.calls.append({"tools": tools,
+                                   "response_format": response_format})
+                time.sleep(0.01)
+                if tools is None:
+                    return _verdicts_json(), [], {"prompt_tokens": 10,
+                                                  "completion_tokens": 5,
+                                                  "total_tokens": 15}
+                return None, [{"id": "mock-1", "name": "get_report_page",
+                               "arguments": {"page": 2},
+                               "arguments_raw": json.dumps({"page": 2})}], \
+                    {"prompt_tokens": 10, "completion_tokens": 5,
+                     "total_tokens": 15}
+
+        adapter = _PagingForeverAdapter()
+        rev = reviewer.Reviewer(adapter, get_page=_fake_get_page(_report_dict()),
+                                max_seconds=0.8, final_reserve_seconds=0.2)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertEqual(out["verdicts"][0]["verdict"], "risk")
+        self.assertEqual(out["verdicts"][1]["verdict"], "not_risk")
+        self.assertFalse(out["header"]["partial"])
+        # The model paged past the old bench cap of 8 requests and
+        # still handed in verdicts via the final call.
+        self.assertGreater(out["stats"]["model_requests"], 8)
+        self.assertIsNone(adapter.calls[-1]["tools"])
 
     def test_final_json_parse_and_repair(self):
         mock = model_adapter.MockAdapter([

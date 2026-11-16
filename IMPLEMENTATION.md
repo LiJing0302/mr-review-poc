@@ -355,6 +355,25 @@ todo，本节不做分批。
     置带到子进程；`test_review4_model_adapter.py` 2 个——解析默认关、请求体
     带 `enable_thinking:false`）。全量 479 个通过（基线 468 + 新增 11）。
 
+- **评审员预算改超时控制（2026-11-16）**：起因是 qwen3.8-flash 跑 cal-1
+  关思考后 98 秒跑完但还是 0 分——29 条 verdict 全是 undetermined
+  （not_executed），"model returned no verdict list"：8 次请求全用来翻报
+  告，到预算耗尽也没交卷。改动：`Reviewer(max_requests=None)` 默认不设
+  请求次数上限，唯一预算是时间 `max_seconds`（默认 600 秒）；探索在
+  `max_seconds - final_reserve_seconds`（默认 60 秒）处停下，剩下时间
+  专门跑最后一次无工具的结构化交卷调用，时间彻底用完才判“预算耗尽”。
+  传显式 `max_requests` 仍按老路走（测试用）。bench 驱动
+  （`run_one_pr.py`）去掉 `max_requests=8`，只留 `max_seconds=600`；
+  `RunnerBudget.max_model_requests` 默认改 None（事后超限检查也不再按
+  次数算）。控制台 bench 表每行评审耗时后加“· N次请求”（`bench.py`
+  的 `list_prs` 从 meta.json 取 `model_requests`）；运行详情页本来就
+  显示“模型调用 N 次”，不用改。
+  - **测试**：新增 2 个（`test_review4_reviewer.py`：默认不设上限——翻 9
+    页第 10 次交卷能完成、显式 `max_requests=2` 仍耗尽；探索到 deadline
+    强制走最后一次交卷调用）；`test_review4_trigger.py` 的预算超限测试
+    改传显式 `RunnerBudget(max_model_requests=40)`，并断言默认预算下
+    45 次请求不再报超限。
+
   - **Benchmark 管理（2026-11-14，cal.com 评估进 dashboard）**：
     新模块 `review4/bench.py`（`BenchRunner`）+ serve 端点 + dashboard
     “Benchmark（cal.com 评估）”区，只做 cal.com #1–16（Ghost 13 个不
