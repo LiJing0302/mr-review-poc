@@ -988,3 +988,13 @@ unreachable → build_setting/dependency/script/build_config_changed
 - **测试**：新增 `tests/test_review4_hunk_evidence.py`（8 个：范围命中、删除符号旧范围、caller 经符号映射、无映射回落全局、只有 file 进第一个 hunk、不丢不重、无上限 26 条全挂 hunk 下、slice_evidence）；`tests/test_review4_reviewer.py` 改用 evidence 构造、工具只剩 spot_check、旧工具调了回 "unknown tool" 错误；`tests/test_review4_gate.py` 与 `tests/test_review4_integration.py` 同步更新（工具列表、报告键、模型调用次数 3→2）。
 - **验证**：全量套件 491 个全过（基线 482 + 9 新）；cal-3 factonly 报告（541 条）真实数据校验：attached 535、global 6、无丢失无重复、首条消息约 7.9 万 token。
 - **方案**：`~/workspace/research_notes/per-hunk-evidence-20261117.md`（含上限去留一节）；评审员 Prompt 摘录已同步（`~/workspace/review4-reviewer-prompt.md`）。
+
+## 13. AI review 可视化（2026-11-17，未推）
+
+- **目标**：实时看到 AI 评审了哪些 hunk、读到哪个报告，最终结果保存下来、跑完可回看。
+- **诚实设计**：按 hunk 取证据之后，所有证据都在第一条消息里，所以“哪些报告条目被读到”不按翻页理解，分三层展示：① 静态展示——证据映射（每个 hunk 附带哪些报告条目），引擎跑完就能看；② 真正实时的信号——只有模型请求次数随时间的变化 + 定点核对（spot_check）正在查哪个 hunk/未知项；③ 跑完才有的——每个 hunk 的 verdict 及引用的 R-xxx（模型最后一次交卷才一次性给出，跑完前没有逐条 verdict，不假装有）。界面上用固定文案说清这三层。
+- **新模块 `review4/review_progress.py`**：`ReviewProgress`（运行目录下写 `review_progress.json`，原子写、永不抛错；只记 id/计数/短标签，不存 prompt、diff 文本、定点核对输出，防密钥外泄）、`hunk_states()`（每 hunk 一行：待审 / 已探查 / 已判定 + 证据 + verdict + 探查锚点）、`RecordingAdapter`（包 adapter 的 `call()`，每次请求记一条，含耗时/工具名/token 数，失败也记再重抛）、`recording_spot_check`。
+- **接线（`review4/runner.py`）**：`_run_inner` 开头建 `ReviewProgress`；引擎跑完后 `set_evidence(build_hunk_evidence(...))`；spot_check 接线包一层记录；评审员阶段前后包 adapter（finally 里还原，没有 `model_adapter` 的 fake reviewer 自动跳过）；审批拒绝 / 组装完成 / 异常分别 `set_final(rejected / completed / failed)`。进展记录是 best-effort：失败绝不打断评审。
+- **服务与界面**：`review4/serve.py` 新端点 `GET /api/runs/<id>/progress`（已知 run 恒 200，无文件时 `available=false`；未知 run 404；非法 id 400），返回进展文档 + `hunk_states` 合并后的 hunk 行；`review4/dashboard_ui/index.html` 详情页在 hunk 列表与「AI 评审结论」之间加「评审进展（实时）」卡片，每 3 秒轮询刷新（状态行 + hunk 表 + 全局证据折叠区 + 最近 30 条事件流），沿用浅色扁平样式，证据展开状态跨轮询保留。
+- **测试**：新增 `tests/test_review4_review_progress.py`（16 个：进展记录与渲染 helper 单测、hunk 三态推导、两个包装器、runner 端到端真实流水线 + MockAdapter、serve 端点、UI 烟雾检查）。全量套件 507 全过（491 + 16）。
+- **已知局限**：轮询是全量拉取（cal-3 量级约 100KB 级，本地可接受；超大 MR 可达 MB 级，后续可做增量拉取）；引擎阶段仍无模块级进度。设计文档：`~/workspace/research_notes/review-visualization-20261117.md`（研究笔记，不在仓库内）。

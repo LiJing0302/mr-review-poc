@@ -76,6 +76,11 @@
   .kv dd { margin: 0; }
   .error { color: #991b1b; background: #fee2e2; border-radius: 8px; padding: 8px 12px; }
   .notice { color: #92400e; background: #fef3c7; border-radius: 8px; padding: 8px 12px; }
+  .chip { display: inline-block; border: 1px solid #d1d5db; border-radius: 6px;
+          padding: 0 6px; font-size: 12px; margin: 1px 3px 1px 0;
+          font-family: ui-monospace, "SF Mono", Menlo, monospace; background: #f9fafb; }
+  .ev-list { font-size: 13px; margin: 6px 0 0; padding-left: 18px; }
+  .ev-list li { margin: 2px 0; }
 </style>
 </head>
 <body>
@@ -405,11 +410,13 @@ async function loadDetail() {
         </dl>
       </div>
       <div class="card"><h2>hunk 块（${(d.hunks || []).length} 个，为后续分批留位置）</h2>${hunkListHTML(d)}</div>
+      <div class="card"><h2>评审进展（实时）</h2><div id="progress-section"><p class="muted">加载中…</p></div></div>
       <div class="card"><h2>AI 评审结论</h2><div id="review-section"><p class="muted">加载中…</p></div></div>
       <div class="card"><h2>runner.log（最近 200 行）</h2><div id="run-log"><p class="muted">加载中…</p></div></div>`;
     $("detail-body").innerHTML = body;
     await loadGatePanel(d);
     loadRunLog();
+    loadProgressSection();
     loadReviewSection();
   } catch (e) { showError("加载运行详情失败：" + e.message); }
 }
@@ -476,6 +483,122 @@ function renderReviewSection() {
     ${body}`;
   el.querySelectorAll("[data-filter]").forEach((btn) => {
     btn.addEventListener("click", () => { reviewFilter = btn.dataset.filter; renderReviewSection(); });
+  });
+}
+
+// ---- review progress (live) ----
+// 诚实口径：跑动中真实发生的只有模型请求次数和定点核对；证据
+// （每个 hunk 附带的报告条目）一开始就全在第一条消息里，所以
+// 静态展示；每条 hunk 的 verdict 是模型最后一次交卷才一次性
+// 给出的，跑完前没有逐条结论。界面上三者分开，不混淆。
+const HUNK_PROGRESS_LABEL = { pending: "待审", probed: "已探查", judged: "已判定" };
+const HUNK_PROGRESS_CLASS = { pending: "b-pending", probed: "b-waiting", judged: "b-done" };
+const PROGRESS_EVENT_LIMIT = 30;
+let currentProgress = null;
+let expandedProgressHunks = new Set();  // "file#hunk"，跨轮询保留的证据展开状态
+
+async function loadProgressSection() {
+  const el = $("progress-section");
+  if (!el || !currentRunId) return;
+  try {
+    currentProgress = await api("/api/runs/" + encodeURIComponent(currentRunId) + "/progress");
+    renderProgressSection();
+  } catch (e) {
+    el.innerHTML = `<p class="muted">进展加载失败：${esc(e.message)}</p>`;
+  }
+}
+
+function progressEventText(e) {
+  if (e.type === "model_request") {
+    const tools = (e.tool_calls || []).length ? "工具：" + e.tool_calls.join("、") : "无工具调用";
+    const err = e.error ? ` · 失败：${esc(e.error)}` : "";
+    return `模型第 ${e.n} 次请求 · 耗时 ${(e.duration_ms / 1000).toFixed(1)}s · ${esc(tools)} · 输入 ${e.tokens_in} / 输出 ${e.tokens_out} token${err}`;
+  }
+  if (e.type === "spot_check") {
+    const where = [e.kind, e.path, e.pattern].filter(Boolean).join(" ");
+    return `定点核对 ${esc(e.anchor || "")}（${esc(where)}）· ${e.ok ? "成功" : "失败"}${e.error ? " · " + esc(e.error) : ""}`;
+  }
+  if (e.type === "stage") {
+    return `阶段 ${esc(STAGE_LABEL[e.stage] || e.stage)}：${esc(STAGE_STATUS_LABEL[e.status] || e.status || "")}`;
+  }
+  return esc(e.type || "");
+}
+
+function progressEvidenceHTML(items, key) {
+  if (!items || !items.length) return `<span class="muted">—</span>`;
+  const chips = items.slice(0, 10).map((it) => `<span class="chip">${esc(it.id || "")}</span>`).join("");
+  const more = items.length > 10 ? ` <span class="muted">…共 ${items.length} 条</span>` : "";
+  const open = expandedProgressHunks.has(key) ? " open" : "";
+  const list = items.map((it) => {
+    const tag = [it.module, it.kind].filter(Boolean).join(" / ");
+    const sym = it.symbol ? ` <span class="mono">${esc(it.symbol)}</span>` : "";
+    return `<li><span class="mono">${esc(it.id || "")}</span>${tag ? ` <span class="muted">[${esc(tag)}]</span>` : ""}${sym} — ${esc(it.summary || "")}</li>`;
+  }).join("");
+  return `${chips}${more}<details data-phunk="${esc(key)}"${open}><summary>证据 ${items.length} 条</summary><ul class="ev-list">${list}</ul></details>`;
+}
+
+function renderProgressSection() {
+  const el = $("progress-section");
+  if (!el) return;
+  const data = currentProgress;
+  if (!data || !data.available || !data.progress) {
+    el.innerHTML = `<p class="muted">暂无进展记录（评审尚未进入 AI 评审阶段，或该运行开始于可视化上线前）。</p>`;
+    return;
+  }
+  const p = data.progress;
+  const counts = p.counts || {};
+  const statusBadge = p.status === "running" ? `<span class="badge b-running">进行中</span>`
+    : p.status === "completed" ? `<span class="badge b-done">已完成</span>`
+    : p.status === "rejected" ? `<span class="badge b-rejected">已拒绝</span>`
+    : `<span class="badge b-failed">失败</span>`;
+  const vc = p.verdict_counts || null;
+  const verdictLine = vc ? ` · 结论：${vc.risk} 有风险 / ${vc.not_risk} 无风险 / ${vc.undetermined} 未判定` : "";
+  const evidence = p.evidence || {};
+  const stats = evidence.stats || {};
+  const hunks = data.hunks || [];
+  const shown = hunks.slice(0, HUNK_LIST_LIMIT);
+  const rows = shown.map((h) => {
+    const key = `${h.file}#${h.hunk}`;
+    const badge = `<span class="badge ${HUNK_PROGRESS_CLASS[h.status] || "b-pending"}">${HUNK_PROGRESS_LABEL[h.status] || h.status}</span>`;
+    let verdictCell = `<span class="muted">—</span>`;
+    if (h.verdict) {
+      const v = h.verdict;
+      const vb = v.verdict === "risk" ? `<span class="badge b-risk">有风险</span>`
+        : v.verdict === "not_risk" ? `<span class="badge b-safe">无风险</span>`
+        : `<span class="badge b-undet">未判定</span>`;
+      const refs = (v.report_item_refs || []).map((r) => `<span class="chip">${esc(r)}</span>`).join("");
+      verdictCell = `${vb}${v.reason ? `<br>${esc(v.reason)}` : ""}${refs ? `<br>${refs}` : ""}`;
+    } else if ((h.probed_by || []).length) {
+      const last = h.probed_by[h.probed_by.length - 1];
+      verdictCell = `<span class="muted">定点核对探过 ${h.probed_by.length} 次（${esc(last.anchor || "")} · ${esc(last.kind || "")} · ${last.ok ? "成功" : "失败"}）</span>`;
+    }
+    return `<tr><td><span class="mono">${esc(h.file || "")}</span> <span class="muted">#${esc(String(h.hunk))}</span><br><span class="muted mono">${esc(h.header || "")}</span></td><td>${badge}</td><td>${progressEvidenceHTML(h.evidence, key)}</td><td>${verdictCell}</td></tr>`;
+  }).join("");
+  const globalItems = evidence.global_items || [];
+  const globalHTML = globalItems.length
+    ? `<details><summary>全局证据 ${globalItems.length} 条（不归属任何 hunk）</summary><ul class="ev-list">${globalItems.map((g) => {
+        const it = g.item || {};
+        const see = g.hunk ? ` <span class="muted">（另见 ${esc(g.hunk.file || "")}#${esc(String(g.hunk.hunk))}）</span>` : "";
+        return `<li><span class="mono">${esc(it.id || "")}</span> — ${esc(it.summary || "")}${see}</li>`;
+      }).join("")}</ul></details>`
+    : "";
+  const unknown = evidence.unknown || [];
+  const events = (p.events || []).slice(-PROGRESS_EVENT_LIMIT).reverse();
+  const eventsHTML = events.length
+    ? `<details${p.status === "running" ? " open" : ""}><summary>事件流（最近 ${events.length} 条）</summary>${events.map((e) => `<div><span class="mono muted">+${(e.t || 0).toFixed(1)}s</span> ${progressEventText(e)}</div>`).join("")}</details>`
+    : `<p class="muted">暂无事件。</p>`;
+  el.innerHTML = `<p>${statusBadge} 模型请求 ${counts.model_requests || 0} 次 · 定点核对 ${counts.spot_checks || 0} 次 · 输入 ${counts.tokens_in || 0} / 输出 ${counts.tokens_out || 0} token${verdictLine}</p>
+    <p class="muted">实时看到的只有两样：模型请求次数和定点核对。证据一开始就全在第一条消息里，所以每个 hunk 附带的条目现在就能看；每条 hunk 的结论是模型最后一次交卷才一次性给出的，跑完前没有逐条结论。</p>
+    ${stats.total_items !== undefined ? `<p class="muted">证据共 ${stats.total_items} 条（附到 hunk ${stats.attached_items || 0} 条 · 全局 ${stats.global_items || 0} 条 · 未知清单 ${unknown.length} 条）。</p>` : ""}
+    <table><tr><th>位置</th><th>状态</th><th>证据</th><th>结论 / 探查</th></tr>${rows}</table>
+    ${hunks.length > HUNK_LIST_LIMIT ? `<p class="muted">仅显示前 ${HUNK_LIST_LIMIT} 个 hunk（共 ${hunks.length} 个）。</p>` : ""}
+    ${globalHTML}
+    ${eventsHTML}`;
+  el.querySelectorAll("details[data-phunk]").forEach((d) => {
+    d.addEventListener("toggle", () => {
+      const k = d.getAttribute("data-phunk");
+      if (d.open) expandedProgressHunks.add(k); else expandedProgressHunks.delete(k);
+    });
   });
 }
 

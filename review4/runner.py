@@ -39,7 +39,10 @@ if str(_REPO_ROOT) not in sys.path:
 import runtime  # noqa: E402
 
 from . import diffparse, gate, schemas  # noqa: E402
+from .hunk_evidence import build_hunk_evidence  # noqa: E402
 from .registry import RunRegistry  # noqa: E402
+from .review_progress import (RecordingAdapter, ReviewProgress,  # noqa: E402
+                              recording_spot_check)
 from .schemas import RunRecord  # noqa: E402
 from .scratch import require_scratch_space, scratch_free_bytes, scratch_root  # noqa: E402
 
@@ -202,8 +205,7 @@ def review_with_batches(reviewer, *, diff_text, report, packet,
     Returns (review_dict, batch_summary list). Without batches_dir, batches
     still persist in memory only — a retry would redo them.
     """
-    from .batches import batch_report_view, plan_batches
-    from .report import get_report_page
+    from .batches import plan_batches
 
     batches = plan_batches(packet)
     # NOTE (2026-11-15, user decision): batching is DISABLED for now.
@@ -260,12 +262,11 @@ def review_with_batches(reviewer, *, diff_text, report, packet,
     #     runtime.write_json(batches_dir / f"{batch_result['batch_id']}.json",
     #                        batch_result)
     #
-    # def _page_resolver(batch):
-    #     view = batch_report_view(report, batch)
-    #     return lambda page, _v=view: get_report_page(_v, page, 20)
-    #
+    # (2026-11-17: review_batches no longer takes a page resolver —
+    # each batch's evidence is sliced from the full per-hunk evidence
+    # inside review_batches.)
     # result = reviewer.review_batches(
-    #     diff_text, report, batches, page_resolver=_page_resolver,
+    #     diff_text, report, batches,
     #     on_batch=_on_batch, reuse=reuse, mr_description=mr_description)
     # review = result.to_dict() if hasattr(result, "to_dict") else dict(result)
     # return review, list(getattr(reviewer, "last_batch_summary", []) or [])
@@ -534,6 +535,12 @@ class Runner:
         """The run body (split out so run() can own TMPDIR/scratch setup)."""
         snapshot_holder: dict = {}
         cleaned = {"done": False}
+        # Live review progress (review_progress.json in output_dir):
+        # static evidence once the engine finishes, then one event per
+        # model request / spot check, then final verdicts. Best-effort
+        # only — a progress failure must never break a review.
+        progress = ReviewProgress(output_dir, run_id=run_id,
+                                  model_info=self._model_info)
 
         def _cleanup_snapshot():
             if cleaned["done"]:
@@ -568,16 +575,23 @@ class Runner:
                     lambda: self._run_engine(packet, snapshot))
                 record.fact_queries = self._fact_queries(report_dict)
                 self._check_duration(started)
-                # Per-run reviewer wiring: paging over this report, and
-                # spot checks executed against this snapshot (path-checked).
-                # Only the real Reviewer uses these; fakes ignore them.
+                # Static evidence for the progress file: from here on
+                # the dashboard can show which report items attach to
+                # each hunk, before the reviewer even starts.
+                try:
+                    progress.set_evidence(build_hunk_evidence(
+                        packet, report_dict.get("items") or [],
+                        report_dict.get("unknown") or []))
+                except Exception:
+                    pass
+                # Per-run reviewer wiring: spot checks executed against
+                # this snapshot (path-checked) and recorded into the
+                # progress file. Only the real Reviewer uses these;
+                # fakes ignore them.
                 snap_dir = record.snapshot.get("snapshot_dir") or ""
                 try:
-                    from .report import get_report_page as _get_page
-
-                    self.reviewer.get_page = (
-                        lambda page, _r=report_dict: _get_page(_r, page, 20))
-                    self.reviewer.spot_check = (
+                    self.reviewer.spot_check = recording_spot_check(
+                        progress,
                         lambda req, _d=snap_dir: run_spot_check(_d, req))
                 except (AttributeError, TypeError):
                     pass
@@ -585,16 +599,38 @@ class Runner:
                         record, packet, report_dict, diff_text, mr_description):
                     # Human rejected at the gate: clean end, no model call.
                     _cleanup_snapshot()
+                    progress.set_final(None, status="rejected")
                     record.ended_at = runtime.now()
                     runtime.write_json(output_dir / "report.json", report_dict)
                     runtime.write_json(output_dir / "run.json", record.to_dict())
                     self._registry_call(
                         lambda r, rid: r.set_status(rid, "rejected"))
                     return None, record.to_dict()
-                review_dict = self._stage(
-                    record, "reviewer",
-                    lambda: self._run_reviewer(diff_text, report_dict, mr_description,
-                                               packet=packet, output_dir=output_dir))
+                # Record every model request into the progress file by
+                # wrapping the reviewer's adapter (each call() is one
+                # real request, retries included); restored afterwards
+                # so the reviewer object is left as it was.
+                progress.record_stage("reviewer", "started")
+                orig_adapter = None
+                try:
+                    adapter = getattr(self.reviewer, "model_adapter", None)
+                    if adapter is not None \
+                            and callable(getattr(adapter, "call", None)) \
+                            and not isinstance(adapter, RecordingAdapter):
+                        orig_adapter = adapter
+                        self.reviewer.model_adapter = RecordingAdapter(
+                            adapter, progress)
+                    review_dict = self._stage(
+                        record, "reviewer",
+                        lambda: self._run_reviewer(diff_text, report_dict, mr_description,
+                                                   packet=packet, output_dir=output_dir))
+                finally:
+                    if orig_adapter is not None:
+                        try:
+                            self.reviewer.model_adapter = orig_adapter
+                        except (AttributeError, TypeError):
+                            pass
+                progress.record_stage("reviewer", "finished")
                 record.batches = list(getattr(self, "_last_batches", []) or [])
                 record.model_requests = self._reviewer_model_requests(review_dict)
                 record.spot_checks = self._reviewer_spot_checks()
@@ -633,6 +669,8 @@ class Runner:
             _cleanup_snapshot()
             record.ended_at = runtime.now()
             record.verification["error"] = f"{type(exc).__name__}: {exc}"
+            progress.set_final(None, status="failed",
+                               error=f"{type(exc).__name__}: {exc}")
             self._registry_call(
                 lambda r, rid: r.set_status(
                     rid, "failed", error=f"{type(exc).__name__}: {exc}"))
@@ -642,6 +680,7 @@ class Runner:
                 pass
             raise
         record.ended_at = runtime.now()
+        progress.set_final(assembled, status="completed")
         runtime.write_json(output_dir / "report.json", report_dict)
         runtime.write_json(output_dir / "review.json", assembled)
         runtime.write_json(output_dir / "run.json", record.to_dict())

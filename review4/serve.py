@@ -21,6 +21,12 @@ JSON API:
                                         (verdict counts + full verdict list;
                                         200 with available=false when the run
                                         has no review.json yet)
+  GET  /api/runs/<id>/progress          live review progress
+                                        (review_progress.json: per-hunk
+                                        evidence, model-request / spot-check
+                                        events, final verdicts; 200 with
+                                        available=false when the run has no
+                                        progress file yet)
   GET  /api/runs/<id>/gate[?unit=...]  prompt bundle of the waiting unit
   POST /api/runs/<id>/gate/approve     {"note": "..."} -> decision.json
   POST /api/runs/<id>/gate/reject      {"note": "..."} -> decision.json
@@ -73,6 +79,7 @@ from . import bench as bench_mod  # noqa: E402
 from . import custom_models as custom_mod  # noqa: E402
 from . import gate as gate_mod  # noqa: E402
 from . import mrcreate  # noqa: E402
+from . import review_progress as progress_mod  # noqa: E402
 from .registry import RunRegistry, default_runs_root, validate_run_id  # noqa: E402
 
 import runtime  # noqa: E402  (root helper: atomic write_json)
@@ -245,6 +252,30 @@ def review_counts_for_run(registry: RunRegistry, run_id: str) -> dict | None:
     return summarize_review(doc)["counts"]
 
 
+def load_progress_doc(registry: RunRegistry, run_id: str) -> dict | None:
+    """Parsed review_progress.json for a run, or None when there is none.
+
+    Same two locations as load_review_doc (registry dir, then the
+    output_dir recorded in status.json). Unreadable or malformed files
+    are 'no progress yet' — never an error.
+    """
+    status = registry.read_status(run_id)
+    if status is None:
+        return None
+    run_dir = registry.run_dir(run_id)
+    candidates = [run_dir]
+    output_dir = status.get("output_dir")
+    if isinstance(output_dir, str) and output_dir:
+        alt = Path(output_dir).expanduser()
+        if alt != run_dir:
+            candidates.append(alt)
+    for directory in candidates:
+        doc = progress_mod.load_progress(directory)
+        if doc is not None:
+            return doc
+    return None
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -322,6 +353,9 @@ class _Handler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" \
                 and parts[3] == "review":
             return self._serve_run_review(parts[2])
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" \
+                and parts[3] == "progress":
+            return self._serve_run_progress(parts[2])
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" \
                 and parts[3] == "gate":
             unit = parse_qs(parsed.query).get("unit", [None])[0]
@@ -666,6 +700,43 @@ class _Handler(BaseHTTPRequestHandler):
                 "verdicts": []})
         return self._send_json(200, {"run_id": run_id, "available": True,
                                      **summarize_review(doc)})
+
+    def _serve_run_progress(self, run_id: str):
+        """GET /api/runs/<id>/progress: live + final review progress.
+
+        Always 200 for a known run. When the run has no
+        review_progress.json yet (still in an early stage, or started
+        before visualization landed), available=false — the UI shows
+        '暂无进展记录' instead of an error. "hunks" merges the run's
+        hunk list (status.json) with the progress doc: one row per
+        hunk with its honest status (pending / probed / judged), its
+        evidence items and its verdict (once the run finishes).
+        The per-hunk evidence lives only in "hunks" (not duplicated
+        under progress.evidence) to keep the polled payload small.
+        """
+        try:
+            validate_run_id(run_id)
+        except ValueError:
+            return self._send_json(400, {"error": f"invalid run_id {run_id!r}"})
+        status = self._registry.read_status(run_id)
+        if status is None:
+            return self._send_json(404, {"error": f"unknown run {run_id}"})
+        doc = load_progress_doc(self._registry, run_id)
+        if doc is None:
+            return self._send_json(200, {
+                "run_id": run_id, "available": False,
+                "progress": None, "hunks": []})
+        evidence = doc.get("evidence") or {}
+        payload = {k: v for k, v in doc.items() if k != "evidence"}
+        payload["evidence"] = {
+            "global_items": evidence.get("global_items") or [],
+            "unknown": evidence.get("unknown") or [],
+            "stats": evidence.get("stats") or {},
+        }
+        rows = progress_mod.hunk_states(status.get("hunks") or [], doc)
+        return self._send_json(200, {
+            "run_id": run_id, "available": True,
+            "progress": payload, "hunks": rows})
 
     def _serve_run_log(self, run_id: str, query: dict):
         try:
