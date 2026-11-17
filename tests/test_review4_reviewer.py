@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from review4 import diffparse, model_adapter, reviewer, schemas
+from review4 import diffparse, hunk_evidence, model_adapter, reviewer, schemas
 
 
 # ---------------------------------------------------------------- mock provider
@@ -437,20 +437,6 @@ def _verdicts_json(undetermined_hunk=None):
     return json.dumps({"verdicts": [v1, v2]}, ensure_ascii=False)
 
 
-def _fake_get_page(report, page_size=1):
-    calls = []
-
-    def _get(page):
-        calls.append(page)
-        items = report["items"]
-        start = (page - 1) * page_size
-        count = max(1, (len(items) + page_size - 1) // page_size)
-        return {"items": items[start:start + page_size], "page": page,
-                "page_count": count}
-    _get.calls = calls
-    return _get
-
-
 def _fake_spot_check(output="line 42: sendMessage called here", ok=True):
     calls = []
 
@@ -494,9 +480,10 @@ class TestReviewer(unittest.TestCase):
     def test_prompt_contains_definitions(self):
         mock = model_adapter.MockAdapter([])
         rev = reviewer.Reviewer(mock)
-        msgs = rev.build_prompt(DIFF, {"items": _report_dict()["items"],
-                                       "unknown": _report_dict()["unknown"],
-                                       "page": 1, "page_count": 1},
+        report = _report_dict()
+        evidence = hunk_evidence.build_hunk_evidence(
+            diffparse.parse_diff(DIFF), report["items"], report["unknown"])
+        msgs = rev.build_prompt(DIFF, evidence,
                                 "fix retry", "rule: no direct store access")
         text = "\n".join(m["content"] for m in msgs)
         for word in ("risk", "not_risk", "undetermined", "introduced", "triggered",
@@ -508,6 +495,8 @@ class TestReviewer(unittest.TestCase):
         self.assertIn("只引用报告里有的条目编号", text)
         self.assertIn("R-001", text)
         self.assertIn("U-001", text)
+        self.assertIn("证据（按 hunk）", text)
+        self.assertNotIn("get_report_page", text)
         self.assertIn("fix retry", text)
         self.assertIn("store.send(msg, { retry: true })", text)
         self.assertIn("每 MR 最多 10 次", text)
@@ -516,7 +505,7 @@ class TestReviewer(unittest.TestCase):
         mock = model_adapter.MockAdapter([
             {"content": _verdicts_json(),
              "usage": {"prompt_tokens": 100, "completion_tokens": 50}}])
-        rev = reviewer.Reviewer(mock)  # no spot_check, no get_page: no repo access
+        rev = reviewer.Reviewer(mock)  # no spot_check: no repo access
         out = rev.review(DIFF, _report_dict(), "fix retry")
         self.assertEqual(schemas.validate_review(out, _report_dict()), [])
         self.assertEqual(len(out["verdicts"]), 2)
@@ -532,21 +521,23 @@ class TestReviewer(unittest.TestCase):
         self.assertEqual(out["stats"]["tokens_out"], 50)
         self.assertEqual(out["stats"]["spot_checks_used"], 0)
 
-    def test_tool_loop_get_page(self):
-        report = _report_dict()
-        get_page = _fake_get_page(report, page_size=1)
+    def test_tools_only_spot_check(self):
+        names = [t["function"]["name"] for t in reviewer.TOOLS]
+        self.assertEqual(names, ["spot_check"])
+
+    def test_unknown_tool_rejected(self):
+        # A model that still asks for the removed get_report_page tool
+        # gets an error result, not a page — then submits verdicts.
         mock = model_adapter.MockAdapter([
             {"tool_calls": [{"name": "get_report_page", "arguments": {"page": 2}}]},
             {"content": _verdicts_json()},
         ])
-        rev = reviewer.Reviewer(mock, get_page=get_page)
-        out = rev.review(DIFF, report)
-        self.assertEqual(get_page.calls, [1, 2])  # 1 = initial prompt, 2 = tool call
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
         self.assertEqual(len(out["verdicts"]), 2)
-        # The tool result handed to the model contains the page-2 item.
         tool_msg = mock.calls[1]["messages"][-1]
         self.assertEqual(tool_msg["role"], "tool")
-        self.assertIn("R-002", tool_msg["content"])
+        self.assertIn("unknown tool", tool_msg["content"])
 
     def test_spot_check_anchor_unknown(self):
         report = _report_dict()
@@ -612,12 +603,12 @@ class TestReviewer(unittest.TestCase):
         self.assertEqual(len(out["verdicts"]), 2)
 
     def test_budget_exhaustion_marks_undetermined(self):
-        mock = model_adapter.MockAdapter([
-            {"tool_calls": [{"name": "get_report_page", "arguments": {"page": 2}}]},
-            {"tool_calls": [{"name": "get_report_page", "arguments": {"page": 2}}]},
-        ])
-        rev = reviewer.Reviewer(mock, get_page=_fake_get_page(_report_dict()),
-                                max_requests=2)
+        check = _fake_spot_check()
+        probe = {"tool_calls": [{"name": "spot_check",
+                                 "arguments": {"anchor": "U-001", "kind": "read",
+                                               "path": "src/nav.ts"}}]}
+        mock = model_adapter.MockAdapter([probe] * 2)
+        rev = reviewer.Reviewer(mock, spot_check=check, max_requests=2)
         out = rev.review(DIFF, _report_dict())
         self.assertEqual(len(out["verdicts"]), 2)
         self.assertTrue(all(v["verdict"] == "undetermined" for v in out["verdicts"]))
@@ -626,31 +617,32 @@ class TestReviewer(unittest.TestCase):
         self.assertEqual(schemas.validate_review(out, _report_dict()), [])
 
     def test_no_request_cap_by_default(self):
-        # 2026-11-16: the budget is time-only. A model that pages 9
+        # 2026-11-16: the budget is time-only. A model that calls tools 9
         # times and submits on the 10th call must complete with the
         # default Reviewer (the old bench cap of 8 would have killed
         # it); an explicit max_requests still caps.
-        page = {"tool_calls": [{"name": "get_report_page",
-                                "arguments": {"page": 2}}]}
-        mock = model_adapter.MockAdapter([page] * 9 + [{"content": _verdicts_json()}])
-        rev = reviewer.Reviewer(mock, get_page=_fake_get_page(_report_dict()))
+        probe = {"tool_calls": [{"name": "spot_check",
+                                 "arguments": {"anchor": "U-001", "kind": "read",
+                                               "path": "src/nav.ts"}}]}
+        mock = model_adapter.MockAdapter([probe] * 9 + [{"content": _verdicts_json()}])
+        rev = reviewer.Reviewer(mock, spot_check=_fake_spot_check())
         out = rev.review(DIFF, _report_dict())
         self.assertEqual(len(out["verdicts"]), 2)
         self.assertEqual(out["stats"]["model_requests"], 10)
         self.assertEqual(out["verdicts"][0]["verdict"], "risk")
 
-        capped = model_adapter.MockAdapter([page] * 9 + [{"content": _verdicts_json()}])
-        rev = reviewer.Reviewer(capped, get_page=_fake_get_page(_report_dict()),
+        capped = model_adapter.MockAdapter([probe] * 9 + [{"content": _verdicts_json()}])
+        rev = reviewer.Reviewer(capped, spot_check=_fake_spot_check(),
                                 max_requests=2)
         out = rev.review(DIFF, _report_dict())
         self.assertTrue(all(v["verdict"] == "undetermined" for v in out["verdicts"]))
         self.assertTrue(all(v["missing"] == "reviewer budget" for v in out["verdicts"]))
 
     def test_explore_deadline_forces_final_call(self):
-        # 2026-11-16: a model that never stops paging must still get
-        # its submission call: exploration stops reserve-seconds
+        # 2026-11-16: a model that never stops calling tools must still
+        # get its submission call: exploration stops reserve-seconds
         # before the time budget, and the final structured call runs.
-        class _PagingForeverAdapter:
+        class _ProbingForeverAdapter:
             def __init__(self):
                 self.calls = []
 
@@ -667,21 +659,24 @@ class TestReviewer(unittest.TestCase):
                     return _verdicts_json(), [], {"prompt_tokens": 10,
                                                   "completion_tokens": 5,
                                                   "total_tokens": 15}
-                return None, [{"id": "mock-1", "name": "get_report_page",
-                               "arguments": {"page": 2},
-                               "arguments_raw": json.dumps({"page": 2})}], \
+                return None, [{"id": "mock-1", "name": "spot_check",
+                               "arguments": {"anchor": "U-001", "kind": "read",
+                                             "path": "src/nav.ts"},
+                               "arguments_raw": json.dumps(
+                                   {"anchor": "U-001", "kind": "read",
+                                    "path": "src/nav.ts"})}], \
                     {"prompt_tokens": 10, "completion_tokens": 5,
                      "total_tokens": 15}
 
-        adapter = _PagingForeverAdapter()
-        rev = reviewer.Reviewer(adapter, get_page=_fake_get_page(_report_dict()),
-                                max_seconds=0.8, final_reserve_seconds=0.2)
+        adapter = _ProbingForeverAdapter()
+        rev = reviewer.Reviewer(adapter, max_seconds=0.8,
+                                final_reserve_seconds=0.2)
         out = rev.review(DIFF, _report_dict())
         self.assertEqual(len(out["verdicts"]), 2)
         self.assertEqual(out["verdicts"][0]["verdict"], "risk")
         self.assertEqual(out["verdicts"][1]["verdict"], "not_risk")
         self.assertFalse(out["header"]["partial"])
-        # The model paged past the old bench cap of 8 requests and
+        # The model called tools past the old bench cap of 8 requests and
         # still handed in verdicts via the final call.
         self.assertGreater(out["stats"]["model_requests"], 8)
         self.assertIsNone(adapter.calls[-1]["tools"])

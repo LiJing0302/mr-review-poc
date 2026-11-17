@@ -1,8 +1,9 @@
 """Reviewer: single model session that judges diff + report (stdlib only).
 
-The reviewer never touches the repository. Its only tools are:
-  - get_report_page: fetch a page of the (already computed) report.
-    Paging is selection, not collection.
+The reviewer never touches the repository. Evidence is attached to
+each hunk up front (see hunk_evidence): the first message carries the
+diff plus, per hunk, the report items about that hunk — the model
+does not flip report pages. Its only tool is:
   - spot_check: a bounded, anchored read/rg, executed by the injected
     callback (the runner runs it with path checks; the reviewer only asks).
 
@@ -36,7 +37,9 @@ import json
 import time
 
 from . import diffparse, schemas
-from .batches import batch_diff, batch_report_view
+from .batches import batch_diff
+from .hunk_evidence import (build_hunk_evidence, evidence_item_ids,
+                            slice_evidence)
 from .model_adapter import ModelAdapterError, estimate_tokens
 
 VERDICTS = ("risk", "not_risk", "undetermined")
@@ -47,7 +50,7 @@ DEFAULT_TIMEOUT = 120
 DEFAULT_MAX_SECONDS = 600
 # Seconds kept back from the time budget for the final, tool-free
 # submission call: exploration stops at max_seconds - reserve, so a
-# model that keeps paging still gets one chance to hand in verdicts.
+# model that keeps calling tools still gets one chance to hand in verdicts.
 FINAL_RESERVE_SECONDS = 60
 MAX_TOOL_RESULT_CHARS = 12000
 
@@ -95,14 +98,6 @@ VERDICT_JSON_SCHEMA = {
 TOOLS = [
     {"type": "function",
      "function": {
-         "name": "get_report_page",
-         "description": "取影响报告的某一页（第 page 页）。报告已按优先级排序分页；取页是选择，不是收集——页里的事实已经算好了，你只是选哪页看。",
-         "parameters": {"type": "object",
-                        "properties": {"page": {"type": "integer", "minimum": 1,
-                                               "description": "页码，从 1 开始"}},
-                        "required": ["page"], "additionalProperties": False}}},
-    {"type": "function",
-     "function": {
          "name": "spot_check",
          "description": "定点核对：读文件或 rg 搜索。必须锚定一个未知清单条目 id（如 U-001）或一个 hunk（如 hunk:src/chat.ts:1）。每 MR 最多 N 次（见系统提示）。不许调图、不许调搜索做收集。",
          "parameters": {"type": "object",
@@ -126,7 +121,7 @@ TOOLS = [
 _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合并请求（MR）的本次变更，只做判断，不做收集。
 
 # 你的任务
-输入是本次变更的 diff、一份程序算好的影响报告（事实清单）、MR 描述、仓库规则。逐 hunk、逐项判断：本次变更是否引入、触发或扩大了真实的逻辑与技术风险。只输出判断，不做调查。
+输入是本次变更的 diff、一份程序算好的影响报告（事实清单，已按 hunk 附在 diff 后面）、MR 描述、仓库规则。逐 hunk、逐项判断：本次变更是否引入、触发或扩大了真实的逻辑与技术风险。只输出判断，不做调查。
 
 # AI 只做三类事
 1. 意图：这段逻辑是不是作者想要的行为（静态只能给出事实，判不判是缺陷要看意图）。
@@ -148,7 +143,7 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 规则：verdict=risk 时 scope 只能是 introduced/triggered/expanded；out_of_scope 或 preexisting_unaffected 不能是 risk。
 
 # 证据规则（硬性）
-- 每条判断必须引用报告条目编号（R-xxx）和 diff hunk（文件 + hunk 编号）。
+- 每条判断必须引用报告条目编号（R-xxx）和 diff hunk（文件 + hunk 编号）。证据已按 hunk 附在 # 证据（按 hunk）里，直接引用；没有翻页工具，不要找页码。
 - 只引用报告里有的条目编号；不许引用报告里没有的东西；不许凭空编造文件、行号、调用关系。
 - 报告条目 confidence=heuristic 的是启发式事实，引用它判 risk 要谨慎；判不了就写 undetermined + missing。
 - 未知清单（U-xxx）里的是程序算不出来的东西：不要假装它不存在；判断每个未知重不重要，重要的写进 verdict 的 reason 或 missing。
@@ -162,9 +157,8 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 - id 从 V-001 开始顺序编号。
 
 # 工具
-你只有两个工具：
-1. get_report_page(page)：取报告的某一页。报告是分页的，当前在第 X 页、共 Y 页。取页是选择，不是收集——页里的事实已经算好了，你只是选哪页看。
-2. spot_check：定点核对（读文件 / rg 搜索）。硬约束：每 MR 最多 {max_spot_checks} 次；每次必须锚定一个未知清单条目 id（U-xxx）或一个 hunk（hunk:<文件>:<编号>）；不许调图、不许调搜索做收集；核对结果要写进对应 verdict 的 missing（如果是 undetermined）或 reason。
+你只有一个工具：
+1. spot_check：定点核对（读文件 / rg 搜索）。硬约束：每 MR 最多 {max_spot_checks} 次；每次必须锚定一个未知清单条目 id（U-xxx）或一个 hunk（hunk:<文件>:<编号>）；不许调图、不许调搜索做收集；核对结果要写进对应 verdict 的 missing（如果是 undetermined）或 reason。
 没有锚点的核对会被拒绝；超预算的核对会被拒绝。不要反复核对同一个点。
 """
 
@@ -184,7 +178,29 @@ def _render_items(items) -> str:
             f"{':' + str(it['line']) if it.get('line') is not None else ''}"
             f"{' ' + it['symbol'] if it.get('symbol') else ''} — {it.get('summary')}"
             f" (source: {it.get('source')})")
-    return "\n".join(lines) if lines else "（本页无条目）"
+    return "\n".join(lines) if lines else "（无条目）"
+
+
+def _render_evidence(evidence) -> str:
+    """Per-hunk evidence section plus the global section.
+
+    evidence: {"hunks": [{"file", "hunk", "header", "items", "overflow"}],
+    "global_items": [{"item", "hunk"}]} as built by hunk_evidence.
+    """
+    ev = evidence or {}
+    parts = ["# 证据（按 hunk）"]
+    hunks = ev.get("hunks") or []
+    if not hunks:
+        parts.append("（无相关证据）")
+    for h in hunks:
+        parts.append(f"## {h.get('file')}#{h.get('hunk')} {h.get('header') or ''}")
+        parts.append(_render_items(h.get("items")))
+    global_items = ev.get("global_items") or []
+    if global_items:
+        parts.append("# 全局证据")
+        for entry in global_items:
+            parts.append(_render_items([entry.get("item") or {}]))
+    return "\n".join(parts)
 
 
 def _render_unknown(unknown) -> str:
@@ -278,12 +294,9 @@ class Reviewer:
       request: {"anchor", "kind" ("read"|"rg"), "path"?, "pattern"?,
                 "start_line"?, "end_line"?}. Implemented by the runner
       (path checks + bounded output); None means no spot checks.
-    get_page: callback(page: int) -> {"items": [...], "page": int, "page_count": int}.
-      Implemented by the runner (bound to report.get_report_page); None
-      means the whole report is the only page.
     """
 
-    def __init__(self, model_adapter, spot_check=None, get_page=None,
+    def __init__(self, model_adapter, spot_check=None,
                  max_spot_checks=DEFAULT_MAX_SPOT_CHECKS,
                  max_requests=None,
                  timeout=DEFAULT_TIMEOUT,
@@ -292,7 +305,6 @@ class Reviewer:
                  structured_output=True):
         self.model_adapter = model_adapter
         self.spot_check = spot_check
-        self.get_page = get_page
         self.max_spot_checks = max_spot_checks
         # None means no request-count cap: only the time budget limits
         # the run. An explicit int still caps (kept for tests/callers).
@@ -311,11 +323,13 @@ class Reviewer:
 
     # -- prompt ---------------------------------------------------------
 
-    def build_prompt(self, diff, report_page, mr_description="", rules_text="",
+    def build_prompt(self, diff, evidence, mr_description="", rules_text="",
                      extra_context=""):
         """Build OpenAI-style messages: [system, user].
 
-        report_page: {"items": [...], "unknown": [...], "page": int, "page_count": int}.
+        evidence: {"hunks": [...], "global_items": [...], "unknown": [...]}
+        as built by hunk_evidence.build_hunk_evidence (or
+        slice_evidence for a batch).
         extra_context: extra instructions for this pass (e.g. which
         hunks of the original diff this batch covers, with their
         original numbers — a batch slice alone does not show them).
@@ -324,17 +338,14 @@ class Reviewer:
         # example whose braces must not be treated as placeholders.
         system = _SYSTEM_PROMPT.replace("{max_spot_checks}",
                                         str(self.max_spot_checks))
-        page = report_page.get("page", 1)
-        page_count = report_page.get("page_count", 1)
         user = (
             "# MR 描述\n" + (mr_description or "（无）") + "\n\n"
             "# 仓库规则（判断上下文，不是工具）\n" + (rules_text or "（无）") + "\n\n"
             + (f"# 本批范围\n{extra_context}\n\n" if extra_context else "")
             + "# Diff（本次变更）\n```diff\n" + diff + "\n```\n\n"
-            f"# 影响报告（第 {page} 页，共 {page_count} 页）\n"
-            + _render_items(report_page.get("items")) + "\n\n"
+            + _render_evidence(evidence) + "\n\n"
             "# 未知清单（程序算不出来的东西）\n"
-            + _render_unknown(report_page.get("unknown")) + "\n"
+            + _render_unknown((evidence or {}).get("unknown")) + "\n"
         )
         return [{"role": "system", "content": system},
                 {"role": "user", "content": user}]
@@ -355,29 +366,30 @@ class Reviewer:
         self.model_request_log = []
         state = {"requests_used": 0, "max_requests": self.max_requests}
         context_window, _reserve = _adapter_context(self.model_adapter)
+        evidence = build_hunk_evidence(packet, report.get("items") or [],
+                                       report.get("unknown") or [])
         verdicts, limitations, stats, _gap = self._review_pass(
-            diff, report, hunks, mr_description, rules_text,
+            diff, evidence, hunks, mr_description, rules_text,
             self.max_requests, state, started)
         stats["context_window"] = context_window
         return self._build_review(snapshot_sha, packet.sha256, report_sha,
                                   verdicts, limitations, stats, hunks,
                                   header, report)
 
-    def review_batches(self, diff_text, report, batches, page_resolver=None,
+    def review_batches(self, diff_text, report, batches,
                        on_batch=None, reuse=None, mr_description="",
                        rules_text=""):
         """Run one review as a sequence of batches.
 
         Each batch gets its own model pass over its own diff slice and
-        report view; every batch is validated and persisted (via
-        on_batch) before the next starts, so a later failure never
-        loses earlier progress. Completed batches in `reuse`
-        ({batch_id: batch_result}) are taken as-is, with no model
-        call. page_resolver(batch) returns the get_report_page
-        callback for that batch (without it, paging stays global).
-        Returns the merged Review dict (verdicts renumbered in batch
-        order, coverage over all hunks). The merged stats sum the
-        per-batch stats.
+        its own evidence slice (the full evidence, built once from the
+        whole report, sliced to the batch's hunks); every batch is
+        validated and persisted (via on_batch) before the next starts,
+        so a later failure never loses earlier progress. Completed
+        batches in `reuse` ({batch_id: batch_result}) are taken as-is,
+        with no model call. Returns the merged Review dict (verdicts
+        renumbered in batch order, coverage over all hunks). The
+        merged stats sum the per-batch stats.
         """
         started = time.monotonic()
         packet = diffparse.parse_diff(diff_text)
@@ -392,6 +404,8 @@ class Reviewer:
         self.last_batch_summary = []
         state = {"requests_used": 0, "max_requests": self.max_requests}
         context_window, _reserve = _adapter_context(self.model_adapter)
+        evidence_full = build_hunk_evidence(packet, report.get("items") or [],
+                                            report.get("unknown") or [])
         reuse = reuse or {}
         per_batch_max = (None if self.max_requests is None
                          else max(2, self.max_requests // max(1, len(batches))))
@@ -399,59 +413,53 @@ class Reviewer:
         all_limitations: list[str] = []
         agg = {"model_requests": 0, "tokens_in": 0, "tokens_out": 0,
                "tokens_in_estimated": 0}
-        saved_get_page = self.get_page
-        try:
-            for batch in batches:
-                bid = batch["id"]
-                reused = reuse.get(bid)
-                if isinstance(reused, dict) and reused.get("status") == "completed":
-                    verdicts = [dict(v) for v in reused.get("verdicts", [])]
-                    stats = dict(reused.get("stats", {}))
-                    batch_result = {
-                        "batch_id": bid, "status": "completed",
-                        "failure_reason": None, "verdicts": verdicts,
-                        "limitations": [f"batch {bid} reused from previous run"],
-                        "stats": stats, "reused": True}
-                else:
-                    view = batch_report_view(report, batch)
-                    if page_resolver is not None:
-                        self.get_page = page_resolver(batch)
-                    bdiff = batch_diff(diff_text, packet, batch)
-                    # A batch slice alone does not show a hunk's
-                    # original index within its file, so tell the model
-                    # explicitly which hunks (by original number) it
-                    # must judge, and to use those numbers in hunk_ref.
-                    note = ("本批只审以下 hunk（hunk 编号为原 diff 中的编号）：\n"
-                            + "\n".join(
-                                f"- {r['file']}#{r['hunk']} {r['header']}"
-                                for r in batch["hunk_refs"])
-                            + "\n只对这些 hunk 出 verdict；hunk_ref.hunk "
-                              "用上面给的编号，不要按本批内的顺序重编。")
-                    verdicts, limitations, stats, gap = self._review_pass(
-                        bdiff, view, batch["hunk_refs"], mr_description,
-                        rules_text, per_batch_max, state, started,
-                        extra_context=note)
-                    batch_result = {
-                        "batch_id": bid,
-                        "status": _batch_status(verdicts, batch["hunk_refs"]),
-                        "failure_reason": gap, "verdicts": verdicts,
-                        "limitations": limitations, "stats": stats,
-                        "reused": False}
-                    if on_batch is not None:
-                        on_batch(batch_result)
-                all_verdicts.extend(batch_result["verdicts"])
-                all_limitations.extend(batch_result["limitations"])
-                for key in agg:
-                    agg[key] += int(batch_result["stats"].get(key) or 0)
-                self.last_batch_summary.append({
-                    "batch_id": bid, "status": batch_result["status"],
-                    "hunks": len(batch["hunk_refs"]),
-                    "verdicts": len(batch_result["verdicts"]),
-                    "tokens_in": int(batch_result["stats"].get("tokens_in") or 0),
-                    "tokens_out": int(batch_result["stats"].get("tokens_out") or 0),
-                    "reused": bool(batch_result.get("reused"))})
-        finally:
-            self.get_page = saved_get_page
+        for batch in batches:
+            bid = batch["id"]
+            reused = reuse.get(bid)
+            if isinstance(reused, dict) and reused.get("status") == "completed":
+                verdicts = [dict(v) for v in reused.get("verdicts", [])]
+                stats = dict(reused.get("stats", {}))
+                batch_result = {
+                    "batch_id": bid, "status": "completed",
+                    "failure_reason": None, "verdicts": verdicts,
+                    "limitations": [f"batch {bid} reused from previous run"],
+                    "stats": stats, "reused": True}
+            else:
+                evidence = slice_evidence(evidence_full, batch["hunk_refs"])
+                bdiff = batch_diff(diff_text, packet, batch)
+                # A batch slice alone does not show a hunk's
+                # original index within its file, so tell the model
+                # explicitly which hunks (by original number) it
+                # must judge, and to use those numbers in hunk_ref.
+                note = ("本批只审以下 hunk（hunk 编号为原 diff 中的编号）：\n"
+                        + "\n".join(
+                            f"- {r['file']}#{r['hunk']} {r['header']}"
+                            for r in batch["hunk_refs"])
+                        + "\n只对这些 hunk 出 verdict；hunk_ref.hunk "
+                          "用上面给的编号，不要按本批内的顺序重编。")
+                verdicts, limitations, stats, gap = self._review_pass(
+                    bdiff, evidence, batch["hunk_refs"], mr_description,
+                    rules_text, per_batch_max, state, started,
+                    extra_context=note)
+                batch_result = {
+                    "batch_id": bid,
+                    "status": _batch_status(verdicts, batch["hunk_refs"]),
+                    "failure_reason": gap, "verdicts": verdicts,
+                    "limitations": limitations, "stats": stats,
+                    "reused": False}
+                if on_batch is not None:
+                    on_batch(batch_result)
+            all_verdicts.extend(batch_result["verdicts"])
+            all_limitations.extend(batch_result["limitations"])
+            for key in agg:
+                agg[key] += int(batch_result["stats"].get(key) or 0)
+            self.last_batch_summary.append({
+                "batch_id": bid, "status": batch_result["status"],
+                "hunks": len(batch["hunk_refs"]),
+                "verdicts": len(batch_result["verdicts"]),
+                "tokens_in": int(batch_result["stats"].get("tokens_in") or 0),
+                "tokens_out": int(batch_result["stats"].get("tokens_out") or 0),
+                "reused": bool(batch_result.get("reused"))})
         for i, v in enumerate(all_verdicts):
             v["id"] = f"V-{i + 1:03d}"
         stats = dict(agg, duration_ms=int((time.monotonic() - started) * 1000),
@@ -489,7 +497,7 @@ class Reviewer:
         self.stats = dict(review_d["stats"])
         return review_d
 
-    def _review_pass(self, diff_text, report_view, hunks, mr_description,
+    def _review_pass(self, diff_text, evidence, hunks, mr_description,
                      rules_text, max_requests_per_pass, state, started,
                      extra_context=""):
         """One model pass over a diff slice (whole MR or one batch).
@@ -498,11 +506,11 @@ class Reviewer:
         of one MR (the MR-level request budget). Returns (verdicts,
         limitations, stats, gap_reason). stats carry per-pass counts;
         spot_checks_used is per-pass (spot-check log length delta).
-        report_view is the report the model sees (whole report, or a
-        batch view); hunks are the hunks this pass must judge.
+        evidence is the per-hunk evidence for this pass (whole MR, or
+        a batch slice); hunks are the hunks this pass must judge.
         """
-        page, limitations = self._initial_page(report_view)
-        messages = self.build_prompt(diff_text, page, mr_description, rules_text,
+        limitations: list[str] = []
+        messages = self.build_prompt(diff_text, evidence, mr_description, rules_text,
                                      extra_context=extra_context)
         tokens_in = tokens_out = 0
         tokens_in_estimated = 0
@@ -554,7 +562,7 @@ class Reviewer:
                 unparsed_text = content or ""
                 break
             for tc in tool_calls:
-                result = self._execute_tool(tc, report_view, hunks)
+                result = self._execute_tool(tc, evidence, hunks)
                 messages.append({"role": "tool", "tool_call_id": tc.get("id") or "",
                                  "content": result})
 
@@ -598,7 +606,8 @@ class Reviewer:
                         f"{label} did not parse as verdict JSON "
                         f"(first 4000 chars): {raw[:4000]}")
 
-        verdicts, dropped = self._normalize_verdicts(verdicts_raw, report_view, hunks)
+        verdicts, dropped = self._normalize_verdicts(
+            verdicts_raw, evidence_item_ids(evidence), hunks)
         for note in dropped:
             limitations.append(note)
         verdicts, gap_notes = self._fill_gaps(verdicts, hunks, gap_reason)
@@ -654,24 +663,6 @@ class Reviewer:
 
     def _supports_structured(self) -> bool:
         return bool(getattr(self.model_adapter, "supports_structured_output", True))
-
-    def _initial_page(self, report):
-        """Page 1 (via get_page) plus the full unknown list; falls back to
-        the whole report when there is no paging callback."""
-        unknown = list(report.get("unknown") or [])
-        limitations: list[str] = []
-        if self.get_page is None:
-            return {"items": list(report.get("items") or []), "unknown": unknown,
-                    "page": 1, "page_count": 1}, limitations
-        try:
-            page = self.get_page(1)
-        except Exception as e:  # noqa: BLE001 - paging failure must not crash review
-            limitations.append(f"get_report_page failed, fell back to full report: {e}")
-            return {"items": list(report.get("items") or []), "unknown": unknown,
-                    "page": 1, "page_count": 1}, limitations
-        page = dict(page)
-        page.setdefault("unknown", unknown)
-        return page, limitations
 
     def _call_model(self, messages, tools=None, response_format=None):
         """One logical model call (one retry on ModelAdapterError).
@@ -781,42 +772,22 @@ class Reviewer:
 
     # -- tool execution ---------------------------------------------------
 
-    def _execute_tool(self, tc, report, hunks):
+    def _execute_tool(self, tc, evidence, hunks):
         name = tc.get("name") or ""
         args = tc.get("arguments") or {}
         if not isinstance(args, dict):
             return json.dumps({"ok": False, "error": "tool arguments must be an object"},
                               ensure_ascii=False)
-        if name == "get_report_page":
-            return self._tool_get_page(args)
         if name == "spot_check":
-            return self._tool_spot_check(args, report, hunks)
+            return self._tool_spot_check(args, evidence, hunks)
         return json.dumps({"ok": False, "error": f"unknown tool {name!r}"},
                           ensure_ascii=False)
 
-    def _tool_get_page(self, args):
-        page = args.get("page")
-        if not isinstance(page, int) or isinstance(page, bool) or page < 1:
-            return json.dumps({"ok": False, "error": "page must be a positive integer"},
-                              ensure_ascii=False)
-        if self.get_page is None:
-            return json.dumps({"ok": False,
-                               "error": "report paging is not available; the full report is already in the prompt"},
-                              ensure_ascii=False)
-        try:
-            result = self.get_page(page)
-        except Exception as e:  # noqa: BLE001 - tool errors are results, not crashes
-            return json.dumps({"ok": False, "error": f"get_report_page failed: {e}"},
-                              ensure_ascii=False)
-        items = result.get("items") or []
-        out = (f"# 影响报告（第 {result.get('page', page)} 页，共 "
-               f"{result.get('page_count', '?')} 页）\n" + _render_items(items))
-        return out[:MAX_TOOL_RESULT_CHARS]
-
-    def _tool_spot_check(self, args, report, hunks):
+    def _tool_spot_check(self, args, evidence, hunks):
         anchor = args.get("anchor")
         kind = args.get("kind")
-        anchor_err = self._validate_anchor(anchor, report, hunks)
+        unknown_ids = {u.get("id") for u in ((evidence or {}).get("unknown") or [])}
+        anchor_err = self._validate_anchor(anchor, unknown_ids, hunks)
         if anchor_err:
             return json.dumps({"ok": False, "error": anchor_err}, ensure_ascii=False)
         if kind not in ("read", "rg"):
@@ -854,12 +825,11 @@ class Reviewer:
         return out[:MAX_TOOL_RESULT_CHARS]
 
     @staticmethod
-    def _validate_anchor(anchor, report, hunks):
+    def _validate_anchor(anchor, unknown_ids, hunks):
         """Return an error string, or None when the anchor is valid."""
         if not isinstance(anchor, str) or not anchor:
             return "anchor is required: an unknown item id (U-xxx) or hunk:<file>:<n>"
-        unknown_ids = {u.get("id") for u in (report.get("unknown") or [])}
-        if anchor in unknown_ids:
+        if anchor in (unknown_ids or set()):
             return None
         if anchor.startswith("hunk:"):
             rest = anchor[len("hunk:"):]
@@ -900,13 +870,17 @@ class Reviewer:
                     return parsed
         return None
 
-    def _normalize_verdicts(self, raw, report, hunks):
-        """Validate model verdicts; drop invalid ones. Returns (verdicts, dropped_notes)."""
+    def _normalize_verdicts(self, raw, visible_ids, hunks):
+        """Validate model verdicts; drop invalid ones. Returns (verdicts, dropped_notes).
+
+        visible_ids: report item ids the model could see in this pass
+        (the evidence slice) — a citation to anything else is dropped.
+        """
         verdicts: list[dict] = []
         dropped: list[str] = []
         if not isinstance(raw, list):
             return verdicts, ["model returned no verdict list"]
-        report_ids = {x.get("id") for x in (report.get("items") or [])}
+        report_ids = set(visible_ids or [])
         hunk_map = {(h["file"], h["hunk"]): h for h in hunks}
         for i, item in enumerate(raw):
             if not isinstance(item, dict):

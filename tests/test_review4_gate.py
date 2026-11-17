@@ -77,7 +77,7 @@ class TestGateBundle(unittest.TestCase):
         self.assertIn("R-001", bundle["messages"][1]["content"])
         names = [p["name"] for p in bundle["parts"]]
         for expected in ("instructions", "mr_description", "diff",
-                         "report_page_1", "unknown"):
+                         "evidence", "unknown"):
             self.assertIn(expected, names)
         diff_part = next(p for p in bundle["parts"] if p["name"] == "diff")
         self.assertEqual(diff_part["chars"], len(SAMPLE))
@@ -85,10 +85,11 @@ class TestGateBundle(unittest.TestCase):
                          sum(len(m["content"]) for m in bundle["messages"]))
         self.assertEqual(len(bundle["hunks"]), 2)
         self.assertEqual(bundle["hunks"][0]["file"], "src/chat.ts")
-        self.assertEqual(bundle["report"]["items_on_page"], 1)
+        self.assertEqual(bundle["report"]["total_items"], 1)
+        self.assertEqual(bundle["report"]["attached_items"], 1)
         self.assertEqual(bundle["secret_redactions"], 0)
         tools = [t["function"]["name"] for t in bundle["tools"]]
-        self.assertEqual(tools, ["get_report_page", "spot_check"])
+        self.assertEqual(tools, ["spot_check"])
 
     def test_bundle_fallback_without_build_prompt(self):
         reviewer = SimpleNamespace()  # no build_prompt, no adapter

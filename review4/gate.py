@@ -38,11 +38,11 @@ if str(_REPO_ROOT) not in sys.path:
 import runtime  # noqa: E402
 
 from . import diffparse  # noqa: E402
-from .report import estimate_tokens, get_report_page  # noqa: E402
+from .hunk_evidence import build_hunk_evidence  # noqa: E402
+from .report import estimate_tokens  # noqa: E402
 from .registry import validate_run_id, validate_unit_id  # noqa: E402
 
 GATE_POLL_INTERVAL = 2.0
-GATE_PAGE_SIZE = 20  # same page size the runner wires into the reviewer
 REDACTED = "[REDACTED]"
 
 # Section markers of Reviewer.build_prompt's user message, in order.
@@ -52,7 +52,8 @@ _PART_MARKERS = (
     ("mr_description", "# MR 描述\n"),
     ("rules", "# 仓库规则（判断上下文，不是工具）\n"),
     ("diff", "# Diff（本次变更）\n```diff\n"),
-    ("report_page_1", "# 影响报告（第 "),
+    ("evidence", "# 证据（按 hunk）\n"),
+    ("global_evidence", "# 全局证据\n"),
     ("unknown", "# 未知清单（程序算不出来的东西）\n"),
 )
 
@@ -106,39 +107,22 @@ def scrub_bundle(bundle: dict, secrets: list[str]) -> tuple[dict, int]:
     return json.loads(text), redactions
 
 
-def _initial_page(reviewer, report: dict) -> dict:
-    """The report page 1 the reviewer will see (same source the runner
-    wires into reviewer.get_page: 20 items per page, unknown in full)."""
-    get_page = getattr(reviewer, "get_page", None)
-    if callable(get_page):
-        try:
-            page = dict(get_page(1))
-            page.setdefault("unknown", list(report.get("unknown") or []))
-            return page
-        except Exception:  # noqa: BLE001 - fall back to a direct page
-            pass
-    page = get_report_page(report, 1, GATE_PAGE_SIZE)
-    page.setdefault("unknown", list(report.get("unknown") or []))
-    return page
-
-
-def _fallback_messages(diff_text, page, mr_description):
+def _fallback_messages(diff_text, evidence, mr_description):
     """User message for reviewers without build_prompt (test fakes).
 
     Same sections as the real prompt, rendered from the same parts.
     """
     try:
-        from .reviewer import _render_items as _ri, _render_unknown as _ru
-        items_text, unknown_text = _ri(page.get("items")), _ru(page.get("unknown"))
+        from .reviewer import _render_evidence as _re, _render_unknown as _ru
+        evidence_text, unknown_text = _re(evidence), _ru(evidence.get("unknown"))
     except Exception:  # noqa: BLE001 - rendering is best-effort here
-        items_text = json.dumps(page.get("items") or [], ensure_ascii=False)
-        unknown_text = json.dumps(page.get("unknown") or [], ensure_ascii=False)
+        evidence_text = json.dumps(evidence.get("hunks") or [], ensure_ascii=False)
+        unknown_text = json.dumps(evidence.get("unknown") or [], ensure_ascii=False)
     user = (
         "# MR 描述\n" + (mr_description or "（无）") + "\n\n"
         "# 仓库规则（判断上下文，不是工具）\n（无）\n\n"
         "# Diff（本次变更）\n```diff\n" + diff_text + "\n```\n\n"
-        f"# 影响报告（第 {page.get('page', 1)} 页，共 {page.get('page_count', 1)} 页）\n"
-        + items_text + "\n\n"
+        + evidence_text + "\n\n"
         "# 未知清单（程序算不出来的东西）\n" + unknown_text + "\n"
     )
     return [{"role": "system",
@@ -205,13 +189,14 @@ def build_prompt_bundle(*, reviewer, diff_text: str, report: dict,
     fallback rendering of the same parts. ``parts`` measures each
     section; ``hunks`` lists the unit's hunks with sizes.
     """
-    page = _initial_page(reviewer, report)
+    evidence = build_hunk_evidence(packet, report.get("items") or [],
+                                   report.get("unknown") or [])
     build_prompt = getattr(reviewer, "build_prompt", None)
     if callable(build_prompt):
-        messages = build_prompt(diff_text, page, mr_description or "", "")
+        messages = build_prompt(diff_text, evidence, mr_description or "", "")
         prompt_source = "reviewer"
     else:
-        messages = _fallback_messages(diff_text, page, mr_description)
+        messages = _fallback_messages(diff_text, evidence, mr_description)
         prompt_source = "fallback"
     try:
         from .reviewer import TOOLS as _TOOLS
@@ -237,11 +222,10 @@ def build_prompt_bundle(*, reviewer, diff_text: str, report: dict,
         "tools": tools,
         "parts": parts,
         "hunks": hunks,
-        "report": {"page": page.get("page", 1),
-                   "page_count": page.get("page_count", 1),
-                   "total_items": page.get("total_items", len(page.get("items") or [])),
-                   "items_on_page": len(page.get("items") or []),
-                   "unknown_items": len(page.get("unknown") or [])},
+        "report": {"total_items": evidence["stats"]["total_items"],
+                   "attached_items": evidence["stats"]["attached_items"],
+                   "global_items": evidence["stats"]["global_items"],
+                   "unknown_items": len(evidence.get("unknown") or [])},
         "totals": {"chars": total_chars,
                    "tokens_est": sum(p["tokens_est"] for p in parts)},
         "secret_redactions": 0,

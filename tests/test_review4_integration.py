@@ -100,9 +100,6 @@ class TestEndToEndMockModel(unittest.TestCase):
             } for i, h in enumerate(hunks)]
             script = [
                 {"content": None,
-                 "tool_calls": [{"name": "get_report_page",
-                                 "arguments": {"page": 1}}]},
-                {"content": None,
                  "tool_calls": [{"name": "spot_check",
                                  "arguments": {
                                      "anchor": f"hunk:{first['file']}:{first['hunk']}",
@@ -135,8 +132,8 @@ class TestEndToEndMockModel(unittest.TestCase):
             self.assertEqual(report["stats"]["rules"]["status"], "done")
             modules = {e["module"] for e in record["fact_queries"]}
             self.assertIn("rules", modules)
-            # Reviewer wiring worked: paging + a spot check against the snapshot.
-            self.assertEqual(len(record["model_requests"]), 3)
+            # Reviewer wiring worked: a spot check against the snapshot.
+            self.assertEqual(len(record["model_requests"]), 2)
             self.assertEqual(len(record["spot_checks"]), 1)
             self.assertTrue(record["spot_checks"][0]["ok"])
             self.assertIn(first["file"], record["spot_checks"][0]["path"])

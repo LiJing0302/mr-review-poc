@@ -65,9 +65,9 @@ tests/
 
 ## 3. 关键决策（与 v3/现有实现不同的地方）
 
-1. **评审员不经过 Pi。**运行器直接调模型 API 做 tool loop。理由：评审员只要 2 个工具（`get_report_page`、定点核对的读文件/rg），且预算执行与核对代执行必须由运行器控制；经 Pi 要多一层扩展与 MCP 接线，且 Pi 的工具面不受运行器硬约束。模型接入（网关、凭据、models.json）不变。
-2. **评审员的工具面只有 2 个。**`get_report_page`（取报告分页，选择，不是收集）与定点核对（读文件/rg，≤10 次，必须锚定未知清单条目或 undetermined 判断，不许调图、不许调搜索）。其余一切由事实引擎算好。
-3. **报告 token 预算起始值 30k，估计方法 chars/3（保守），可校准。**超预算分页，取页计入评审员预算。
+1. **评审员不经过 Pi。**运行器直接调模型 API 做 tool loop。理由：评审员只要 1 个工具（定点核对的读文件/rg），且预算执行与核对代执行必须由运行器控制；经 Pi 要多一层扩展与 MCP 接线，且 Pi 的工具面不受运行器硬约束。模型接入（网关、凭据、models.json）不变。
+2. **评审员的工具面只有 1 个。**定点核对（读文件/rg，≤10 次，必须锚定未知清单条目或 hunk，不许调图、不许调搜索）。证据事先按 hunk 附好，不再分页取页（2026-11-17，见 §12）。其余一切由事实引擎算好。
+3. **报告 token 预算起始值 30k，估计方法 chars/3（保守），可校准。**超预算只记账打 over_budget、不截断；2026-11-17 起报告不再分页。
 4. **Phase 1 只做 5 个模块**（AST 清单、tsc、影响图、测试映射、未知清单扫描）；其余模块以“skipped（Phase 3）”状态占位，报告如实列出，不假装已算。
 5. **图查询走 CodeGraph CLI，不走 MCP。**`query/callers/callees/impact/affected --json`。MCP 是给模型用的接口，事实引擎是程序。
 6. **规则引擎用 ast-grep。**规则是结构模式 + 简单断言，三级作用域，全局 → 团队 → 仓库，仓库覆盖团队，团队覆盖全局。
@@ -118,10 +118,10 @@ tests/
   worktree，返回 Snapshot 对象，Runner 转 manifest 记 run.json，跑完调
   `remove_snapshot` 清理（worktree 注册不残留）。引擎收到的是 Snapshot
   对象，旧 fake 仍收到 dict。
-- **评审员按次接线**：Runner 在评审员阶段前按本次 report/snapshot 设置
-  `reviewer.get_page`（`report.get_report_page`，每页 20 条）和
+- **评审员按次接线**：Runner 在评审员阶段前按本次 snapshot 设置
   `reviewer.spot_check`（`run_spot_check`：路径禁出快照，read/rg 输出各
-  截断 4000 字符，rg 最多 50 行；rg 不可用时回落 grep）。
+  截断 4000 字符，rg 最多 50 行；rg 不可用时回落 grep）。取页接线已删
+  除（2026-11-17，证据按 hunk 预附，见 §12）。
 - **Assembler 传 hunk 台账**：Runner 把 `packet.hunk_refs()` 传给
   `assembler.assemble(report, review, hunk_refs)`（不支持该参数的旧 fake
   仍按两参调用），完整性检查真正跑起来；`Assembler` 对象包装见
@@ -732,8 +732,8 @@ todo，本节不做分批。
         批次文件写 `output_dir/batches/<id>.json`（原子写），重
         跑时 completed 的批次复用、只重跑失败/partial 的批次。
         `run.json` 含 `record.batches` 摘要。
-        `reviewer.get_page` 按批重绑（`page_resolver`）；无
-        resolver 时分页仍走全局报告。
+        `reviewer.review_batches` 内证据从全量证据按批切片
+        （`slice_evidence`）；不再有 page_resolver。
       - **组装器**：`assemble` 在 hunk_refs 已给且 coverage
         存在时，按保留下来的 verdicts 重建 coverage——被丢弃的
         verdict 不再让它的 hunk 冒充 judged。
@@ -975,3 +975,16 @@ unreachable → build_setting/dependency/script/build_config_changed
 - 改动：`review4/runner.py` 的 `review_with_batches` 里多批路径**注释掉**（未删除），`if True:` 恒走经典单遍评审；摘要改为覆盖全 MR 的 hunk（原先只算 `batches[0]`）。`review4/batches.py` 与 `reviewer.review_batches` 保留，待以后恢复。
 - 测试：`tests/test_review4_batches.py` 的 `test_persists_and_resumes` 改写为 `test_batching_disabled_single_pass`（21 hunk 单遍 1 次调用、判完 21 个、不写 batch 文件、摘要 hunks=21）。
 - 验证：全量套件 468 个全过（346.65 秒，与停用前同数）。
+
+## 12. 按 hunk 取证据（2026-11-17，未推）
+
+- **起因**：报告按优先级分页、每页 20 条，模型只能凭页码翻页找证据。GPT 只看头几页就交卷，千问一页页翻到底、cal-3 上 55 次请求后顶窗口。证据与 diff 是分开的两份东西，模型要自己拼。
+- **改动**：证据跟 hunk 走，程序拼第一条消息时把每条报告条目挂到所属 hunk，diff 后面直接附 `# 证据（按 hunk）`。评审员的工具只剩 spot_check，`get_report_page` 整个删掉（`review4/report.py` 的 `get_report_page` 函数保留，仅其直测在用）。
+- **新模块 `review4/hunk_evidence.py`**：`build_hunk_evidence(packet, items, unknown)` 返回 {hunks（只含至少 1 条的 hunk，diff 顺序）、global_items（归属不上的条目，hunk=None）、unknown（原样透传）、stats}；`slice_evidence(evidence, hunk_refs)` 供分批路径按批切片；`evidence_item_ids(evidence)` 返回可见 ID 集，供评审员校验引用（防跨批幻觉引用）。
+- **归属规则**：① caller/callee 条目按符号→hunk 映射（由 symbol_modified/added/deleted 条目的 file+line 定位，第一个 hunk 赢）；② 其余有 file+line 的条目落进行号范围（新旧任一命中）内的 hunk；③ 只有 file 的条目归该文件的第一个 hunk；④ 其余进全局区。条目不丢不重：attached + global == total。
+- **不设每 hunk 上限**（2026-11-17 用户拍板）：第一版是每 hunk 最多 20 条、超了进全局区；cal-3 实测 541 条里只有 6 条归属不上，但上限把 209 条（39%）挤进了全局区，且上限省不了 token（挤出去的条目照样在消息里）。去掉上限后证据全挂 hunk 下，全局区只剩 6 条；首条消息 diff + 证据约 7.9 万 token（估算），12.8 万窗口装得下。超大 MR 的首条消息大小靠模块拆分解决（另案）。
+- **评审员改动（`review4/reviewer.py`）**：`TOOLS` 只剩 spot_check；系统提示任务段加「已按 hunk 附在 diff 后面」、证据规则加「直接引用；没有翻页工具，不要找页码」；`build_prompt(diff, evidence, ...)` 新签名，渲染 diff + `_render_evidence` + 未知清单；`_review_pass` 改收 evidence；`review_batches` 每批用 `slice_evidence` 切片；`_validate_anchor` 与 `_normalize_verdicts` 改用可见 ID 集校验。
+- **关卡与运行器**：`review4/gate.py` 的 `build_prompt_bundle` 改用 `build_hunk_evidence` + 新 `build_prompt`，parts 里的 `report_page_1` 换成 `evidence` + `global_evidence`，bundle["report"] 改为 {total_items, attached_items, global_items, unknown_items}；`review4/runner.py` 删每 run 的 get_page 接线（只留 spot_check）。
+- **测试**：新增 `tests/test_review4_hunk_evidence.py`（8 个：范围命中、删除符号旧范围、caller 经符号映射、无映射回落全局、只有 file 进第一个 hunk、不丢不重、无上限 26 条全挂 hunk 下、slice_evidence）；`tests/test_review4_reviewer.py` 改用 evidence 构造、工具只剩 spot_check、旧工具调了回 "unknown tool" 错误；`tests/test_review4_gate.py` 与 `tests/test_review4_integration.py` 同步更新（工具列表、报告键、模型调用次数 3→2）。
+- **验证**：全量套件 491 个全过（基线 482 + 9 新）；cal-3 factonly 报告（541 条）真实数据校验：attached 535、global 6、无丢失无重复、首条消息约 7.9 万 token。
+- **方案**：`~/workspace/research_notes/per-hunk-evidence-20261117.md`（含上限去留一节）；评审员 Prompt 摘录已同步（`~/workspace/review4-reviewer-prompt.md`）。
