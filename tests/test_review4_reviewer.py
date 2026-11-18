@@ -939,5 +939,121 @@ class TestReviewBatches(unittest.TestCase):
         self.assertTrue(any(s["reused"] for s in rev.last_batch_summary))
 
 
+class TestMultiVerdict(unittest.TestCase):
+    """One hunk may carry several verdicts (one per issue)."""
+
+    def _v(self, vid, hunk, refs, verdict, issue, reason, scope="introduced"):
+        header = ("@@ -1,3 +1,4 @@ " if hunk == 1
+                  else "@@ -10,2 +11,3 @@ export function sendMessage(msg: string) {")
+        return {"id": vid,
+                "hunk_ref": {"file": "src/chat.ts", "hunk": hunk, "header": header},
+                "report_item_refs": list(refs), "verdict": verdict,
+                "scope": scope, "reason": reason, "issue": issue,
+                "missing": None}
+
+    def _multi_json(self, verdicts):
+        return json.dumps({"verdicts": verdicts}, ensure_ascii=False)
+
+    def test_prompt_says_per_issue(self):
+        mock = model_adapter.MockAdapter([])
+        rev = reviewer.Reviewer(mock)
+        report = _report_dict()
+        evidence = hunk_evidence.build_hunk_evidence(
+            diffparse.parse_diff(DIFF), report["items"], report["unknown"])
+        msgs = rev.build_prompt(DIFF, evidence)
+        text = "\n".join(m["content"] for m in msgs)
+        self.assertIn("按问题出判决", text)
+        self.assertIn("同一 hunk 的多条 verdict issue 必须不同", text)
+        self.assertIn("一句话问题名", text)
+        self.assertNotIn("恰好一条 verdict", text)
+        self.assertIn("按问题出判决；没有问题的 hunk 一条 not_risk；同一问题只报一次",
+                      reviewer._FINAL_INSTRUCTION)
+
+    def test_two_risks_same_hunk_kept(self):
+        mock = model_adapter.MockAdapter([
+            {"content": self._multi_json([
+                self._v("V-001", 1, ["R-001"], "risk", "token 不匹配",
+                        "token 与注册的不一致"),
+                self._v("V-002", 1, ["R-002"], "risk", "每次调用新建容器",
+                        "每次调用都新建容器"),
+                self._v("V-003", 2, ["R-002"], "not_risk", "无问题",
+                        "clearHistory addition is safe"),
+            ])}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+        hunk1 = [v for v in out["verdicts"] if v["hunk_ref"]["hunk"] == 1]
+        self.assertEqual(len(hunk1), 2)
+        self.assertEqual([v["issue"] for v in hunk1],
+                         ["token 不匹配", "每次调用新建容器"])
+        self.assertEqual([c["status"] for c in out["coverage"]],
+                         ["judged", "judged"])
+
+    def test_risk_plus_not_risk_same_hunk_drops_not_risk(self):
+        mock = model_adapter.MockAdapter([
+            {"content": self._multi_json([
+                self._v("V-001", 1, ["R-001"], "risk", "token 不匹配",
+                        "token 与注册的不一致"),
+                self._v("V-002", 1, ["R-002"], "not_risk", "无问题",
+                        "looks safe"),
+                self._v("V-003", 2, ["R-002"], "not_risk", "无问题",
+                        "clearHistory addition is safe"),
+            ])}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertTrue(all(v["hunk_ref"]["hunk"] != 1 or v["verdict"] == "risk"
+                            for v in out["verdicts"]))
+        self.assertTrue(any("already has a risk verdict" in lim
+                            for lim in out["limitations"]))
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+
+    def test_duplicate_not_risk_same_hunk_dropped(self):
+        mock = model_adapter.MockAdapter([
+            {"content": self._multi_json([
+                self._v("V-001", 1, ["R-001"], "not_risk", "无问题 A", "safe A"),
+                self._v("V-002", 1, ["R-002"], "not_risk", "无问题 B", "safe B"),
+                self._v("V-003", 2, ["R-002"], "not_risk", "无问题",
+                        "clearHistory addition is safe"),
+            ])}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertTrue(any("duplicate not_risk" in lim
+                            for lim in out["limitations"]))
+
+    def test_issue_derived_from_reason(self):
+        v = self._v("V-001", 1, ["R-001"], "risk", "", "token 不匹配。还有别的")
+        del v["issue"]
+        mock = model_adapter.MockAdapter([
+            {"content": self._multi_json([
+                v,
+                self._v("V-002", 2, ["R-002"], "not_risk", "无问题",
+                        "clearHistory addition is safe"),
+            ])}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(out["verdicts"][0]["issue"], "token 不匹配")
+        self.assertFalse(any("has no issue label" in lim
+                             for lim in out["limitations"]))
+
+    def test_derive_issue(self):
+        self.assertEqual(reviewer._derive_issue("token 不匹配。还有别的"),
+                         "token 不匹配")
+        self.assertEqual(reviewer._derive_issue("plain reason"), "plain reason")
+        self.assertEqual(reviewer._derive_issue(""), "")
+        self.assertEqual(reviewer._derive_issue(None), "")
+
+    def test_batch_status_aggregates(self):
+        hunks = [{"file": "a.ts", "hunk": 1}]
+        verdicts = [
+            {"hunk_ref": {"file": "a.ts", "hunk": 1}, "verdict": "risk"},
+            {"hunk_ref": {"file": "a.ts", "hunk": 1}, "verdict": "undetermined",
+             "undetermined_kind": "failed"},
+        ]
+        self.assertEqual(reviewer._batch_status(verdicts, hunks), "completed")
+        self.assertEqual(reviewer._batch_status(verdicts[1:], hunks), "failed")
+
+
 if __name__ == "__main__":
     unittest.main()

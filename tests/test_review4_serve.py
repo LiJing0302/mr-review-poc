@@ -14,7 +14,7 @@ from review4.model_adapter import MockAdapter
 from review4.registry import RunRegistry
 from review4.reviewer import Reviewer
 from review4.schemas import ModuleStat, ReportItem
-from review4.serve import create_server
+from review4.serve import create_server, summarize_review
 
 SAMPLE = """diff --git a/src/chat.ts b/src/chat.ts
 index 1111111..2222222 100644
@@ -162,6 +162,30 @@ class TestServe(unittest.TestCase):
         self.assertEqual(status, 400)
         status, _ = self._request("GET", "/api/nope")
         self.assertEqual(status, 404)
+
+
+class TestSummarizeReview(unittest.TestCase):
+    def test_verdict_items_carry_issue(self):
+        doc = {"verdicts": [
+            {"id": "V-001",
+             "hunk_ref": {"file": "src/chat.ts", "hunk": 1,
+                          "header": "@@ -1,3 +1,4 @@"},
+             "verdict": "risk", "scope": "introduced",
+             "reason": "token mismatch", "issue": "token 不匹配",
+             "missing": None, "report_item_refs": ["R-001"]},
+            {"id": "V-002",
+             "hunk_ref": {"file": "src/chat.ts", "hunk": 1,
+                          "header": "@@ -1,3 +1,4 @@"},
+             "verdict": "risk", "scope": "introduced",
+             "reason": "container recreated", "missing": None,
+             "report_item_refs": ["R-002"]},
+        ]}
+        out = summarize_review(doc)
+        self.assertEqual(out["counts"], {"risk": 2, "not_risk": 0,
+                                         "undetermined": 0, "total": 2})
+        self.assertEqual(out["verdicts"][0]["issue"], "token 不匹配")
+        # Legacy verdicts without an issue still summarize (empty label).
+        self.assertEqual(out["verdicts"][1]["issue"], "")
 
 
 if __name__ == "__main__":

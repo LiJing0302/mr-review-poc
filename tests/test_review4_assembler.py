@@ -38,11 +38,11 @@ def _report_dict(partial=False):
 
 
 def _verdict(vid, hunk, refs, verdict="risk", scope="introduced",
-             reason="reason", missing=None, header="@@ -1,3 +1,4 @@ "):
+             reason="reason", missing=None, header="@@ -1,3 +1,4 @@ ", issue=""):
     return {"id": vid,
             "hunk_ref": {"file": "src/chat.ts", "hunk": hunk, "header": header},
             "report_item_refs": list(refs), "verdict": verdict, "scope": scope,
-            "reason": reason, "missing": missing}
+            "reason": reason, "missing": missing, "issue": issue}
 
 
 def _review_dict(verdicts=None):
@@ -154,6 +154,35 @@ class TestAssembler(unittest.TestCase):
         self.assertEqual(len(out["verdicts"]), 2)
         self.assertTrue(out["verdicts"][0]["missing"])
         self.assertIn("fill_missing", [a["action"] for a in actions])
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+
+    def test_same_hunk_different_issue_kept(self):
+        # Two different issues on one hunk, even citing the same ref,
+        # are two verdicts — not a duplicate.
+        verdicts = [_verdict("V-001", 1, ["R-001"], issue="token 不匹配"),
+                    _verdict("V-002", 1, ["R-001"], issue="每次调用新建容器",
+                             reason="container recreated per call"),
+                    _verdict("V-003", 2, ["R-002"], verdict="not_risk",
+                             issue="无问题",
+                             header="@@ -10,2 +11,3 @@ export function sendMessage(msg: string) {")]
+        out, actions = assembler.assemble(_report_dict(), _review_dict(verdicts),
+                                          _hunk_refs())
+        self.assertEqual(len(out["verdicts"]), 3)
+        self.assertEqual([a["action"] for a in actions], [])
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+
+    def test_same_hunk_same_issue_same_refs_deduped(self):
+        verdicts = [_verdict("V-001", 1, ["R-001"], issue="token 不匹配"),
+                    _verdict("V-002", 1, ["R-001"], issue="token 不匹配",
+                             reason="token mismatch again"),
+                    _verdict("V-003", 2, ["R-002"], verdict="not_risk",
+                             issue="无问题",
+                             header="@@ -10,2 +11,3 @@ export function sendMessage(msg: string) {")]
+        out, actions = assembler.assemble(_report_dict(), _review_dict(verdicts),
+                                          _hunk_refs())
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertIn("dedupe", [a["action"] for a in actions])
+        self.assertEqual([v["id"] for v in out["verdicts"]], ["V-001", "V-002"])
         self.assertEqual(schemas.validate_review(out, _report_dict()), [])
 
     def test_empty_reason_dropped(self):

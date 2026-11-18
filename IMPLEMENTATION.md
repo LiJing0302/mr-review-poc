@@ -998,3 +998,17 @@ unreachable → build_setting/dependency/script/build_config_changed
 - **服务与界面**：`review4/serve.py` 新端点 `GET /api/runs/<id>/progress`（已知 run 恒 200，无文件时 `available=false`；未知 run 404；非法 id 400），返回进展文档 + `hunk_states` 合并后的 hunk 行；`review4/dashboard_ui/index.html` 详情页在 hunk 列表与「AI 评审结论」之间加「评审进展（实时）」卡片，每 3 秒轮询刷新（状态行 + hunk 表 + 全局证据折叠区 + 最近 30 条事件流），沿用浅色扁平样式，证据展开状态跨轮询保留。
 - **测试**：新增 `tests/test_review4_review_progress.py`（16 个：进展记录与渲染 helper 单测、hunk 三态推导、两个包装器、runner 端到端真实流水线 + MockAdapter、serve 端点、UI 烟雾检查）。全量套件 507 全过（491 + 16）。
 - **已知局限**：轮询是全量拉取（cal-3 量级约 100KB 级，本地可接受；超大 MR 可达 MB 级，后续可做增量拉取）；引擎阶段仍无模块级进度。设计文档：`~/workspace/research_notes/review-visualization-20261117.md`（研究笔记，不在仓库内）。
+
+## 14. 一个 hunk 允许多条 verdict（2026-11-17，未推）
+
+- **起因**：24 个逻辑漏检里 4 个是「报了相邻问题」：一个 hunk 里两个独立问题，模型只能报一个（cal-13 GT#1/GT#3、cal-15 GT#3、cal-16 GT#3）。流水线强制一 hunk 一条，模型再厉害也报不出第二个。
+- **核心改动：判决单位从 hunk 改成问题**：一个 hunk 有几个互不相关的独立问题就出几条，每条讲一个问题；没有问题的 hunk 仍出一条 not_risk；同一问题只在一处报；跨多个 hunk 的同一个问题仍是一条，用已有的 `additional_hunk_refs` 列其他 hunk。新不变量：每 hunk 至少一条；同 hunk 有 risk 就不能再有 not_risk；同 hunk 的 not_risk 至多一条；undetermined 可以和 risk 共存。
+- **新字段 `issue`**：verdict 加一句话问题名（如「token 不匹配」）。模型侧必填（`VERDICT_JSON_SCHEMA` 里进 properties 也进 required，suoxie 严格模式要求二者齐全）；数据层可选（`Verdict.issue` 默认 `""`，老 review.json 照读）；`_normalize_verdicts` 缺失时从 reason 首句补，补不出记 limitation。
+- **评审员（`review4/reviewer.py`）**：系统提示输出格式段「每个 diff hunk 恰好一条 verdict」改成 §4 原文（按问题出判决 + issue 要求），`_FINAL_INSTRUCTION` 同步改；`_normalize_verdicts` 补 issue、去同 hunk 多余的 not_risk（记 limitation）、重编号；`_batch_status` 的 `by_hunk` 字典改聚合（任一条判了即 judged）。`_fill_gaps` 不用改（已按集合判覆盖）。
+- **数据层（`review4/schemas.py`）**：`Verdict` 加 `issue: str = ""`；`build_coverage` 改聚合（任一条判了即 judged；全是 undetermined-failed 才 failed；否则 not_executed）；`validate_review` 同 hunk risk+not_risk 并存判错、`issue` 须为字符串。
+- **组装（`review4/assembler.py`）**：去重键从 `(hunk, sorted refs)` 改成 `(hunk, 归一化 issue, sorted refs)`，同 hunk 不同问题不再被当重复摘掉。
+- **判重（`review4/eval.py`）**：新增 `normalize_issue`（小写、去标点、截断 80 字符）；`_verdicts_duplicate` 改成：两条都有 issue 标签时以标签为准（相同即重复，不同即不同问题，理由相似作后备）；标签缺失时（老数据）沿用旧信号（理由相似或共享引用）。**与方案 §3 的出入**：方案原文是「共享引用不再单独算重复」，但实测 cal-2/cal-3 真实重复的理由相似度只有 0.15–0.63（阈值 0.75），光靠理由抓不到，旧规则一删到底会把真实重复拆散、抬高 FP；同时旧规则按引用一刀切又会合并同 hunk 的不同问题。最终以 issue 标签为区分依据，引用信号只在无标签时保留。
+- **进展与界面**：`review4/review_progress.py` 的 `hunk_states()` 每行 `verdict`（单个）改成 `verdicts`（列表，`verdict` 保留首条作兼容），`set_final` 也同步抄 `issue`；`review4/serve.py` 的 `summarize_review` 返回条目里带上 `issue`；`review4/dashboard_ui/index.html` 进展卡片 hunk 表逐条渲染（issue 标题 + badge + reason + refs）。`gate.py` 与 `judge_pilot.py` 的 `candidate_pairs` 不用改（本来就按每条 risk verdict 逐条配对）。
+- **测试**：reviewer（同 hunk 两条 risk 保留、risk+not_risk 去 not_risk、重复 not_risk 去重、issue 从 reason 首句补、`_batch_status` 聚合、提示词新文案）；schemas（coverage 聚合、risk+not_risk 判错、多 risk 同 hunk 合法、issue 缺省）；assembler（同 hunk 不同 issue 保留、同 issue 同引用去重）；eval（`normalize_issue`、同 hunk 不同问题不判重复、同 issue 判重复、无标签共享引用仍分组）；review_progress（同 hunk 两条 verdict 都在行里）；serve（`summarize_review` 带 issue）；integration 里「每 hunk 恰好一条」的注释改成「每 hunk 至少一条」。
+- **验证**：合成判分验证（`~/workspace/multi_verdict_judge_check.py`，结果 `multi_verdict_judge_check_result.json`）：同一 hunk 两条 risk（不同 issue、共用一条上下文引用 R-001）跑 judge 配对与打分，TP=2、FP=0、FN=0、duplicate_count=0；旧规则会把这对并成一组；同 issue 报两遍仍判为一组。Mac 上待跑：目标三单 cal-13/15/16 + cal-5 护栏，验收线是 4 个里捞回至少 2 个、FP 涨幅 ≤2。
+- **方案**：`~/workspace/research_notes/multi-verdict-per-hunk-20261117.md`；评审员 Prompt 摘录已同步（`~/workspace/review4-reviewer-prompt.md`）。

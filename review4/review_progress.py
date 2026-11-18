@@ -10,8 +10,9 @@ really happens while the run is alive:
   in the reviewer's first message;
 - real-time signals: every model request (count, duration, tool calls
   made, tokens) and every spot check (anchor, kind, ok or not);
-- final verdicts: one per hunk, only after the model submits them all
-  at once in the final call (set_final copies them from review.json).
+- final verdicts: one or more per hunk (one per issue), only after
+  the model submits them all at once in the final call (set_final
+  copies them from review.json).
 
 The file lives in the run's output directory (next to report.json /
 review.json / run.json), is written atomically after every event, and
@@ -107,8 +108,9 @@ class ReviewProgress:
             "events": [],
             "counts": {"model_requests": 0, "spot_checks": 0,
                        "tokens_in": 0, "tokens_out": 0},
-            # Final verdicts (set_final only): one per hunk, copied
-            # from review.json. None while the run is alive.
+            # Final verdicts (set_final only): one or more per hunk
+            # (one per issue), copied from review.json. None while
+            # the run is alive.
             "verdicts": None,
             "verdict_counts": None,
         }
@@ -222,6 +224,7 @@ class ReviewProgress:
                 "verdict": v.get("verdict"),
                 "scope": v.get("scope"),
                 "reason": v.get("reason") or "",
+                "issue": v.get("issue") or "",
                 "missing": v.get("missing"),
                 "report_item_refs": list(v.get("report_item_refs") or []),
             } for v in raw if isinstance(v, dict)]
@@ -261,7 +264,7 @@ def hunk_states(hunk_refs, progress):
         by_hunk[(h.get("file"), h.get("hunk"))] = h
     verdicts = {}
     for v in (progress.get("verdicts") or []):
-        verdicts[(v.get("file"), v.get("hunk"))] = v
+        verdicts.setdefault((v.get("file"), v.get("hunk")), []).append(v)
     probed = {}
     for e in (progress.get("events") or []):
         if e.get("type") != "spot_check":
@@ -279,9 +282,9 @@ def hunk_states(hunk_refs, progress):
     for h in (hunk_refs or []):
         key = (h.get("file"), h.get("hunk"))
         ev = by_hunk.get(key) or {}
-        verdict = verdicts.get(key)
+        hunk_verdicts = verdicts.get(key) or []
         checks = probed.get(key) or []
-        if verdict is not None:
+        if hunk_verdicts:
             status = "judged"
         elif checks:
             status = "probed"
@@ -291,7 +294,10 @@ def hunk_states(hunk_refs, progress):
             "file": h.get("file"), "hunk": h.get("hunk"),
             "header": h.get("header"),
             "status": status,
-            "verdict": verdict,
+            # "verdicts": every verdict for this hunk (one per issue).
+            # "verdict" keeps the first one for older dashboard code.
+            "verdict": hunk_verdicts[0] if hunk_verdicts else None,
+            "verdicts": [dict(v) for v in hunk_verdicts],
             "evidence": [dict(it) for it in (ev.get("items") or [])],
             "probed_by": [{
                 "seq": c.get("seq"), "at": c.get("at"), "t": c.get("t"),

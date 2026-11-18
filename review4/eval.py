@@ -402,6 +402,19 @@ def reason_identifiers(text):
             if len(t) >= 3 and t.lower() not in _REASON_STOPWORDS}
 
 
+def normalize_issue(text):
+    """Normalized issue label for duplicate comparison.
+
+    Lowercased, punctuation stripped, whitespace collapsed, truncated
+    to 80 chars. Empty input stays empty (an empty label never equals
+    another: two verdicts without labels are not the same issue).
+    """
+    if not isinstance(text, str):
+        return ""
+    cleaned = re.sub(r"[^\w\s]", " ", text.lower(), flags=re.UNICODE)
+    return " ".join(cleaned.split())[:80]
+
+
 def reasons_duplicate(a, b, threshold=0.75):
     """Text-only duplicate check for two verdict reasons."""
     ra, rb = normalize_reason_text(a), normalize_reason_text(b)
@@ -414,11 +427,33 @@ def reasons_duplicate(a, b, threshold=0.75):
 
 
 def _verdicts_duplicate(a, b):
+    """Two verdicts describe the same bug.
+
+    When both carry an issue label, the labels decide: the same
+    (normalized) label means the same bug, different labels mean
+    different bugs -- even when they cite a shared report item. That
+    is what lets one hunk carry several verdicts (one per issue)
+    that cite the same context item (e.g. the hunk's symbol_modified
+    entry) without being merged. Reason similarity stays as a
+    backstop for inconsistent labels on one bug.
+    When a label is missing (legacy reviews predate the field), the
+    old signals apply: similar reasons, or any shared citation.
+    Neither old signal alone is enough: the citation-only rule would
+    merge same-hunk different issues, and the text-only rule misses
+    real repeats (cal-2/cal-3 repeat reasons score 0.15-0.63 against
+    a 0.75 threshold).
+    """
+    ia = normalize_issue(a.get("issue") or "")
+    ib = normalize_issue(b.get("issue") or "")
+    if ia and ib:
+        if ia == ib:
+            return True
+        return reasons_duplicate(a.get("reason") or "", b.get("reason") or "")
+    if reasons_duplicate(a.get("reason") or "", b.get("reason") or ""):
+        return True
     refs_a = set(a.get("report_item_refs") or [])
     refs_b = set(b.get("report_item_refs") or [])
-    if refs_a & refs_b:
-        return True
-    return reasons_duplicate(a.get("reason") or "", b.get("reason") or "")
+    return bool(refs_a & refs_b)
 
 
 def group_duplicate_verdicts(verdicts):

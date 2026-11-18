@@ -1,6 +1,7 @@
 """Tests for review4.schemas (stdlib unittest)."""
 import sys
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -125,6 +126,58 @@ class TestSchemas(unittest.TestCase):
         cov = schemas.build_coverage(verdicts[:1], hunks)
         self.assertEqual([c["status"] for c in cov],
                          ["judged", "not_executed", "not_executed"])
+
+
+    def test_build_coverage_aggregates_multi_verdict(self):
+        hunks = [{"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@", "page": 1},
+                 {"file": "src/chat.ts", "hunk": 2, "header": "@@ -10,2 +11,3 @@", "page": 1},
+                 {"file": "src/chat.ts", "hunk": 3, "header": "@@ -20,1 +21,1 @@", "page": 1}]
+        verdicts = [
+            {"hunk_ref": {"file": "src/chat.ts", "hunk": 1}, "verdict": "risk"},
+            {"hunk_ref": {"file": "src/chat.ts", "hunk": 1},
+             "verdict": "undetermined", "undetermined_kind": "failed"},
+            {"hunk_ref": {"file": "src/chat.ts", "hunk": 2},
+             "verdict": "undetermined", "undetermined_kind": "failed"},
+            {"hunk_ref": {"file": "src/chat.ts", "hunk": 3},
+             "verdict": "undetermined", "undetermined_kind": "not_executed"},
+        ]
+        cov = schemas.build_coverage(verdicts, hunks)
+        self.assertEqual([c["status"] for c in cov],
+                         ["judged", "failed", "not_executed"])
+
+    def test_validate_review_rejects_risk_plus_not_risk_same_hunk(self):
+        d = _review_dict()
+        d["verdicts"].append({
+            "id": "V-002",
+            "hunk_ref": {"file": "src/chat.ts", "hunk": 1,
+                         "header": "@@ -1,3 +1,4 @@", "page": 1},
+            "report_item_refs": ["R-001"], "verdict": "not_risk",
+            "scope": "introduced", "reason": "looks safe", "missing": None})
+        errs = schemas.validate_review(d, _report_dict())
+        self.assertTrue(any("both risk" in e for e in errs))
+
+    def test_validate_review_accepts_multi_risk_same_hunk(self):
+        d = _review_dict()
+        d["verdicts"][0]["issue"] = "token 不匹配"
+        d["verdicts"].append({
+            "id": "V-002",
+            "hunk_ref": {"file": "src/chat.ts", "hunk": 1,
+                         "header": "@@ -1,3 +1,4 @@", "page": 1},
+            "report_item_refs": ["R-001"], "verdict": "risk",
+            "scope": "introduced", "reason": "container recreated",
+            "issue": "每次调用新建容器", "missing": None})
+        self.assertEqual(schemas.validate_review(d, _report_dict()), [])
+
+    def test_verdict_issue_defaults_empty(self):
+        v = schemas.Verdict(
+            id="V-001",
+            hunk_ref=schemas.HunkRef(file="a.ts", hunk=1, header="@@"),
+            report_item_refs=[], verdict="risk", scope="introduced",
+            reason="r")
+        self.assertEqual(v.issue, "")
+        d = asdict(v)
+        del d["issue"]
+        self.assertEqual(schemas.Verdict(**d).issue, "")
 
 
 if __name__ == "__main__":

@@ -170,6 +170,12 @@ class Verdict:
                                     # extra hunks this verdict also covers
                                     # (a risk spanning several hunks); the
                                     # primary hunk stays in hunk_ref.
+    issue: str = ""                 # short issue label, one per verdict
+                                    # ("token 不匹配", "每次调用新建容器").
+                                    # Empty for legacy reviews. Verdicts on
+                                    # the same hunk must have different
+                                    # issues; the model side requires it,
+                                    # the data layer keeps it optional.
 
 
 @dataclass
@@ -211,36 +217,46 @@ COVERAGE_STATUSES = ("judged", "not_executed", "failed")
 def build_coverage(verdicts: list, hunk_refs: list) -> list[dict]:
     """One coverage entry per diff hunk, derived from the verdicts.
 
-    judged: a verdict exists and it is not a gap-filled failure —
-      risk / not_risk, or undetermined-kind=model (the model looked
-      and could not decide).
-    not_executed: undetermined-kind=not_executed, or no verdict at all.
-    failed: undetermined-kind=failed (the run tried and broke).
+    A hunk may now carry several verdicts (one per issue). The status
+    aggregates over the hunk's verdicts:
+      judged: any verdict is risk / not_risk, or undetermined-kind=model
+        (the model looked and could not decide) — including legacy
+        undetermined with an empty kind;
+      failed: the hunk has verdicts and every one is undetermined-failed
+        (the run tried and broke);
+      not_executed: no verdict at all, or undetermined-kind=not_executed
+        (the run never reached it).
     No verdict id is stored (ids are renumbered by the assembler);
     the dashboard joins coverage to verdicts by hunk_ref.
     """
     by_hunk: dict = {}
     for v in verdicts or []:
         h = (v or {}).get("hunk_ref") or {}
-        by_hunk[(h.get("file"), h.get("hunk"))] = v
+        by_hunk.setdefault((h.get("file"), h.get("hunk")), []).append(v)
     out = []
     for h in hunk_refs or []:
         key = (h.get("file"), h.get("hunk"))
-        v = by_hunk.get(key)
-        if v is None:
+        vs = by_hunk.get(key) or []
+        if not vs:
             status = "not_executed"
-        elif v.get("verdict") == "undetermined":
-            kind = v.get("undetermined_kind") or ""
-            status = ("failed" if kind == "failed"
-                      else "not_executed" if kind == "not_executed"
-                      else "judged")
-        else:
+        elif any(_verdict_is_judged(v) for v in vs):
             status = "judged"
+        elif all((v.get("undetermined_kind") or "") == "failed" for v in vs):
+            status = "failed"
+        else:
+            status = "not_executed"
         out.append({"hunk_ref": {"file": h.get("file"), "hunk": h.get("hunk"),
                                  "header": h.get("header"),
                                  "page": h.get("page")},
                     "status": status})
     return out
+
+
+def _verdict_is_judged(v: dict) -> bool:
+    """True when a verdict counts as the hunk having been judged."""
+    if (v or {}).get("verdict") != "undetermined":
+        return True
+    return ((v or {}).get("undetermined_kind") or "") in ("model", "")
 
 
 def validate_review(d: dict, report: dict | None = None) -> list[str]:
@@ -303,6 +319,8 @@ def validate_review(d: dict, report: dict | None = None) -> list[str]:
                     errors.append(f"verdicts[{i}] cites unknown report item {r}")
         if not isinstance(v.get("reason"), str) or not v["reason"]:
             errors.append(f"verdicts[{i}].reason must be a non-empty string")
+        if "issue" in v and not isinstance(v.get("issue"), str):
+            errors.append(f"verdicts[{i}].issue must be a string")
         extra = v.get("additional_hunk_refs", [])
         if not isinstance(extra, list) or any(
                 not isinstance(x, dict) or not isinstance(x.get("file"), str)
@@ -310,6 +328,22 @@ def validate_review(d: dict, report: dict | None = None) -> list[str]:
                 or not isinstance(x.get("header"), str) for x in extra):
             errors.append(f"verdicts[{i}].additional_hunk_refs must be a "
                           f"list of hunk refs")
+    # One hunk may carry several verdicts (one per issue), but a hunk
+    # with a risk cannot also claim not_risk: a risk means the hunk
+    # is not risk-free. (The reviewer drops the not_risk first; this
+    # is the defence-in-depth check.)
+    by_hunk: dict = {}
+    for v in d.get("verdicts", []):
+        if not isinstance(v, dict):
+            continue
+        hunk = v.get("hunk_ref") or {}
+        by_hunk.setdefault((hunk.get("file"), hunk.get("hunk")), []).append(v)
+    for key, vs in by_hunk.items():
+        kinds = {v.get("verdict") for v in vs}
+        if "risk" in kinds and "not_risk" in kinds:
+            errors.append(
+                f"verdicts for hunk {key[0]}:{key[1]} include both risk "
+                "and not_risk")
     coverage = d.get("coverage", [])
     if not isinstance(coverage, list):
         errors.append("coverage must be a list")

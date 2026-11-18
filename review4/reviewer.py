@@ -83,10 +83,11 @@ VERDICT_JSON_SCHEMA = {
                     "verdict": {"type": "string", "enum": list(VERDICTS)},
                     "scope": {"type": "string", "enum": list(SCOPES)},
                     "reason": {"type": "string"},
+                    "issue": {"type": "string"},
                     "missing": {"type": ["string", "null"]},
                 },
                 "required": ["id", "hunk_ref", "report_item_refs", "verdict",
-                             "scope", "reason", "missing"],
+                             "scope", "reason", "issue", "missing"],
                 "additionalProperties": False,
             },
         }
@@ -151,9 +152,9 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 
 # 输出格式
 查完就判。最后一次回复只输出 JSON，不要任何解释、不要 markdown 围栏、不要多余文字：
-{"verdicts": [{"id": "V-001", "hunk_ref": {"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@"}, "report_item_refs": ["R-001"], "verdict": "risk", "scope": "introduced", "reason": "一两句话", "missing": null}]}
-- 每个 diff hunk 恰好一条 verdict（没有风险也要判 not_risk，不要漏）。
-- missing 只在 undetermined 时填，其他时候为 null。
+{"verdicts": [{"id": "V-001", "hunk_ref": {"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@"}, "report_item_refs": ["R-001"], "verdict": "risk", "scope": "introduced", "reason": "一两句话", "issue": "一句话问题名", "missing": null}]}
+- 按问题出判决：一个 hunk 有几个互不相关的独立问题就出几条，每条讲一个问题（不同的原因、不同的证据、修法不同，才算两个问题；同一问题的不同表现合一条）。没有问题的 hunk 出一条 not_risk，不要漏。同一问题只在一处报；跨多个 hunk 的同一个问题只报一条，用 additional_hunk_refs 列其他 hunk。每条 verdict 写 issue（一句话问题名，如「token 不匹配」），同一 hunk 的多条 verdict issue 必须不同。
+- missing 只在 undetermined 时填，其他时候为 null.
 - id 从 V-001 开始顺序编号。
 
 # 工具
@@ -164,7 +165,8 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 
 _FINAL_INSTRUCTION = (
     "只输出最终判断清单的 JSON（{\"verdicts\": [...]})，不要任何解释、不要 markdown 围栏。"
-    "每个 diff hunk 恰好一条 verdict；只引用报告里有的条目编号；"
+    "按问题出判决；没有问题的 hunk 一条 not_risk；同一问题只报一次；"
+    "只引用报告里有的条目编号；"
     "undetermined 必须写 missing。"
 )
 
@@ -257,20 +259,39 @@ def _batch_status(verdicts, hunk_refs):
       partial. The failure_reason (gap) carries the why.
     """
     judged = 0
-    by_hunk = {}
+    by_hunk: dict = {}
     for v in verdicts or []:
         h = (v or {}).get("hunk_ref") or {}
-        by_hunk[(h.get("file"), h.get("hunk"))] = v
+        by_hunk.setdefault((h.get("file"), h.get("hunk")), []).append(v)
     for h in hunk_refs or []:
-        v = by_hunk.get((h.get("file"), h.get("hunk")))
-        if v is not None and (v.get("verdict") != "undetermined"
-                              or (v.get("undetermined_kind") or "") == "model"):
+        vs = by_hunk.get((h.get("file"), h.get("hunk"))) or []
+        if any(v.get("verdict") != "undetermined"
+               or (v.get("undetermined_kind") or "") == "model" for v in vs):
             judged += 1
     if judged == len(hunk_refs or []):
         return "completed"
     if judged == 0:
         return "failed"
     return "partial"
+
+
+def _derive_issue(reason, max_len=80):
+    """Fallback issue label: the first sentence of a reason.
+
+    Used when the model did not write an `issue` (plain-text repair
+    path, or an older prompt). Empty when the reason has no usable
+    first sentence.
+    """
+    text = (reason or "").strip()
+    if not text:
+        return ""
+    cut = len(text)
+    for sep in ("。", "！", "？", "；", "\n"):
+        i = text.find(sep)
+        if 0 <= i < cut:
+            cut = i
+    first = text[:cut].strip() or text
+    return first[:max_len].strip()
 
 
 def _kind_for_gap(gap_reason):
@@ -915,6 +936,14 @@ class Reviewer:
             if not isinstance(reason, str) or not reason:
                 dropped.append(f"verdicts[{i}] has an empty reason, dropped")
                 continue
+            issue = item.get("issue")
+            if not isinstance(issue, str) or not issue.strip():
+                issue = _derive_issue(reason)
+                if not issue:
+                    dropped.append(
+                        f"verdicts[{i}] has no issue label, kept without one")
+            else:
+                issue = issue.strip()[:80]
             refs = item.get("report_item_refs") or []
             if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
                 dropped.append(f"verdicts[{i}] has bad report_item_refs, dropped")
@@ -942,10 +971,43 @@ class Reviewer:
                              "page": hunk_ref.get("page", hunk_map[key].get("page"))},
                 "report_item_refs": kept_refs,
                 "verdict": verdict, "scope": scope,
-                "reason": reason, "missing": missing,
+                "reason": reason, "issue": issue, "missing": missing,
                 "undetermined_kind": "model" if verdict == "undetermined" else "",
             })
+        verdicts = self._drop_redundant_not_risk(verdicts, dropped)
+        for i, v in enumerate(verdicts):
+            v["id"] = f"V-{i + 1:03d}"
         return verdicts, dropped
+
+    @staticmethod
+    def _drop_redundant_not_risk(verdicts, dropped):
+        """Drop not_risk verdicts a hunk cannot keep.
+
+        A hunk with a risk verdict cannot also claim not_risk, and a
+        hunk needs at most one not_risk. Dropped verdicts are noted
+        in `dropped` (they surface as limitations). Returns the kept
+        verdicts, in input order.
+        """
+        risk_hunks = {(v["hunk_ref"]["file"], v["hunk_ref"]["hunk"])
+                      for v in verdicts if v["verdict"] == "risk"}
+        seen_not_risk = set()
+        kept = []
+        for v in verdicts:
+            key = (v["hunk_ref"]["file"], v["hunk_ref"]["hunk"])
+            if v["verdict"] == "not_risk":
+                if key in risk_hunks:
+                    dropped.append(
+                        f"{v['id']} dropped: hunk {key[0]}:{key[1]} "
+                        "already has a risk verdict")
+                    continue
+                if key in seen_not_risk:
+                    dropped.append(
+                        f"{v['id']} dropped: duplicate not_risk for hunk "
+                        f"{key[0]}:{key[1]}")
+                    continue
+                seen_not_risk.add(key)
+            kept.append(v)
+        return kept
 
     def _default_missing(self, hunk_key):
         """Fill missing for an undetermined verdict: prefer the spot-check

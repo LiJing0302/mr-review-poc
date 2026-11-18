@@ -212,6 +212,31 @@ class TestHunkStates(unittest.TestCase):
         self.assertEqual(rows[0]["verdict"]["verdict"], "risk")
         self.assertEqual(rows[0]["verdict"]["report_item_refs"], ["R-001"])
 
+    def test_multi_verdict_row(self):
+        refs = [{"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@"}]
+        prog = ReviewProgress(Path(tempfile.mkdtemp()), run_id="r1")
+        review = {"verdicts": [
+            {"id": "V-001",
+             "hunk_ref": {"file": "src/chat.ts", "hunk": 1,
+                          "header": "@@ -1,3 +1,4 @@"},
+             "report_item_refs": ["R-001"], "verdict": "risk",
+             "scope": "introduced", "reason": "token mismatch",
+             "issue": "token 不匹配", "missing": None},
+            {"id": "V-002",
+             "hunk_ref": {"file": "src/chat.ts", "hunk": 1,
+                          "header": "@@ -1,3 +1,4 @@"},
+             "report_item_refs": ["R-002"], "verdict": "risk",
+             "scope": "introduced", "reason": "container recreated",
+             "issue": "每次调用新建容器", "missing": None},
+        ]}
+        prog.set_final(review, status="completed")
+        rows = hunk_states(refs, prog.to_dict())
+        self.assertEqual(rows[0]["status"], "judged")
+        self.assertEqual(len(rows[0]["verdicts"]), 2)
+        self.assertEqual([v["issue"] for v in rows[0]["verdicts"]],
+                         ["token 不匹配", "每次调用新建容器"])
+        self.assertEqual(rows[0]["verdict"]["id"], "V-001")
+
     def test_no_progress_means_all_pending(self):
         refs = [{"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@"}]
         rows = hunk_states(refs, None)

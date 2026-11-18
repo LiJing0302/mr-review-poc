@@ -561,13 +561,16 @@ function renderProgressSection() {
     const key = `${h.file}#${h.hunk}`;
     const badge = `<span class="badge ${HUNK_PROGRESS_CLASS[h.status] || "b-pending"}">${HUNK_PROGRESS_LABEL[h.status] || h.status}</span>`;
     let verdictCell = `<span class="muted">—</span>`;
-    if (h.verdict) {
-      const v = h.verdict;
-      const vb = v.verdict === "risk" ? `<span class="badge b-risk">有风险</span>`
-        : v.verdict === "not_risk" ? `<span class="badge b-safe">无风险</span>`
-        : `<span class="badge b-undet">未判定</span>`;
-      const refs = (v.report_item_refs || []).map((r) => `<span class="chip">${esc(r)}</span>`).join("");
-      verdictCell = `${vb}${v.reason ? `<br>${esc(v.reason)}` : ""}${refs ? `<br>${refs}` : ""}`;
+    const hunkVerdicts = h.verdicts || (h.verdict ? [h.verdict] : []);
+    if (hunkVerdicts.length) {
+      verdictCell = hunkVerdicts.map((v) => {
+        const vb = v.verdict === "risk" ? `<span class="badge b-risk">有风险</span>`
+          : v.verdict === "not_risk" ? `<span class="badge b-safe">无风险</span>`
+          : `<span class="badge b-undet">未判定</span>`;
+        const refs = (v.report_item_refs || []).map((r) => `<span class="chip">${esc(r)}</span>`).join("");
+        const issue = v.issue ? `<strong>${esc(v.issue)}</strong><br>` : "";
+        return `${issue}${vb}${v.reason ? `<br>${esc(v.reason)}` : ""}${refs ? `<br>${refs}` : ""}`;
+      }).join(`<hr>`);
     } else if ((h.probed_by || []).length) {
       const last = h.probed_by[h.probed_by.length - 1];
       verdictCell = `<span class="muted">定点核对探过 ${h.probed_by.length} 次（${esc(last.anchor || "")} · ${esc(last.kind || "")} · ${last.ok ? "成功" : "失败"}）</span>`;

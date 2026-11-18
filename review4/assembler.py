@@ -2,7 +2,8 @@
 
 assemble(report_dict, review_dict, hunk_refs=None) -> (review_dict, actions)
 
-  - dedupe: same hunk + same report-item refs keeps one verdict;
+  - dedupe: same hunk + same issue label + same report-item refs keeps
+    one verdict (different issues on one hunk are kept);
   - citation check: verdicts citing unknown report items are dropped
     (schemas.validate_review(report=...) is the oracle);
   - scope check: risk cannot pair with out_of_scope / preexisting_unaffected;
@@ -21,6 +22,7 @@ from __future__ import annotations
 import copy
 
 from . import schemas
+from .eval import normalize_issue
 
 
 class Assembler:
@@ -136,11 +138,14 @@ def assemble(report_dict, review_dict, hunk_refs=None):
             v["missing"] = None
             actions.append({"action": "fix_missing", "verdict_id": vid,
                             "detail": "missing is only for undetermined; cleared"})
-        key = (_hunk_key(v), tuple(sorted(refs)))
+        key = (_hunk_key(v), normalize_issue(v.get("issue") or ""),
+               tuple(sorted(refs)))
         if key in seen_keys:
             actions.append({"action": "dedupe", "verdict_id": vid,
                             "detail": f"duplicate of an earlier verdict for "
-                                      f"{hunk['file']}:{hunk['hunk']} citing {sorted(refs)}"})
+                                      f"{hunk['file']}:{hunk['hunk']} "
+                                      f"(issue {v.get('issue') or ''!r}) citing "
+                                      f"{sorted(refs)}"})
             limitations.append(
                 f"duplicate verdict {vid} for {hunk['file']}:{hunk['hunk']} removed")
             continue

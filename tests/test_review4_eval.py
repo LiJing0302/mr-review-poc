@@ -187,6 +187,56 @@ class TestJudgmentAccuracy(unittest.TestCase):
         self.assertEqual(result["incorrect"], 1)
 
 
+class TestNormalizeIssue(unittest.TestCase):
+    def test_lowercase_strips_punctuation_truncates(self):
+        self.assertEqual(ev.normalize_issue("Token 不匹配！"), "token 不匹配")
+        self.assertEqual(ev.normalize_issue("  每次调用新建容器  "),
+                         "每次调用新建容器")
+        self.assertEqual(ev.normalize_issue(""), "")
+        self.assertEqual(ev.normalize_issue(None), "")
+        self.assertTrue(len(ev.normalize_issue("x" * 200)) <= 80)
+
+
+class TestVerdictDuplicates(unittest.TestCase):
+    def _v(self, vid, reason, issue, refs, hunk=1, file="f.ts"):
+        return {"id": vid, "verdict": "risk", "reason": reason,
+                "issue": issue, "report_item_refs": list(refs),
+                "hunk_ref": {"file": file, "hunk": hunk,
+                             "header": "@@ -1 +1 @@"}}
+
+    def test_same_hunk_different_issues_not_duplicates(self):
+        risks = [self._v("V-001", "token 不匹配导致鉴权失败", "token 不匹配",
+                         ["R-001"]),
+                 self._v("V-002", "每次调用都新建容器造成泄漏", "每次调用新建容器",
+                         ["R-001"])]
+        self.assertEqual(ev.group_duplicate_verdicts(risks), [])
+
+    def test_cross_hunk_different_issues_not_duplicates(self):
+        risks = [self._v("V-001", "token 不匹配导致鉴权失败", "token 不匹配",
+                         ["R-001"], hunk=1),
+                 self._v("V-002", "每次调用都新建容器造成泄漏", "每次调用新建容器",
+                         ["R-001"], hunk=2)]
+        self.assertEqual(ev.group_duplicate_verdicts(risks), [])
+
+    def test_same_issue_is_duplicate(self):
+        risks = [self._v("V-001", "token 与注册表不一致", "Token 不匹配！",
+                         ["R-001"]),
+                 self._v("V-002", "鉴权 token 对不上注册值", "token 不匹配",
+                         ["R-002"])]
+        groups = ev.group_duplicate_verdicts(risks)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["member_ids"], ["V-001", "V-002"])
+
+    def test_unlabelled_shared_ref_still_groups(self):
+        # Legacy verdicts without labels fall back to the old
+        # citation signal.
+        risks = [self._v("V-001", "alpha bug in foo", "", ["R-001"]),
+                 self._v("V-002", "beta bug in bar", "", ["R-001"])]
+        groups = ev.group_duplicate_verdicts(risks)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["member_ids"], ["V-001", "V-002"])
+
+
 class TestEvaluate(unittest.TestCase):
     def test_evaluate_with_extended_fixture(self):
         fixture = json.loads(FIXTURE.read_text())

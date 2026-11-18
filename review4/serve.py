@@ -229,6 +229,7 @@ def summarize_review(doc: dict) -> dict:
             "verdict": verdict,
             "scope": v.get("scope"),
             "reason": v.get("reason") or "",
+            "issue": v.get("issue") or "",
             "missing": v.get("missing"),
             "report_item_refs": list(v.get("report_item_refs") or []),
         })

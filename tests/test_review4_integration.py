@@ -137,7 +137,7 @@ class TestEndToEndMockModel(unittest.TestCase):
             self.assertEqual(len(record["spot_checks"]), 1)
             self.assertTrue(record["spot_checks"][0]["ok"])
             self.assertIn(first["file"], record["spot_checks"][0]["path"])
-            # Every hunk got exactly one verdict.
+            # Every hunk got at least one verdict (one per issue).
             covered = {(v["hunk_ref"]["file"], v["hunk_ref"]["hunk"])
                        for v in review["verdicts"]}
             self.assertEqual(covered, {(h["file"], h["hunk"]) for h in hunks})
