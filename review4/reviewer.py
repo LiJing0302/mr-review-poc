@@ -9,8 +9,8 @@ does not flip report pages. Its only tool is:
 
 Hard constraints (enforced here, not in the prompt):
   - at most max_spot_checks spot checks per MR (default 10);
-  - every spot check must anchor to an unknown-list item id (U-xxx) or a
-    diff hunk (hunk:<file>:<n>);
+  - every spot check must anchor to an unknown-list item id (U-xxx), a
+    diff hunk (hunk:<file>:<n>), or a visible report item (R-xxx);
   - the only budget is time (max_seconds, default 600): there is no
     request-count cap (max_requests=None by default; an explicit cap
     still works for tests and callers that pass one). Exploration
@@ -100,15 +100,15 @@ TOOLS = [
     {"type": "function",
      "function": {
          "name": "spot_check",
-         "description": "定点核对：读文件或 rg 搜索。必须锚定一个未知清单条目 id（如 U-001）或一个 hunk（如 hunk:src/chat.ts:1）。每 MR 最多 N 次（见系统提示）。不许调图、不许调搜索做收集。",
+         "description": "定点核对：读文件或 rg 搜索。必须锚定一个未知清单条目 id（如 U-001）、一个 hunk（如 hunk:src/chat.ts:1）或一个本轮可见的报告条目（如 R-001，核对该条目指向的代码位置）。每 MR 最多 N 次（见系统提示）。不许调图、不许调搜索做收集。",
          "parameters": {"type": "object",
                         "properties": {
                             "anchor": {"type": "string",
-                                      "description": "未知清单条目 id（如 U-001）或 hunk 锚点（如 hunk:src/chat.ts:1）"},
+                                      "description": "未知清单条目 id（如 U-001）、hunk 锚点（如 hunk:src/chat.ts:1）或报告条目 id（如 R-001）"},
                             "kind": {"type": "string", "enum": ["read", "rg"],
                                     "description": "read=读文件，rg=搜索"},
                             "path": {"type": "string",
-                                    "description": "仓库内相对路径（read 必填；rg 可选，缺省为全仓）"},
+                                    "description": "仓库内相对路径（read 必填，锚 R-xxx 时可省、默认读该条目文件；rg 可选，缺省为全仓，锚 R-xxx 时缺省只搜该条目文件）"},
                             "pattern": {"type": "string",
                                        "description": "rg 的搜索模式（kind=rg 时必填）"},
                             "start_line": {"type": "integer",
@@ -153,13 +153,13 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 # 输出格式
 查完就判。最后一次回复只输出 JSON，不要任何解释、不要 markdown 围栏、不要多余文字：
 {"verdicts": [{"id": "V-001", "hunk_ref": {"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@"}, "report_item_refs": ["R-001"], "verdict": "risk", "scope": "introduced", "reason": "一两句话", "issue": "一句话问题名", "missing": null}]}
-- 按问题出判决：一个 hunk 有几个互不相关的独立问题就出几条，每条讲一个问题（不同的原因、不同的证据、修法不同，才算两个问题；同一问题的不同表现合一条）。没有问题的 hunk 出一条 not_risk，不要漏。同一问题只在一处报；跨多个 hunk 的同一个问题只报一条，用 additional_hunk_refs 列其他 hunk。每条 verdict 写 issue（一句话问题名，如「token 不匹配」），同一 hunk 的多条 verdict issue 必须不同。
+- 按问题出判决：一个 hunk 有几个互不相关的独立问题就出几条，每条讲一个问题（不同的原因、不同的证据、修法不同，才算两个问题；同一问题的不同表现合一条）。没有问题的 hunk 出一条 not_risk，不要漏。同一问题只在一处报；跨多个 hunk 的同一个问题只报一条，用 additional_hunk_refs 列其他 hunk。每条 verdict 写 issue（一句话问题名，如「token 不匹配」），同一 hunk 的多条 verdict issue 必须不同。交卷前逐 hunk 自查：除了已经报的问题，这个 hunk 还有没有原因、证据、修法都不同的第二个独立问题？有就再出一条 verdict，没有再交卷。
 - missing 只在 undetermined 时填，其他时候为 null.
 - id 从 V-001 开始顺序编号。
 
 # 工具
 你只有一个工具：
-1. spot_check：定点核对（读文件 / rg 搜索）。硬约束：每 MR 最多 {max_spot_checks} 次；每次必须锚定一个未知清单条目 id（U-xxx）或一个 hunk（hunk:<文件>:<编号>）；不许调图、不许调搜索做收集；核对结果要写进对应 verdict 的 missing（如果是 undetermined）或 reason。
+1. spot_check：定点核对（读文件 / rg 搜索）。硬约束：每 MR 最多 {max_spot_checks} 次；每次必须锚定一个未知清单条目 id（U-xxx）、一个 hunk（hunk:<文件>:<编号>）或一个本轮可见的报告条目（R-xxx，如 R-001）；锚 R-xxx 是核对该条目指向的代码位置：read 可不给 path，默认读该条目文件、该行前后 25 行，rg 不给 path 时只搜该条目文件；不许调图、不许调搜索做收集；核对结果要写进对应 verdict 的 missing（如果是 undetermined）或 reason。
 没有锚点的核对会被拒绝；超预算的核对会被拒绝。不要反复核对同一个点。
 """
 
@@ -168,6 +168,7 @@ _FINAL_INSTRUCTION = (
     "按问题出判决；没有问题的 hunk 一条 not_risk；同一问题只报一次；"
     "只引用报告里有的条目编号；"
     "undetermined 必须写 missing。"
+    "交卷前逐 hunk 自查有没有第二个独立问题。"
 )
 
 
@@ -808,13 +809,16 @@ class Reviewer:
         anchor = args.get("anchor")
         kind = args.get("kind")
         unknown_ids = {u.get("id") for u in ((evidence or {}).get("unknown") or [])}
-        anchor_err = self._validate_anchor(anchor, unknown_ids, hunks)
+        report_ids = evidence_item_ids(evidence or {})
+        anchor_err = self._validate_anchor(anchor, unknown_ids, hunks, report_ids)
         if anchor_err:
             return json.dumps({"ok": False, "error": anchor_err}, ensure_ascii=False)
         if kind not in ("read", "rg"):
             return json.dumps({"ok": False, "error": "kind must be 'read' or 'rg'"},
                               ensure_ascii=False)
-        if kind == "read" and not args.get("path"):
+        # read without path is only allowed on a report anchor: the
+        # runner resolves the path from the item (its file, line +-25).
+        if kind == "read" and not args.get("path") and anchor not in report_ids:
             return json.dumps({"ok": False, "error": "read requires path"},
                               ensure_ascii=False)
         if kind == "rg" and not args.get("pattern"):
@@ -846,11 +850,19 @@ class Reviewer:
         return out[:MAX_TOOL_RESULT_CHARS]
 
     @staticmethod
-    def _validate_anchor(anchor, unknown_ids, hunks):
-        """Return an error string, or None when the anchor is valid."""
+    def _validate_anchor(anchor, unknown_ids, hunks, report_ids=None):
+        """Return an error string, or None when the anchor is valid.
+
+        A report anchor (R-xxx) is valid only when the id is in this
+        pass's visible evidence (report_ids): the model may only probe
+        items it was actually shown.
+        """
         if not isinstance(anchor, str) or not anchor:
-            return "anchor is required: an unknown item id (U-xxx) or hunk:<file>:<n>"
+            return ("anchor is required: an unknown item id (U-xxx), "
+                    "hunk:<file>:<n>, or a visible report item id (R-xxx)")
         if anchor in (unknown_ids or set()):
+            return None
+        if anchor in (report_ids or set()):
             return None
         if anchor.startswith("hunk:"):
             rest = anchor[len("hunk:"):]
@@ -862,8 +874,9 @@ class Reviewer:
             if any(h["file"] == file_part and h["hunk"] == n for h in hunks):
                 return None
             return f"hunk anchor {anchor!r} does not match any diff hunk"
-        return (f"anchor {anchor!r} is not an unknown item id and not a hunk anchor; "
-                "use U-xxx or hunk:<file>:<n>")
+        return (f"anchor {anchor!r} is not an unknown item id, not a hunk anchor, "
+                "and not a visible report item id; "
+                "use U-xxx, hunk:<file>:<n>, or R-xxx")
 
     # -- verdict parsing / normalisation -----------------------------------
 

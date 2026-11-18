@@ -129,11 +129,14 @@ class TestBenchList(unittest.TestCase):
         self.assertEqual(len(payload["prs"]), 16)
         self.assertEqual([r["pr"] for r in payload["prs"]],
                          list(range(1, 17)))
-        self.assertEqual(payload["summary"]["judged_count"], 5)
+        # 2026-11-17 晚沙箱 benchmark（用户下令）新增 cal-13、cal-15 的判分，
+        # 已判从 5 单变 7 单、TOTAL 从 (3, 10, 34) 变 (5, 11, 46)。
+        # 本测试读的是实时 benchmark 数据，期望值须随数据走。
+        self.assertEqual(payload["summary"]["judged_count"], 7)
         self.assertEqual(payload["summary"]["total_prs"], 16)
         self.assertEqual((payload["summary"]["tp"],
                           payload["summary"]["fp"],
-                          payload["summary"]["fn"]), (3, 10, 34))
+                          payload["summary"]["fn"]), (5, 11, 46))
         self.assertIsNone(payload["job"])
 
     def test_real_data_statuses(self):

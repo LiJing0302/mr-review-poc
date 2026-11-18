@@ -587,6 +587,65 @@ class TestReviewer(unittest.TestCase):
         self.assertIn("not an unknown item id", tool_msg["content"])
         self.assertEqual(len(out["verdicts"]), 2)
 
+    def test_spot_check_report_anchor(self):
+        # R-xxx anchors a spot check to the report item's own location:
+        # read needs no path (the runner resolves the item's file).
+        check = _fake_spot_check()
+        mock = model_adapter.MockAdapter([
+            {"tool_calls": [{"name": "spot_check",
+                             "arguments": {"anchor": "R-001", "kind": "read"}}]},
+            {"content": _verdicts_json()},
+        ])
+        rev = reviewer.Reviewer(mock, spot_check=check)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(check.calls), 1)
+        self.assertEqual(check.calls[0]["anchor"], "R-001")
+        self.assertIsNone(check.calls[0]["path"])
+        self.assertEqual(out["stats"]["spot_checks_used"], 1)
+
+    def test_spot_check_report_anchor_unknown_rejected(self):
+        check = _fake_spot_check()
+        mock = model_adapter.MockAdapter([
+            {"tool_calls": [{"name": "spot_check",
+                             "arguments": {"anchor": "R-999", "kind": "read",
+                                           "path": "src/chat.ts"}}]},
+            {"content": _verdicts_json()},
+        ])
+        rev = reviewer.Reviewer(mock, spot_check=check)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(check.calls), 0)
+        self.assertEqual(out["stats"]["spot_checks_used"], 0)
+        tool_msg = mock.calls[1]["messages"][-1]
+        self.assertIn("visible report item", tool_msg["content"])
+
+    def test_spot_check_read_still_needs_path_without_report_anchor(self):
+        # The path relaxation is only for R-xxx anchors: a hunk anchor
+        # with kind=read and no path is still rejected.
+        check = _fake_spot_check()
+        mock = model_adapter.MockAdapter([
+            {"tool_calls": [{"name": "spot_check",
+                             "arguments": {"anchor": "hunk:src/chat.ts:1",
+                                           "kind": "read"}}]},
+            {"content": _verdicts_json()},
+        ])
+        rev = reviewer.Reviewer(mock, spot_check=check)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(check.calls), 0)
+        tool_msg = mock.calls[1]["messages"][-1]
+        self.assertIn("read requires path", tool_msg["content"])
+
+    def test_validate_anchor_report_visibility(self):
+        hunks = [{"file": "src/chat.ts", "hunk": 1}]
+        ok = reviewer.Reviewer._validate_anchor
+        self.assertIsNone(ok("R-001", set(), hunks, {"R-001", "R-002"}))
+        self.assertIsNotNone(ok("R-002", set(), hunks, {"R-001"}))
+        self.assertIsNotNone(ok("R-001", set(), hunks, set()))
+        self.assertIsNotNone(ok("R-001", set(), hunks, None))
+
+    def test_prompt_mentions_report_anchor(self):
+        self.assertIn("R-xxx", reviewer._SYSTEM_PROMPT)
+        self.assertIn("R-001", reviewer.TOOLS[0]["function"]["description"])
+
     def test_spot_check_budget(self):
         check = _fake_spot_check()
         calls = [{"tool_calls": [{"name": "spot_check",
@@ -967,6 +1026,22 @@ class TestMultiVerdict(unittest.TestCase):
         self.assertIn("一句话问题名", text)
         self.assertNotIn("恰好一条 verdict", text)
         self.assertIn("按问题出判决；没有问题的 hunk 一条 not_risk；同一问题只报一次",
+                      reviewer._FINAL_INSTRUCTION)
+
+    def test_prompt_self_check_second_issue(self):
+        # 交卷前自查：模型找到一个问题就走，容易漏同 hunk 的第二个独立问题。
+        mock = model_adapter.MockAdapter([])
+        rev = reviewer.Reviewer(mock)
+        report = _report_dict()
+        evidence = hunk_evidence.build_hunk_evidence(
+            diffparse.parse_diff(DIFF), report["items"], report["unknown"])
+        msgs = rev.build_prompt(DIFF, evidence)
+        text = "\n".join(m["content"] for m in msgs)
+        self.assertIn(
+            "交卷前逐 hunk 自查：除了已经报的问题，这个 hunk 还有没有"
+            "原因、证据、修法都不同的第二个独立问题？"
+            "有就再出一条 verdict，没有再交卷。", text)
+        self.assertIn("交卷前逐 hunk 自查有没有第二个独立问题。",
                       reviewer._FINAL_INSTRUCTION)
 
     def test_two_risks_same_hunk_kept(self):

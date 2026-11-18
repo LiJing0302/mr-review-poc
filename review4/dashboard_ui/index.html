@@ -81,6 +81,22 @@
           font-family: ui-monospace, "SF Mono", Menlo, monospace; background: #f9fafb; }
   .ev-list { font-size: 13px; margin: 6px 0 0; padding-left: 18px; }
   .ev-list li { margin: 2px 0; }
+  .graph-wrap { position: relative; }
+  #graph-canvas { display: block; width: 100%; height: 520px; background: #f9fafb;
+                  border: 1px solid #eef0f2; border-radius: 8px; cursor: grab;
+                  touch-action: none; }
+  #graph-canvas:active { cursor: grabbing; }
+  .graph-tip { position: absolute; display: none; max-width: 340px; background: #fff;
+               border: 1px solid #d1d5db; border-radius: 8px; padding: 8px 10px;
+               font-size: 12.5px; box-shadow: 0 4px 16px rgba(0,0,0,.12);
+               pointer-events: none; z-index: 5; }
+  .graph-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px;
+                  color: #374151; margin: 8px 0; align-items: center; }
+  .graph-legend .sw { display: inline-block; width: 10px; height: 10px;
+                      border-radius: 50%; margin-right: 4px; vertical-align: -1px; }
+  .graph-detail { margin-top: 10px; font-size: 13px; }
+  .graph-toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;
+                   align-items: center; }
 </style>
 </head>
 <body>
@@ -411,9 +427,11 @@ async function loadDetail() {
       </div>
       <div class="card"><h2>hunk 块（${(d.hunks || []).length} 个，为后续分批留位置）</h2>${hunkListHTML(d)}</div>
       <div class="card"><h2>评审进展（实时）</h2><div id="progress-section"><p class="muted">加载中…</p></div></div>
+      <div class="card"><h2>证据图谱</h2><div id="graph-section"><p class="muted">加载中…</p></div></div>
       <div class="card"><h2>AI 评审结论</h2><div id="review-section"><p class="muted">加载中…</p></div></div>
       <div class="card"><h2>runner.log（最近 200 行）</h2><div id="run-log"><p class="muted">加载中…</p></div></div>`;
     $("detail-body").innerHTML = body;
+    initGraphSection();
     await loadGatePanel(d);
     loadRunLog();
     loadProgressSection();
@@ -603,6 +621,698 @@ function renderProgressSection() {
       if (d.open) expandedProgressHunks.add(k); else expandedProgressHunks.delete(k);
     });
   });
+  updateGraphSection(data);
+}
+
+// ---- evidence graph (canvas) ----
+// 图谱：hunk 是大圆节点，报告条目是围着它的小圆节点；全局证据与
+// 未知项各挂一个 hub 节点。布局是每 hunk 簇随机撒点 + 簇内力导向
+// （节点互斥、边牵引）。节点位置/缩放/折叠/筛选/选中存在模块变量
+// 里，跨 3 秒轮询保留，只做增量更新，不重建画布内容。
+// 诚实口径：模型只能锚 hunk 或 R-xxx/U-xxx。跑动中高亮的只有最近
+// 一次定点核对锚到的 hunk/报告节点；判决引用的报告节点在交卷后
+// 保持亮起。没锚过的报告节点不假装被读过。
+const GRAPH_KIND_COLORS = {
+  caller: "#2563eb", callee: "#0891b2", test: "#65a30d",
+  secret: "#dc2626", type_break: "#ea580c",
+  symbol_added: "#7c3aed", symbol_modified: "#7c3aed", symbol_deleted: "#7c3aed",
+  local_capture: "#db2777", import_cycle: "#ca8a04",
+};
+const GRAPH_MODULE_COLORS = {
+  impact_graph: "#2563eb", test_mapping: "#65a30d", secrets: "#dc2626",
+  typecheck: "#ea580c", lint: "#ca8a04", rules: "#7c3aed",
+  import_cycles: "#ca8a04", i18n: "#0d9488", build_facts: "#6b7280",
+  ast_changes: "#7c3aed", locals: "#db2777",
+};
+const GRAPH_FALLBACK_COLOR = "#6b7280";
+const GRAPH_UNKNOWN_COLOR = "#b45309";
+const GRAPH_HUB_GLOBAL_COLOR = "#0f766e";
+
+function graphHash(s) {
+  let h = 2166136261;
+  for (let i = 0; i < String(s).length; i++) { h ^= String(s).charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+function graphRand(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function shortHunkLabel(file, hunk) {
+  const base = String(file || "").split("/").pop() || String(file || "");
+  const short = base.length > 22 ? base.slice(0, 20) + "…" : base;
+  return short + " #" + hunk;
+}
+function graphColorFor(item) {
+  if (item.kind && GRAPH_KIND_COLORS[item.kind]) return GRAPH_KIND_COLORS[item.kind];
+  if (item.module && GRAPH_MODULE_COLORS[item.module]) return GRAPH_MODULE_COLORS[item.module];
+  return GRAPH_FALLBACK_COLOR;
+}
+
+// 纯函数：progress 文档 -> {nodes, edges, stats}。不碰 DOM，
+// 可在 node 里单测。data 是 /api/runs/<id>/progress 的返回体
+// {available, progress, hunks}。
+function buildEvidenceGraph(data) {
+  const p = (data && data.progress) || {};
+  const ev = p.evidence || {};
+  const nodes = [];
+  const edges = [];
+  const hunkMap = new Map();
+  for (const h of (data && data.hunks) || []) {
+    hunkMap.set(h.file + "#" + h.hunk, { file: h.file, hunk: h.hunk, header: h.header, status: h.status || "pending" });
+  }
+  for (const h of (ev.hunks || [])) {
+    const k = h.file + "#" + h.hunk;
+    if (!hunkMap.has(k)) hunkMap.set(k, { file: h.file, hunk: h.hunk, header: h.header, status: "pending" });
+  }
+  const verdictsByHunk = new Map();
+  const cited = new Set();
+  const riskCited = new Set();
+  const citedBy = new Map();
+  for (const v of (p.verdicts || [])) {
+    const k = v.file + "#" + v.hunk;
+    if (!verdictsByHunk.has(k)) verdictsByHunk.set(k, []);
+    verdictsByHunk.get(k).push(v);
+    for (const r of (v.report_item_refs || [])) {
+      cited.add(r);
+      if (v.verdict === "risk") riskCited.add(r);
+      if (!citedBy.has(r)) citedBy.set(r, []);
+      citedBy.get(r).push({ id: v.id, verdict: v.verdict, issue: v.issue || "" });
+    }
+  }
+  let latestAnchor = null;
+  let latestSeq = -1;
+  const probedHunks = new Set();
+  const probedItems = new Set();
+  for (const e of (p.events || [])) {
+    if (e.type !== "spot_check") continue;
+    const seq = e.seq || 0;
+    if (seq > latestSeq) { latestSeq = seq; latestAnchor = e.anchor || null; }
+    const a = e.anchor || "";
+    if (a.slice(0, 5) === "hunk:") {
+      const rest = a.slice(5);
+      const i = rest.lastIndexOf(":");
+      if (i > 0) probedHunks.add(rest.slice(0, i) + "#" + rest.slice(i + 1));
+    } else if (a.slice(0, 2) === "R-" || a.slice(0, 2) === "U-") {
+      probedItems.add(a);
+    }
+  }
+  const running = p.status === "running";
+  const hunkNodeByKey = new Map();
+  for (const [k, h] of hunkMap) {
+    const vs = verdictsByHunk.get(k) || [];
+    const risk = vs.some((v) => v.verdict === "risk");
+    const judged = vs.length > 0;
+    const node = {
+      id: "hunk:" + k, type: "hunk", key: k, file: h.file, hunk: h.hunk,
+      header: h.header, label: shortHunkLabel(h.file, h.hunk),
+      status: judged ? "judged" : (probedHunks.has(k) ? "probed" : (h.status || "pending")),
+      risk, judged, active: !!(running && latestAnchor === "hunk:" + h.file + ":" + h.hunk),
+      verdicts: vs, itemCount: 0,
+    };
+    nodes.push(node);
+    hunkNodeByKey.set(k, node);
+  }
+  const addItem = (it, parentId) => {
+    if (!it || !it.id) return;
+    nodes.push({
+      id: it.id, type: "item", parent: parentId,
+      file: it.file, line: it.line, symbol: it.symbol, summary: it.summary,
+      module: it.module, kind: it.kind, confidence: it.confidence,
+      label: it.id, color: graphColorFor(it),
+      cited: cited.has(it.id), riskCited: riskCited.has(it.id),
+      citedBy: citedBy.get(it.id) || [],
+      active: !!(running && latestAnchor === it.id), probed: probedItems.has(it.id),
+    });
+    edges.push({ a: parentId, b: it.id });
+  };
+  for (const h of (ev.hunks || [])) {
+    const hk = "hunk:" + h.file + "#" + h.hunk;
+    const hn = hunkNodeByKey.get(h.file + "#" + h.hunk);
+    for (const it of (h.items || [])) addItem(it, hk);
+    if (hn) hn.itemCount = (h.items || []).length;
+  }
+  const globals = ev.global_items || [];
+  if (globals.length) {
+    nodes.push({ id: "hub:global", type: "hub", label: "全局证据", sub: globals.length + " 条", color: GRAPH_HUB_GLOBAL_COLOR, itemCount: globals.length });
+    for (const g of globals) addItem(g.item, "hub:global");
+  }
+  const unknowns = ev.unknown || [];
+  if (unknowns.length) {
+    nodes.push({ id: "hub:unknown", type: "hub", label: "未知项", sub: unknowns.length + " 条", color: GRAPH_UNKNOWN_COLOR, itemCount: unknowns.length });
+    for (const u of unknowns) {
+      nodes.push({
+        id: u.id, type: "item", parent: "hub:unknown",
+        file: (u.affected_files || [])[0] || "", line: null,
+        symbol: (u.affected_symbols || []).join("、") || "",
+        summary: u.description || "", module: "unknown_scan", kind: "unknown",
+        confidence: "", label: u.id, color: GRAPH_UNKNOWN_COLOR,
+        cited: cited.has(u.id), riskCited: false, citedBy: citedBy.get(u.id) || [],
+        active: !!(running && latestAnchor === u.id), probed: probedItems.has(u.id),
+      });
+      edges.push({ a: "hub:unknown", b: u.id });
+    }
+  }
+  return {
+    nodes, edges,
+    stats: { hunks: hunkMap.size,
+             items: nodes.filter((n) => n.type === "item").length,
+             global: globals.length, unknown: unknowns.length },
+    running, latestAnchor,
+  };
+}
+
+let graphState = null;  // 跨轮询保留：节点位置/缩放/折叠/筛选/选中
+let graphPointerDown = false;
+
+function newGraphState(runId) {
+  return { runId, world: 1200, nodes: new Map(), edges: [],
+           view: { scale: 1, tx: 0, ty: 0 }, fitted: false,
+           collapsed: new Set(), filter: "all", selected: null, hover: null,
+           alpha: 1, raf: 0, running: false, hasData: false, stats: null,
+           legendHTML: "", detailHTML: "" };
+}
+
+function syncGraph(data) {
+  if (!graphState || graphState.runId !== currentRunId) {
+    graphState = newGraphState(currentRunId);
+  }
+  const built = buildEvidenceGraph(data);
+  const nHunks = Math.max(built.stats.hunks, 1);
+  graphState.world = Math.ceil(Math.sqrt(nHunks + 2)) * 520;
+  const seen = new Set();
+  let added = false;
+  const rand = graphRand(graphHash(currentRunId || "run"));
+  for (const n of built.nodes) {
+    seen.add(n.id);
+    let cur = graphState.nodes.get(n.id);
+    if (!cur) {
+      added = true;
+      cur = Object.assign({}, n, { x: 0, y: 0, vx: 0, vy: 0, angle: 0, ring: 60 });
+      graphState.nodes.set(n.id, cur);
+      if (n.type === "hunk" || n.type === "hub") {
+        cur.x = (rand() - 0.5) * graphState.world;
+        cur.y = (rand() - 0.5) * graphState.world;
+      }
+    } else {
+      // 位置保留，只更新状态字段
+      const keep = { x: cur.x, y: cur.y, vx: cur.vx, vy: cur.vy,
+                     angle: cur.angle, ring: cur.ring, placed: cur.placed };
+      Object.assign(cur, n, keep);
+    }
+  }
+  // 报告节点初始位置：环绕自己的 hunk（黄金角散开）
+  const perParent = new Map();
+  for (const n of built.nodes) {
+    if (n.type !== "item") continue;
+    const idx = perParent.get(n.parent) || 0;
+    perParent.set(n.parent, idx + 1);
+    const cur = graphState.nodes.get(n.id);
+    if (cur && !cur.placed) {
+      const parent = graphState.nodes.get(n.parent);
+      // 黄金角螺旋：半径随数量开方增长，密度大致恒定，大簇也不挤
+      const angle = idx * 2.39996 + (graphHash(n.id) % 10) / 10;
+      const ring = 56 + 12 * Math.floor(Math.sqrt(idx));
+      cur.angle = angle; cur.ring = ring;
+      if (parent) {
+        cur.x = parent.x + Math.cos(angle) * ring;
+        cur.y = parent.y + Math.sin(angle) * ring;
+      }
+      cur.placed = true;
+    }
+  }
+  for (const id of Array.from(graphState.nodes.keys())) {
+    if (!seen.has(id)) { graphState.nodes.delete(id); added = true; }
+  }
+  graphState.edges = built.edges.filter((e) => graphState.nodes.has(e.a) && graphState.nodes.has(e.b));
+  graphState.running = built.running;
+  graphState.stats = built.stats;
+  graphState.hasData = true;
+  if (added) graphState.alpha = 1;
+  if (!graphState.fitted) fitGraphView();
+  scheduleGraphDraw();
+}
+
+function graphNodeVisible(n) {
+  if (!graphState) return true;
+  if (n.type === "item" && graphState.collapsed.has(n.parent)) return false;
+  return true;
+}
+function graphNodeDimmed(n) {
+  const st = graphState;
+  if (!st) return false;
+  const f = st.filter;
+  if (f === "all") return false;
+  if (f === "active") {
+    if (n.type === "hunk" || n.type === "hub") return !(n.status === "probed" || n.active);
+    const p = st.nodes.get(n.parent);
+    return !(n.active || n.probed || (p && (p.status === "probed" || p.active)));
+  }
+  if (f === "risk") {
+    if (n.type === "hunk") return !n.risk;
+    if (n.type === "hub") return true;
+    return !n.riskCited;
+  }
+  return false;
+}
+
+function graphStep() {
+  const st = graphState;
+  if (!st) return false;
+  const nodes = Array.from(st.nodes.values());
+  const centers = nodes.filter((n) => n.type !== "item");
+  for (let i = 0; i < centers.length; i++) {
+    for (let j = i + 1; j < centers.length; j++) {
+      const a = centers[i], b = centers[j];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < 300 * 300 && d2 > 0.01) {
+        const d = Math.sqrt(d2);
+        const f = (1 - d / 300) * 2.2;
+        a.vx -= (dx / d) * f; a.vy -= (dy / d) * f;
+        b.vx += (dx / d) * f; b.vy += (dy / d) * f;
+      } else if (d2 <= 0.01) {
+        a.vx += ((graphHash(a.id) % 10) - 5) * 0.2;
+        a.vy += ((graphHash(b.id) % 10) - 5) * 0.2;
+      }
+    }
+  }
+  const byParent = new Map();
+  for (const n of nodes) {
+    if (n.type !== "item" || !graphNodeVisible(n)) continue;
+    if (!byParent.has(n.parent)) byParent.set(n.parent, []);
+    byParent.get(n.parent).push(n);
+  }
+  for (const [parentId, items] of byParent) {
+    const p = st.nodes.get(parentId);
+    if (!p) continue;
+    for (const it of items) {
+      const ax = p.x + Math.cos(it.angle) * it.ring;
+      const ay = p.y + Math.sin(it.angle) * it.ring;
+      it.vx += (ax - it.x) * 0.05;
+      it.vy += (ay - it.y) * 0.05;
+    }
+    // 大簇（>60 条）跳过两两互斥：螺旋排布本身已拉开，O(n^2) 不划算
+    if (items.length > 60) continue;
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const a = items[i], b = items[j];
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < 30 * 30 && d2 > 0.01) {
+          const d = Math.sqrt(d2);
+          const f = (1 - d / 30) * 1.2;
+          a.vx -= (dx / d) * f; a.vy -= (dy / d) * f;
+          b.vx += (dx / d) * f; b.vy += (dy / d) * f;
+        }
+      }
+    }
+  }
+  let maxV = 0;
+  for (const n of nodes) {
+    if (n.drag) continue;
+    if (n.type !== "item") { n.vx += -n.x * 0.0002; n.vy += -n.y * 0.0002; }
+    n.vx *= 0.8; n.vy *= 0.8;
+    n.x += n.vx * st.alpha; n.y += n.vy * st.alpha;
+    const v = Math.abs(n.vx) + Math.abs(n.vy);
+    if (v > maxV) maxV = v;
+  }
+  st.alpha *= 0.985;
+  return maxV > 0.08 && st.alpha > 0.02;
+}
+
+function scheduleGraphDraw() {
+  const st = graphState;
+  if (!st || st.raf) return;
+  const loop = () => {
+    st.raf = 0;
+    if (!graphCanvas() || !currentRunId || st.runId !== currentRunId) return;
+    const moving = graphStep();
+    drawGraph();
+    if (moving) st.raf = requestAnimationFrame(loop);
+  };
+  st.raf = requestAnimationFrame(loop);
+}
+
+function graphCanvas() { return document.getElementById("graph-canvas"); }
+
+function fitGraphView() {
+  const st = graphState;
+  const canvas = graphCanvas();
+  if (!st || !canvas) return;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return;
+  const world = st.world || 1200;
+  st.view.scale = Math.min(1, Math.max(0.15, Math.min(w / (world + 260), h / (world + 260))));
+  st.view.tx = 0; st.view.ty = 0;
+  st.fitted = true;
+}
+
+function graphHit(x, y) {
+  const st = graphState;
+  if (!st) return null;
+  const nodes = Array.from(st.nodes.values()).filter(graphNodeVisible);
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const n = nodes[i];
+    const r = (n.type === "hunk" ? 18 : n.type === "hub" ? 14 : 9) + 6;
+    const dx = x - n.x, dy = y - n.y;
+    if (dx * dx + dy * dy <= r * r) return n;
+  }
+  return null;
+}
+
+function drawGraph() {
+  const st = graphState;
+  const canvas = graphCanvas();
+  if (!st || !canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return;
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  const s = st.view.scale;
+  ctx.save();
+  ctx.translate(w / 2 + st.view.tx, h / 2 + st.view.ty);
+  ctx.scale(s, s);
+  const nodes = Array.from(st.nodes.values());
+  const visible = nodes.filter(graphNodeVisible);
+  const visSet = new Set(visible.map((n) => n.id));
+  ctx.lineWidth = 1.2 / s;
+  for (const e of st.edges) {
+    const a = st.nodes.get(e.a), b = st.nodes.get(e.b);
+    if (!a || !b || !visSet.has(a.id) || !visSet.has(b.id)) continue;
+    const dim = graphNodeDimmed(a) || graphNodeDimmed(b);
+    ctx.strokeStyle = dim ? "rgba(209,213,219,0.25)" : "#d1d5db";
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+  const showItemLabels = s >= 1.1 || nodes.filter((n) => n.type === "item").length <= 80;
+  for (const n of visible) {
+    const dim = graphNodeDimmed(n);
+    ctx.globalAlpha = dim ? 0.12 : 1;
+    const r = n.type === "hunk" ? 18 : n.type === "hub" ? 14 : (n.cited || n.active ? 9 : 7);
+    if (n.active) {
+      ctx.strokeStyle = "rgba(37,99,235,0.45)";
+      ctx.lineWidth = 3 / s;
+      ctx.beginPath(); ctx.arc(n.x, n.y, r + 7, 0, Math.PI * 2); ctx.stroke();
+    }
+    if (n.type === "hunk") {
+      ctx.fillStyle = n.status === "judged" ? "#dcfce7" : n.status === "probed" ? "#dbeafe" : "#f3f4f6";
+      ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = n.risk ? "#dc2626" : n.status === "judged" ? "#166534" : n.status === "probed" ? "#2563eb" : "#9ca3af";
+      ctx.lineWidth = (n.risk ? 3 : 1.6) / s;
+      ctx.stroke();
+    } else if (n.type === "hub") {
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = n.color || GRAPH_FALLBACK_COLOR;
+      ctx.lineWidth = 2 / s;
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = n.color || GRAPH_FALLBACK_COLOR;
+      ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, Math.PI * 2); ctx.fill();
+      if (n.cited) {
+        ctx.strokeStyle = "#d97706";
+        ctx.lineWidth = 2 / s;
+        ctx.stroke();
+      }
+      if (n.probed && !n.cited) {
+        ctx.strokeStyle = "#2563eb";
+        ctx.lineWidth = 1.6 / s;
+        ctx.stroke();
+      }
+    }
+    if (st.selected === n.id) {
+      ctx.strokeStyle = "#1f2937";
+      ctx.lineWidth = 2 / s;
+      ctx.beginPath(); ctx.arc(n.x, n.y, r + 4, 0, Math.PI * 2); ctx.stroke();
+    }
+    const collapsedCount = (n.type === "hunk" || n.type === "hub") && st.collapsed.has(n.type === "hunk" ? n.key : n.id) ? (n.itemCount || 0) : 0;
+    if (collapsedCount > 0) {
+      ctx.fillStyle = "#374151";
+      ctx.beginPath(); ctx.arc(n.x + r * 0.7, n.y - r * 0.7, 9 / s * 1.4, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "600 " + (10 / s) + "px sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(String(collapsedCount), n.x + r * 0.7, n.y - r * 0.7);
+    }
+    const showLabel = n.type !== "item" || showItemLabels
+      || st.hover === n.id || st.selected === n.id || n.active || n.cited;
+    if (showLabel) {
+      ctx.fillStyle = n.type === "item" ? "#374151" : "#1f2937";
+      ctx.font = (n.type === "item" ? "" : "600 ") + (n.type === "item" ? 10 : 12) / s + "px " + (n.type === "item" ? "monospace" : "sans-serif");
+      ctx.textAlign = "center"; ctx.textBaseline = "top";
+      const label = n.type === "hub" ? n.label + "（" + (n.itemCount || 0) + "）" : n.label;
+      ctx.fillText(label, n.x, n.y + r + 5 / s);
+    }
+  }
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+function graphTipHTML(n) {
+  if (n.type === "hunk") {
+    const vs = (n.verdicts || []).map((v) => `${esc(v.issue || v.verdict)}（${v.verdict === "risk" ? "有风险" : v.verdict === "not_risk" ? "无风险" : "未判定"}）`).join("；") || "暂无结论";
+    return `<strong>${esc(n.file || "")} #${esc(String(n.hunk))}</strong><br><span class="muted mono">${esc(n.header || "")}</span><br>状态：${esc(n.status)}${n.risk ? " · 有风险" : ""} · 报告 ${n.itemCount || 0} 条<br>${vs}`;
+  }
+  if (n.type === "hub") return `<strong>${esc(n.label)}</strong><br>${esc(n.sub || "")}`;
+  const tag = [n.module, n.kind].filter(Boolean).join(" / ");
+  return `<strong class="mono">${esc(n.id)}</strong>${tag ? ` [${esc(tag)}]` : ""}<br>${esc(n.file || "")}${n.line != null ? ":" + esc(String(n.line)) : ""}${n.symbol ? " · " + esc(n.symbol) : ""}<br>${esc(n.summary || "")}${n.cited ? "<br>已被判决引用" : ""}`;
+}
+
+function showGraphTip(n, cx, cy) {
+  const tip = document.getElementById("graph-tip");
+  const wrap = document.querySelector(".graph-wrap");
+  if (!tip || !wrap) return;
+  tip.innerHTML = graphTipHTML(n);
+  tip.style.display = "block";
+  const wr = wrap.getBoundingClientRect();
+  let left = cx + 14, top = cy + 14;
+  if (left + 340 > wr.width) left = Math.max(0, cx - 354);
+  if (top + 140 > wr.height) top = Math.max(0, cy - 150);
+  tip.style.left = left + "px";
+  tip.style.top = top + "px";
+}
+function hideGraphTip() {
+  const tip = document.getElementById("graph-tip");
+  if (tip) tip.style.display = "none";
+}
+
+function renderGraphDetail(n) {
+  const st = graphState;
+  const el = document.getElementById("graph-detail");
+  if (!el) return;
+  let html = "";
+  if (!n) {
+    html = `<p class="muted">点一个节点看详情；点 hunk 收起 / 展开它的报告节点；滚轮缩放，拖动画布平移，双击空白处重置视图。</p>`;
+  } else if (n.type === "hunk") {
+    const vs = (n.verdicts || []).map((v) => {
+      const vb = v.verdict === "risk" ? `<span class="badge b-risk">有风险</span>`
+        : v.verdict === "not_risk" ? `<span class="badge b-safe">无风险</span>`
+        : `<span class="badge b-undet">未判定</span>`;
+      const refs = (v.report_item_refs || []).map((r) => `<span class="chip">${esc(r)}</span>`).join("");
+      return `<div>${v.issue ? `<strong>${esc(v.issue)}</strong> ` : ""}${vb}${v.reason ? `<br>${esc(v.reason)}` : ""}${refs ? `<br>${refs}` : ""}</div>`;
+    }).join("<hr>") || `<span class="muted">暂无结论</span>`;
+    html = `<dl class="kv"><dt>hunk</dt><dd class="mono">${esc(n.file || "")} #${esc(String(n.hunk))}</dd><dt>状态</dt><dd>${esc(n.status)}${n.risk ? " · 有风险" : ""} · 报告 ${n.itemCount || 0} 条</dd></dl>${vs}`;
+  } else if (n.type === "hub") {
+    html = `<dl class="kv"><dt>${esc(n.label)}</dt><dd>${esc(n.sub || "")}。条目明细见上方「评审进展」表格。</dd></dl>`;
+  } else {
+    const tag = [n.module, n.kind].filter(Boolean).join(" / ");
+    const by = (n.citedBy || []).map((c) => `${esc(c.id)}（${c.verdict === "risk" ? "有风险" : c.verdict} ${esc(c.issue || "")}）`).join("、") || "—";
+    html = `<dl class="kv"><dt>报告条目</dt><dd class="mono">${esc(n.id)}</dd><dt>类型</dt><dd>${esc(tag)}${n.confidence ? ` · ${esc(n.confidence)}` : ""}</dd><dt>位置</dt><dd class="mono">${esc(n.file || "")}${n.line != null ? ":" + esc(String(n.line)) : ""}${n.symbol ? " · " + esc(n.symbol) : ""}</dd><dt>摘要</dt><dd>${esc(n.summary || "")}</dd><dt>被判决引用</dt><dd>${by}</dd></dl>`;
+  }
+  st.detailHTML = html;
+  el.innerHTML = html;
+}
+
+function renderGraphToolbar() {
+  const sec = document.getElementById("graph-section");
+  if (!sec || !graphState) return;
+  sec.querySelectorAll("[data-gfilter]").forEach((b) => {
+    b.className = b.dataset.gfilter === graphState.filter ? "" : "secondary";
+  });
+  const count = document.getElementById("graph-count");
+  if (count && graphState.stats) {
+    const s = graphState.stats;
+    count.textContent = `${s.hunks} hunk · ${s.items} 报告条目 · 全局 ${s.global} · 未知 ${s.unknown}`;
+  }
+}
+
+function updateGraphLegend() {
+  const st = graphState;
+  const el = document.getElementById("graph-legend");
+  if (!st || !el) return;
+  const kinds = new Map();
+  for (const n of st.nodes.values()) {
+    if (n.type === "item" && n.kind && !kinds.has(n.kind)) kinds.set(n.kind, n.color);
+  }
+  const chips = Array.from(kinds).map(([k, c]) => `<span><span class="sw" style="background:${esc(c)}"></span>${esc(k)}</span>`).join("");
+  const html = `${chips}<span class="muted">圆环金边 = 被判决引用 · 蓝边 = 被定点核对探过 · 红边 hunk = 有风险 · 发光 = 正在核对</span>`;
+  st.legendHTML = html;
+  el.innerHTML = html;
+}
+
+function graphClickNode(n) {
+  const st = graphState;
+  if (!st) return;
+  if (n.type === "hunk") {
+    const key = n.key;
+    if (st.collapsed.has(key)) st.collapsed.delete(key); else st.collapsed.add(key);
+    st.alpha = 0.6;
+    scheduleGraphDraw();
+  } else if (n.type === "hub") {
+    if (st.collapsed.has(n.id)) st.collapsed.delete(n.id); else st.collapsed.add(n.id);
+    st.alpha = 0.6;
+    scheduleGraphDraw();
+  }
+  st.selected = n.id;
+  renderGraphDetail(n);
+  drawGraph();
+}
+
+function initGraphCanvas() {
+  const canvas = graphCanvas();
+  const st = graphState;
+  if (!canvas || !st) return;
+  let drag = null;
+  let downAt = null;
+  const toWorld = (e) => {
+    const rect = canvas.getBoundingClientRect();
+    return { x: (e.clientX - rect.left - rect.width / 2 - st.view.tx) / st.view.scale,
+             y: (e.clientY - rect.top - rect.height / 2 - st.view.ty) / st.view.scale,
+             cx: e.clientX - rect.left, cy: e.clientY - rect.top };
+  };
+  canvas.addEventListener("pointerdown", (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    graphPointerDown = true;
+    const w = toWorld(e);
+    const hit = graphHit(w.x, w.y);
+    downAt = { x: e.clientX, y: e.clientY, moved: 0 };
+    if (hit) { drag = { node: hit }; hit.drag = true; }
+    else { drag = { pan: true, sx: e.clientX, sy: e.clientY, tx: st.view.tx, ty: st.view.ty }; }
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    const w = toWorld(e);
+    if (drag && drag.node) {
+      drag.node.x = w.x; drag.node.y = w.y; drag.node.vx = 0; drag.node.vy = 0;
+      if (downAt) downAt.moved = Math.max(downAt.moved, Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y));
+      drawGraph();
+    } else if (drag && drag.pan) {
+      st.view.tx = drag.tx + (e.clientX - drag.sx);
+      st.view.ty = drag.ty + (e.clientY - drag.sy);
+      if (downAt) downAt.moved = Math.max(downAt.moved, Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y));
+      drawGraph();
+    } else {
+      const hit = graphHit(w.x, w.y);
+      const hitId = hit ? hit.id : null;
+      canvas.style.cursor = hit ? "pointer" : "grab";
+      if (hit) showGraphTip(hit, w.cx, w.cy); else hideGraphTip();
+      if (hitId !== st.hover) { st.hover = hitId; drawGraph(); }
+    }
+  });
+  const endDrag = () => {
+    graphPointerDown = false;
+    const wasClick = downAt && downAt.moved < 5;
+    if (drag && drag.node) {
+      drag.node.drag = false;
+      if (wasClick) graphClickNode(drag.node);
+    }
+    drag = null; downAt = null;
+    hideGraphTip();
+  };
+  canvas.addEventListener("pointerup", endDrag);
+  canvas.addEventListener("pointercancel", endDrag);
+  canvas.addEventListener("pointerleave", () => { if (!drag) hideGraphTip(); });
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const cx = e.clientX - rect.left, cy = e.clientY - rect.top;
+    const factor = Math.exp(-e.deltaY * 0.0012);
+    const ns = Math.min(4, Math.max(0.15, st.view.scale * factor));
+    const wx = (cx - rect.width / 2 - st.view.tx) / st.view.scale;
+    const wy = (cy - rect.height / 2 - st.view.ty) / st.view.scale;
+    st.view.tx = cx - rect.width / 2 - wx * ns;
+    st.view.ty = cy - rect.height / 2 - wy * ns;
+    st.view.scale = ns;
+    drawGraph();
+  }, { passive: false });
+  canvas.addEventListener("dblclick", (e) => {
+    const w = toWorld(e);
+    if (!graphHit(w.x, w.y)) { fitGraphView(); drawGraph(); }
+  });
+}
+
+function initGraphSection() {
+  const sec = $("graph-section");
+  if (!sec || !currentRunId) return;
+  if (!graphState || graphState.runId !== currentRunId) {
+    graphState = newGraphState(currentRunId);
+  }
+  sec.innerHTML = `<div class="graph-toolbar">
+      <button data-gfilter="all">全部</button>
+      <button data-gfilter="active" class="secondary">正在审</button>
+      <button data-gfilter="risk" class="secondary">已判风险</button>
+      <button data-gcollapse="all" class="secondary">全部收起</button>
+      <button data-gcollapse="none" class="secondary">全部展开</button>
+      <button data-greset="1" class="secondary">重置视图</button>
+      <span class="muted" id="graph-count"></span>
+    </div>
+    <div class="graph-legend" id="graph-legend">${graphState.legendHTML || ""}</div>
+    <div class="graph-wrap"><canvas id="graph-canvas"></canvas><div class="graph-tip" id="graph-tip"></div></div>
+    <div class="graph-detail" id="graph-detail">${graphState.detailHTML || `<p class="muted">点一个节点看详情；点 hunk 收起 / 展开它的报告节点；滚轮缩放，拖动画布平移，双击空白处重置视图。</p>`}</div>`;
+  renderGraphToolbar();
+  sec.querySelectorAll("[data-gfilter]").forEach((b) => {
+    b.addEventListener("click", () => {
+      graphState.filter = b.dataset.gfilter;
+      renderGraphToolbar();
+      drawGraph();
+    });
+  });
+  sec.querySelectorAll("[data-gcollapse]").forEach((b) => {
+    b.addEventListener("click", () => {
+      if (b.dataset.gcollapse === "all") {
+        for (const n of graphState.nodes.values()) {
+          if (n.type === "hunk") graphState.collapsed.add(n.key);
+          if (n.type === "hub") graphState.collapsed.add(n.id);
+        }
+      } else {
+        graphState.collapsed.clear();
+      }
+      graphState.alpha = 0.6;
+      scheduleGraphDraw();
+    });
+  });
+  sec.querySelectorAll("[data-greset]").forEach((b) => {
+    b.addEventListener("click", () => { fitGraphView(); drawGraph(); });
+  });
+  initGraphCanvas();
+  if (graphState.hasData) { updateGraphLegend(); drawGraph(); }
+}
+
+function updateGraphSection(data) {
+  const sec = $("graph-section");
+  if (!sec || !currentRunId) return;
+  if (!data || !data.available || !data.progress) {
+    if (!graphState || graphState.runId !== currentRunId || !graphState.hasData) {
+      sec.innerHTML = `<p class="muted">暂无进展记录（评审尚未进入 AI 评审阶段，或该运行开始于可视化上线前）。</p>`;
+    }
+    return;
+  }
+  if (!graphState || graphState.runId !== currentRunId || !graphCanvas()) {
+    initGraphSection();
+  }
+  syncGraph(data);
+  updateGraphLegend();
+  renderGraphToolbar();
+  drawGraph();
 }
 
 // ---- gate ----
@@ -1235,6 +1945,7 @@ function backToList() {
 }
 function tick() {
   if (!$("autorefresh").checked) return;
+  if (graphPointerDown) return;  // 别在拖图谱时重建画布
   if (currentRunId) loadDetail(); else loadList();
 }
 $("btn-refresh").addEventListener("click", tick);

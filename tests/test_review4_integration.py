@@ -164,6 +164,65 @@ class TestEndToEndMockModel(unittest.TestCase):
                                           "path": ".."})
             self.assertFalse(result["ok"])
 
+    def test_spot_check_report_anchor_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = [f"line {i} content" for i in range(1, 61)]
+            lines[29] = "line 30 NEEDLE here"
+            (Path(tmp) / "a.ts").write_text("\n".join(lines))
+            items = {"R-001": {"id": "R-001", "file": "a.ts", "line": 30}}
+            result = run_spot_check(tmp, {"anchor": "R-001", "kind": "read"},
+                                    items)
+            self.assertTrue(result["ok"])
+            # Default window: item line +-25 -> lines 5..55.
+            self.assertIn("line 30 NEEDLE here", result["output"])
+            self.assertIn("line 5 content", result["output"])
+            self.assertIn("line 55 content", result["output"])
+            self.assertNotIn("line 56 content", result["output"])
+            self.assertNotIn("line 4 content", result["output"])
+
+    def test_spot_check_report_anchor_rg_scoped_to_item_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "a.ts").write_text("needle in a\n")
+            (Path(tmp) / "b.ts").write_text("needle in b\n")
+            items = {"R-001": {"id": "R-001", "file": "a.ts", "line": 1}}
+            result = run_spot_check(tmp, {"anchor": "R-001", "kind": "rg",
+                                          "pattern": "needle"}, items)
+            self.assertTrue(result["ok"])
+            # rg with a single-file scope prints "line:match" (no file
+            # prefix): the a.ts match is there, the b.ts one is not.
+            self.assertIn("needle in a", result["output"])
+            self.assertNotIn("needle in b", result["output"])
+
+    def test_spot_check_report_anchor_no_location(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "a.ts").write_text("x\n")
+            items = {"R-001": {"id": "R-001"}}
+            result = run_spot_check(tmp, {"anchor": "R-001", "kind": "read"},
+                                    items)
+            self.assertFalse(result["ok"])
+            self.assertIn("file", result["error"])
+            items = {"R-001": {"id": "R-001", "file": "a.ts"}}
+            result = run_spot_check(tmp, {"anchor": "R-001", "kind": "read"},
+                                    items)
+            self.assertFalse(result["ok"])
+            self.assertIn("line", result["error"])
+            # rg only needs the file, not a line.
+            result = run_spot_check(tmp, {"anchor": "R-001", "kind": "rg",
+                                          "pattern": "x"}, items)
+            self.assertTrue(result["ok"])
+
+    def test_spot_check_report_anchor_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_spot_check(tmp, {"anchor": "R-999", "kind": "read"},
+                                    {"R-001": {"id": "R-001", "file": "a.ts",
+                                               "line": 1}})
+            self.assertFalse(result["ok"])
+            self.assertIn("unknown report item", result["error"])
+            # No items map at all: same clean error.
+            result = run_spot_check(tmp, {"anchor": "R-001", "kind": "read"})
+            self.assertFalse(result["ok"])
+            self.assertIn("unknown report item", result["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -133,14 +133,46 @@ def real_snapshot_fn(*, repo, base, head, snapshot_dir):
                            worktree_parent=str(snapshot_dir))
 
 
-def run_spot_check(snapshot_dir, request) -> dict:
+def run_spot_check(snapshot_dir, request, items_by_id=None) -> dict:
     """Execute one reviewer spot check against the frozen snapshot.
 
     request: {"anchor", "kind" ("read"|"rg"), "path"?, "pattern"?,
     "start_line"?, "end_line"?}. Returns {"ok", "output", "error"}.
     Paths are confined to the snapshot: anything escaping it is refused.
     Output is bounded (4000 chars); rg matches are capped at 50 lines.
+
+    A report anchor (R-xxx) resolves against items_by_id (id -> report
+    item dict, as built by the runner from the fact-engine report):
+    read defaults to the item's file, item line +-25; rg without a path
+    searches only the item's file. An anchor naming no known item, or
+    an item without the location the kind needs (read: file + line;
+    rg: file), is a clean ok=False.
     """
+    request = dict(request or {})
+    anchor = request.get("anchor")
+    if isinstance(anchor, str) and anchor.startswith("R-"):
+        item = (items_by_id or {}).get(anchor)
+        if not isinstance(item, dict):
+            return {"ok": False, "output": "",
+                    "error": f"unknown report item {anchor!r}"}
+        item_file = item.get("file")
+        if not item_file:
+            return {"ok": False, "output": "",
+                    "error": f"report item {anchor!r} has no file to check"}
+        if request.get("kind") == "read":
+            if not request.get("path"):
+                request["path"] = item_file
+            if request.get("start_line") is None \
+                    and request.get("end_line") is None:
+                line = item.get("line")
+                if not isinstance(line, int):
+                    return {"ok": False, "output": "",
+                            "error": f"report item {anchor!r} has no line to read"}
+                request["start_line"] = line - 25
+                request["end_line"] = line + 25
+        elif request.get("kind") == "rg":
+            if not request.get("path"):
+                request["path"] = item_file
     kind = (request or {}).get("kind")
     base = Path(snapshot_dir).resolve()
     try:
@@ -589,10 +621,18 @@ class Runner:
                 # progress file. Only the real Reviewer uses these;
                 # fakes ignore them.
                 snap_dir = record.snapshot.get("snapshot_dir") or ""
+                # Report items by id, so the reviewer may anchor a spot
+                # check to one (R-xxx): run_spot_check resolves the
+                # item's file/line. Only the real Reviewer uses these;
+                # fakes ignore them.
+                items_by_id = {it.get("id"): it
+                               for it in (report_dict.get("items") or [])
+                               if isinstance(it, dict) and it.get("id")}
                 try:
                     self.reviewer.spot_check = recording_spot_check(
                         progress,
-                        lambda req, _d=snap_dir: run_spot_check(_d, req))
+                        lambda req, _d=snap_dir, _m=items_by_id:
+                            run_spot_check(_d, req, _m))
                 except (AttributeError, TypeError):
                     pass
                 if self.require_approval and self._approval_gate(
