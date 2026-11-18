@@ -112,3 +112,118 @@ def resolve_base_head(repo, base: str, head: str) -> tuple[str, str]:
     ensure_commit(path, base_sha)
     ensure_commit(path, head_sha)
     return base_sha, head_sha
+
+
+def parse_gitlab_mr(url):
+    """Parse a GitLab MR URL without accepting credentials or URL parameters."""
+    from urllib.parse import urlsplit, unquote
+    if not isinstance(url, str):
+        raise ValueError('请输入完整的 GitLab MR 链接')
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        raise ValueError('GitLab MR 链接无效') from None
+    match = re.fullmatch(r'/(.+)/-/merge_requests/([1-9][0-9]*)/?', parts.path)
+    if (parts.scheme not in ('http', 'https') or not parts.hostname or
+            parts.username or parts.password or parts.query or parts.fragment or not match):
+        raise ValueError('请输入不含账号、查询参数或片段的 GitLab MR 链接')
+    project = unquote(match.group(1))
+    if any(part in ('', '.', '..') for part in project.split('/')) or any(c in project for c in ('\\', '\n', '\r')):
+        raise ValueError('MR 项目路径无效')
+    return parts, project, match.group(2)
+
+
+def load_gitlab_mr(repo, url, token):
+    """Resolve immutable GitLab diff refs, matching the target repository origin.
+
+    Fetch absent objects from origin without changing local branches. The API
+    token is never included in a URL, git argv, error, or persisted config.
+    """
+    import base64
+    import json
+    import os
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    parts, project, iid = parse_gitlab_mr(url)
+    if parts.scheme != 'https':
+        raise ValueError('GitLab MR 链接必须使用 HTTPS，以保护 Access Token')
+    if not isinstance(token, str) or not token.strip() or any(c in token for c in '\r\n'):
+        raise ValueError('请填写有效的 GitLab Access Token')
+    token = token.strip()
+    repo = ensure_git_repo(repo)
+    remote = run_git(repo, ['remote', 'get-url', 'origin'])
+    parsed = urllib.parse.urlsplit(remote)
+    if parsed.scheme in ('http', 'https', 'ssh') and parsed.hostname:
+        host, path = parsed.hostname, parsed.path.lstrip('/')
+        remote_port = parsed.port
+    else:
+        match = re.fullmatch(r'(?:[^@/]+@)?([^:/]+):(.+)', remote)
+        if not match:
+            raise ValueError('无法识别本地仓库 origin 的 GitLab 地址')
+        host, path, remote_port = match.group(1), match.group(2), None
+    if host.lower() != parts.hostname.lower() or path.removesuffix('.git').rstrip('/') != project.rstrip('/'):
+        raise ValueError('MR 链接与本地仓库 origin 不匹配')
+    if parsed.scheme in ('http', 'https') and (parsed.scheme != parts.scheme or remote_port != parts.port):
+        raise ValueError('MR 链接与 origin 的协议或端口不匹配')
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    endpoint = urllib.parse.urlunsplit((parts.scheme, parts.netloc,
+        '/api/v4/projects/' + urllib.parse.quote(project, safe='') + '/merge_requests/' + iid, '', ''))
+    request = urllib.request.Request(endpoint, headers={'Accept': 'application/json', 'PRIVATE-TOKEN': token})
+    try:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=20) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f'GitLab 返回 HTTP {exc.code}；请检查 MR 链接及访问权限') from None
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        raise ValueError('无法读取 GitLab MR；请检查网络、链接和访问权限') from None
+    if not isinstance(data, dict) or not isinstance(data.get('diff_refs'), dict):
+        raise ValueError('GitLab 尚未提供完整 diff 快照，请稍后重试')
+    refs = data['diff_refs']
+    base = validate_sha(refs.get('base_sha'), 'GitLab diff base SHA')
+    head = validate_sha(refs.get('head_sha'), 'GitLab diff head SHA')
+
+    def exists(sha):
+        return subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', sha + '^{commit}'],
+                              capture_output=True, timeout=30).returncode == 0
+
+    if not exists(base) or not exists(head):
+        env = os.environ.copy()
+        env['GIT_TERMINAL_PROMPT'] = '0'
+        # HTTPS authentication is scoped to the matching origin. SSH uses
+        # the user's normal SSH credentials; the token remains API-only.
+        if parsed.scheme in ('http', 'https'):
+            header = base64.b64encode(('oauth2:' + token).encode()).decode()
+            env['GIT_CONFIG_COUNT'] = '2'
+            env['GIT_CONFIG_KEY_0'] = 'http.' + urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, '', '')) + '.extraheader'
+            env['GIT_CONFIG_VALUE_0'] = 'Authorization: Basic ' + header
+            env['GIT_CONFIG_KEY_1'] = 'http.followRedirects'
+            env['GIT_CONFIG_VALUE_1'] = 'false'
+        def fetch(ref):
+            try:
+                return subprocess.run(['git', '-C', str(repo), '-c', 'core.hooksPath=/dev/null',
+                    'fetch', '--no-tags', '--no-write-fetch-head', 'origin', ref],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=180, env=env).returncode == 0
+            except (subprocess.TimeoutExpired, OSError):
+                return False
+        if not exists(head):
+            fetch('refs/merge-requests/' + iid + '/head')
+        for sha in (base, head):
+            if not exists(sha):
+                fetch(sha)
+        if not exists(base) or not exists(head):
+            raise ValueError('无法获取 GitLab 固定提交；请检查仓库访问权限或先获取对应 Git 对象')
+    # The runner uses git diff base...head. Verify it resolves to GitLab's
+    # exact diff base, rather than silently reviewing a different range.
+    actual_base = run_git(repo, ['merge-base', base, head])
+    if actual_base != base:
+        raise ValueError('GitLab diff base 不是 head 的祖先，无法按固定快照生成评审 diff')
+    return {'url': url.strip().rstrip('/'), 'base_sha': base, 'head_sha': head,
+            'title': str(data.get('title') or '')[:1000],
+            'description': str(data.get('description') or '')[:100000]}

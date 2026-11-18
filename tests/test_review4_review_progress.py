@@ -470,13 +470,13 @@ class TestProgressEndpoint(unittest.TestCase):
 class TestProgressUI(unittest.TestCase):
     def test_index_has_progress_section(self):
         text = UI_PATH.read_text(encoding="utf-8")
-        self.assertIn("progress-section", text)
         self.assertIn("/progress", text)
-        self.assertIn("评审进展", text)
-        self.assertIn("loadProgressSection", text)
-        # The honesty note: verdicts are not streamed one by one.
-        self.assertIn("跑完前没有逐条结论", text)
-        self.assertIn("评审进展（实时）", text)
+        self.assertIn("证据与进展", text)
+        self.assertIn("定点核查事件表示模型实际请求过核查", text)
+        self.assertIn("最终结论在评审结束后显示", text)
+        self.assertIn("renderGraph", text)
+        self.assertIn("<canvas id=\"evidence-canvas\"", text)
+        self.assertIn("getContext('2d')", text)
 
 
 if __name__ == "__main__":

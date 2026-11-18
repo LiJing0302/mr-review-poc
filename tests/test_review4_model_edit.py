@@ -694,9 +694,9 @@ class TestEditEndpoint(unittest.TestCase):
         status, body = self._request("GET", "/")
         self.assertEqual(status, 200)
         text = body.decode("utf-8")
-        self.assertIn("编辑模型", text)
+        self.assertIn("管理模型服务", text)
         self.assertIn("恢复默认", text)
-        self.assertIn("已覆盖", text)
+        self.assertIn("密钥已配置", text)
         self.assertIn('type="password"', text)
 
 

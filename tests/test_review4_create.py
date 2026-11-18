@@ -379,7 +379,7 @@ class TestCreateEndpoint(unittest.TestCase):
         text = body.decode("utf-8")
         self.assertIn("新建评审", text)
         self.assertIn("人工审批", text)
-        self.assertIn("merge SHA", text)
+        self.assertIn("merge commit SHA", text)
 
 
 # ---------------------------------------------------------------- runner/trigger

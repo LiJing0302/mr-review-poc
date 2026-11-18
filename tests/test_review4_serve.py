@@ -100,7 +100,7 @@ class TestServe(unittest.TestCase):
         status, body = self._request("GET", "/")
         self.assertEqual(status, 200)
         text = body.decode("utf-8")
-        self.assertIn("review-4 评审管理", text)
+        self.assertIn("Review Studio · 评审管理", text)
         self.assertNotIn("http://", text)  # no external URLs (offline UI)
 
     def test_list_runs(self):

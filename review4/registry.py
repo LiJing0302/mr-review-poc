@@ -143,6 +143,8 @@ class RunRegistry:
             "require_approval": (extra or {}).get("require_approval"),
             "created_via": (extra or {}).get("created_via"),
             "merge_sha": (extra or {}).get("merge_sha"),
+            "mr_url": (extra or {}).get("mr_url"),
+            "mr_title": (extra or {}).get("mr_title"),
             "status": status,
             "current_stage": None,
             "started_at": runtime.now(),

@@ -172,9 +172,9 @@ class TestReviewConclusion(unittest.TestCase):
         status, body = self._request("GET", "/")
         self.assertEqual(status, 200)
         text = body.decode("utf-8")
-        self.assertIn("AI 评审结论", text)
-        self.assertIn("<th>结论</th>", text)
-        self.assertIn("未判定", text)
+        self.assertIn("评审结论", text)
+        self.assertIn("data-verdict", text)
+        self.assertIn("待确认", text)
 
 
 if __name__ == "__main__":

@@ -586,7 +586,7 @@ class _Handler(BaseHTTPRequestHandler):
         """
         body = self._read_json_body()
         mode = body.get("mode") or "merge"
-        if mode not in ("merge", "base_head"):
+        if mode not in ("merge", "base_head", "gitlab"):
             return self._send_json(400, {"error": f"未知的创建方式：{mode}"})
         repo_raw = body.get("repo") or str(self.server.repo)
         provider = body.get("provider") or self.server.default_provider
@@ -599,8 +599,13 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(require_approval, bool):
             require_approval = str(require_approval).lower() in (
                 "1", "true", "yes", "on")
+        mr_info = None
         try:
-            if mode == "merge":
+            if mode == "gitlab":
+                mr_info = mrcreate.load_gitlab_mr(repo_raw, body.get("mr_url"), body.get("gitlab_token"))
+                base, head = mr_info["base_sha"], mr_info["head_sha"]
+                merge_sha = None
+            elif mode == "merge":
                 text = body.get("merge_sha")
                 if not isinstance(text, str):
                     text = body.get("merge_text") or ""
@@ -646,7 +651,9 @@ class _Handler(BaseHTTPRequestHandler):
                   "output_dir": str(run_dir)},
             status="starting",
             extra={"require_approval": require_approval,
-                   "created_via": "dashboard", "merge_sha": merge_sha})
+                   "created_via": "dashboard", "merge_sha": merge_sha,
+                   "mr_url": mr_info["url"] if mr_info else None,
+                   "mr_title": mr_info["title"] if mr_info else None})
         argv = [sys.executable, "-m", "review4.run", "run",
                 "--repo", str(repo), "--base", base, "--head", head,
                 "--provider", provider, "--model", model,
@@ -659,6 +666,11 @@ class _Handler(BaseHTTPRequestHandler):
             models_path = run_dir / "models.json"
             runtime.write_json(models_path, merged_config)
             argv += ["--models-config", str(models_path)]
+        if mr_info:
+            description_path = run_dir / "mr-description.txt"
+            description_path.write_text(mr_info["description"], encoding="utf-8")
+            description_path.chmod(0o600)
+            argv += ["--mr-description", str(description_path)]
         if require_approval:
             argv.append("--require-approval")
         try:
