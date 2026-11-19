@@ -103,6 +103,13 @@ class TestServe(unittest.TestCase):
         self.assertIn("Review Studio · 评审管理", text)
         self.assertNotIn("http://", text)  # no external URLs (offline UI)
 
+    def test_npm_install_log_is_available_and_log_kind_is_restricted(self):
+        (self.runs_root / 'run1' / 'npm-ci.log').write_text('install output\n')
+        status, data = self._request('GET', '/api/runs/run1/log?kind=npm')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['lines'], ['install output'])
+        self.assertEqual(self._request('GET', '/api/runs/run1/log?kind=other')[0], 400)
+
     def test_list_runs(self):
         status, data = self._request("GET", "/api/runs")
         self.assertEqual(status, 200)

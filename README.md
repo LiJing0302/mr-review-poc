@@ -195,3 +195,28 @@ Agent 1 的工具探索请求通过 Prompt 明确 JSON 字段协议，不携带 
 - `model_capabilities.json` 是平台模型能力默认值；可在本机 `config/model-capabilities.json` 按供应商和模型覆盖 `thinking_control`。仅对已验证支持顶层 `enable_thinking` 的 Chat Completions 接口配置 `chat_completions_enable_thinking`；配置错误可能导致供应商拒绝请求。有效能力参与运行身份。
 - `review_eval.py --reference <案例文件>` 可选择其他固定快照的人工标注样本；`collect_graph_benchmark.py --reference <图样本>` 从样本 `symbols` 读取待查询符号。评测数据仅是人工对照，不自动判定模型是否正确。
 - 根目录搜索的正则检查只拦截部分常见误操作，不覆盖全部命令和工具，也不构成只读权限或沙箱。预算观察只计量和告警，不是硬限制。
+
+### GitLab MR 自动评审
+
+自动编排器和 8766 工作台独立运行，共享运行目录与 SQLite 队列。复制示例并在本机填写密钥：
+
+```bash
+cp .env.example .env
+chmod 600 .env
+```
+
+在 `.env` 中设置 `GITLAB_TOKEN`，以及所选模型的密钥（例如 `HAIER_MODEL_API_KEY`）。启动编排器时会自动读取项目根目录的 `.env`：
+
+```bash
+python3 -m review4.automation
+```
+
+8766 工作台通过 `python3 -m review4.serve` 启动时也会读取同一个 `.env`，用于显示模型密钥状态和手动评审。两个进程需分别重启才能读取修改后的文件。也可在各自命令中使用 `--env-file /本机路径/文件` 指定其他文件。文件使用 `KEY=值` 格式，支持单引号、双引号、注释和 `export KEY=值`；不会执行命令或展开变量。已有进程环境变量优先于文件中的同名配置。修改文件后需重启编排器；`.env` 已被 Git 忽略，不要将其他包含密钥的文件提交到仓库。
+
+在工作台“自动评审”中添加 GitLab **项目地址**、Token 环境变量名和模型。本地仓库路径可留空：编排器首次扫描时会将项目的 `master` 分支克隆并检出到本项目的 `config/gitlab-repositories/` 目录（远端必须存在 `master`）；也可以填写 origin 匹配的已有仓库。该目录被 Git 忽略，GitLab Token 需要有仓库读取权限。自定义模型需要配置环境变量来源；页面中仅保存在工作台进程内存的模型密钥不能供独立编排器使用。如果工作台使用 `--runs-dir`，编排器必须使用相同的 `--runs-dir`。默认每 60 秒扫描，发现新快照后立即排队，全局同时执行一个自动任务；首次扫描会为符合条件的打开 MR 建立评审任务。可在项目配置中调整周期、目标分支和草稿过滤。
+
+评审创建固定 HEAD 的 worktree 后，如果根目录存在 `package-lock.json` 或 `npm-shrinkwrap.json`，会自动执行 `npm ci`（包括项目定义的安装脚本），超时时间为 20 分钟。安装失败、超时或安装脚本修改 Git 跟踪的文件时，本次评审会失败；可在评审详情的“运行阶段”中查看依赖安装日志。没有 npm 锁文件时跳过安装。手动评审使用临时 worktree，自动评审为同一 MR 复用专用 worktree；评审不复用主仓库的 `node_modules`；需确保本机可访问项目依赖源、npm 和安装脚本所需环境。安装日志可能包含项目脚本输出，仅保存在本机运行目录。
+
+编排器不会向 GitLab 回帖。MR 的 diff base/head 变化会触发新评审，标题和评论变化不会。发现新快照时，编排器会停止同一 MR 正在运行的旧评审及其进程组，确认退出后在同一专用 worktree 清理旧文件、检出新 SHA 并重新执行 npm ci；各次运行记录仍独立保留。专用 worktree 位于运行目录的 `automation-worktrees/<项目 ID>/<MR IID>/worktree`，不要放入需要保留的文件。运行结果和 hunk 覆盖情况在工作台原有评审详情中查看。任务与项目状态保存在运行目录下的 `automation.sqlite3`；不要把该目录发布或提交到仓库。Token 值不存入此数据库。
+
+如编排器在任务启动期间中断，无法确认状态的任务会显示“未知”并阻止后续自动任务。先检查关联评审及原进程是否结束，再手动重试；重试可能产生重复模型调用。网络访问、模型服务和真实内网 GitLab 权限需要在部署环境中验证。

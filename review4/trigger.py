@@ -145,7 +145,8 @@ def run_review(*, repo, base, head, diff=None, mr_description=None,
     diff_text = resolve_diff(repo=repo, base=base, head=head, diff_file=diff)
     description = load_mr_description(mr_description)
     runner = Runner(engine, reviewer, assembler, snapshot_fn=snapshot_fn,
-                    runs_dir=runs_dir, require_approval=require_approval)
+                    runs_dir=runs_dir, require_approval=require_approval,
+                    install_dependencies=True)
     return runner.run(repo=repo, base=base, head=head, diff_text=diff_text,
                       mr_description=description, output_dir=output_dir,
                       model_info=model_info,

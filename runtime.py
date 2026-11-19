@@ -208,7 +208,7 @@ def run_process(cmd, *, timeout=60, registry=None, **kwargs):
         if registry: registry.discard(process)
 
 
-def spawn_logged(argv, cwd, log_path, env_extra=None, mode="wb"):
+def spawn_logged(argv, cwd, log_path, env_extra=None, mode="wb", start_new_session=False):
     """Start a long-lived child whose stdout+stderr go to log_path.
 
     Used by the dashboard to launch review children (and benchmark
@@ -226,7 +226,8 @@ def spawn_logged(argv, cwd, log_path, env_extra=None, mode="wb"):
     try:
         proc = subprocess.Popen([str(x) for x in argv], cwd=str(cwd),
                                 stdout=log_fh, stderr=subprocess.STDOUT,
-                                env=env, close_fds=True)
+                                env=env, close_fds=True,
+                                start_new_session=start_new_session)
     except Exception:
         log_fh.close()
         raise

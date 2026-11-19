@@ -129,8 +129,10 @@ def real_snapshot_fn(*, repo, base, head, snapshot_dir):
     """
     from .snapshot import create_snapshot
 
+    reusable_parent = os.environ.get('REVIEW4_AUTOMATION_WORKTREE_PARENT')
     return create_snapshot(str(repo), head_sha=head, base_sha=base,
-                           worktree_parent=str(snapshot_dir))
+                           worktree_parent=reusable_parent or str(snapshot_dir),
+                           reuse=bool(reusable_parent))
 
 
 def run_spot_check(snapshot_dir, request, items_by_id=None) -> dict:
@@ -306,7 +308,7 @@ def review_with_batches(reviewer, *, diff_text, report, packet,
 
 class Runner:
     def __init__(self, engine, reviewer, assembler, budget=None, snapshot_fn=None,
-                 runs_dir=None, require_approval=False):
+                 runs_dir=None, require_approval=False, install_dependencies=False):
         self.engine = engine
         self.reviewer = reviewer
         self.assembler = assembler
@@ -317,6 +319,7 @@ class Runner:
         # best-effort and never breaks a review (see _registry_call).
         self.registry = RunRegistry(runs_dir)
         self.require_approval = require_approval
+        self.install_dependencies = install_dependencies
         self._model_info = None
         self._registry_run_id = None
         self._last_batches: list = []
@@ -579,7 +582,8 @@ class Runner:
                 return
             cleaned["done"] = True
             snap = snapshot_holder.get("snapshot")
-            if snap is not None and hasattr(snap, "worktree_path"):
+            if (snap is not None and hasattr(snap, "worktree_path")
+                    and not getattr(snap, 'persistent', False)):
                 try:
                     from .snapshot import remove_snapshot as _remove
 
@@ -599,6 +603,11 @@ class Runner:
                                              snapshot_dir=snapshot_dir))
                 snapshot_holder["snapshot"] = snapshot
                 record.snapshot = snapshot_manifest(snapshot)
+                if self.install_dependencies and hasattr(snapshot, "worktree_path"):
+                    from .snapshot import install_npm_dependencies
+                    self._stage(record, "dependencies",
+                                lambda: install_npm_dependencies(snapshot, output_dir))
+                    record.snapshot = snapshot_manifest(snapshot)
                 packet = self._stage(
                     record, "diff", lambda: diffparse.parse_diff(diff_text))
                 self._registry_call(lambda r, rid: r.set_diff(rid, packet))

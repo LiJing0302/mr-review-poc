@@ -134,6 +134,31 @@ def parse_gitlab_mr(url):
     return parts, project, match.group(2)
 
 
+def validate_gitlab_origin(repo, url):
+    """Validate that the configured GitLab project matches the repository origin."""
+    import urllib.parse
+    parts, project, _ = parse_gitlab_mr(url)
+    if parts.scheme != 'https':
+        raise ValueError('GitLab MR 链接必须使用 HTTPS，以保护 Access Token')
+    repo = ensure_git_repo(repo)
+    remote = run_git(repo, ['remote', 'get-url', 'origin'])
+    parsed = urllib.parse.urlsplit(remote)
+    if parsed.scheme in ('http', 'https', 'ssh') and parsed.hostname:
+        host, path = parsed.hostname, parsed.path.lstrip('/')
+        remote_port = parsed.port
+    else:
+        match = re.fullmatch(r'(?:[^@/]+@)?([^:/]+):(.+)', remote)
+        if not match:
+            raise ValueError('无法识别本地仓库 origin 的 GitLab 地址')
+        host, path, remote_port = match.group(1), match.group(2), None
+    if host.lower() != parts.hostname.lower() or path.removesuffix('.git').rstrip('/') != project.rstrip('/'):
+        raise ValueError('MR 链接与本地仓库 origin 不匹配')
+    if parsed.scheme in ('http', 'https') and (parsed.scheme != parts.scheme or remote_port != parts.port):
+        raise ValueError('MR 链接与 origin 的协议或端口不匹配')
+
+    return repo, remote, parsed
+
+
 def load_gitlab_mr(repo, url, token):
     """Resolve immutable GitLab diff refs, matching the target repository origin.
 
@@ -153,21 +178,7 @@ def load_gitlab_mr(repo, url, token):
     if not isinstance(token, str) or not token.strip() or any(c in token for c in '\r\n'):
         raise ValueError('请填写有效的 GitLab Access Token')
     token = token.strip()
-    repo = ensure_git_repo(repo)
-    remote = run_git(repo, ['remote', 'get-url', 'origin'])
-    parsed = urllib.parse.urlsplit(remote)
-    if parsed.scheme in ('http', 'https', 'ssh') and parsed.hostname:
-        host, path = parsed.hostname, parsed.path.lstrip('/')
-        remote_port = parsed.port
-    else:
-        match = re.fullmatch(r'(?:[^@/]+@)?([^:/]+):(.+)', remote)
-        if not match:
-            raise ValueError('无法识别本地仓库 origin 的 GitLab 地址')
-        host, path, remote_port = match.group(1), match.group(2), None
-    if host.lower() != parts.hostname.lower() or path.removesuffix('.git').rstrip('/') != project.rstrip('/'):
-        raise ValueError('MR 链接与本地仓库 origin 不匹配')
-    if parsed.scheme in ('http', 'https') and (parsed.scheme != parts.scheme or remote_port != parts.port):
-        raise ValueError('MR 链接与 origin 的协议或端口不匹配')
+    repo, remote, parsed = validate_gitlab_origin(repo, url)
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):

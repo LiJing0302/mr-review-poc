@@ -79,6 +79,8 @@ from . import bench as bench_mod  # noqa: E402
 from . import custom_models as custom_mod  # noqa: E402
 from . import gate as gate_mod  # noqa: E402
 from . import mrcreate  # noqa: E402
+from .launch import launch_review  # noqa: E402
+from . import automation  # noqa: E402
 from . import review_progress as progress_mod  # noqa: E402
 from .registry import RunRegistry, default_runs_root, validate_run_id  # noqa: E402
 
@@ -104,7 +106,9 @@ def _default_spawn_review(argv, cwd, log_path, env_extra=None, mode="wb"):
     to share one bench.log with the review step).
     """
     return runtime.spawn_logged(argv, cwd, log_path,
-                                env_extra=env_extra, mode=mode)
+                                env_extra=env_extra, mode=mode,
+                                start_new_session=bool(
+                                    (env_extra or {}).get('REVIEW4_AUTOMATION_WORKTREE_PARENT')))
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -118,6 +122,7 @@ class DashboardServer(ThreadingHTTPServer):
         self.runs_root = Path(runs_root).expanduser() if runs_root \
             else default_runs_root()
         self.registry = RunRegistry(self.runs_root)
+        self.automation = automation.Store(self.runs_root)
         self.repo = Path(repo).expanduser() if repo else Path(DEFAULT_REPO)
         self.default_provider = default_provider or DEFAULT_PROVIDER
         self.default_model = default_model or DEFAULT_MODEL
@@ -136,7 +141,7 @@ class DashboardServer(ThreadingHTTPServer):
         self._children = {}
         super().__init__(address, _Handler)
 
-    def _watch_child(self, run_id, proc, log_fh):
+    def _watch_child(self, run_id, proc, log_fh, process_group=None):
         """Reap a spawned review; if it died before the runner ever
         flipped the run out of 'starting', mark it failed (the
         traceback is in runner.log)."""
@@ -147,12 +152,12 @@ class DashboardServer(ThreadingHTTPServer):
                 log_fh.close()
             except Exception:
                 pass
-            self._children.pop(run_id, None)
         status = self.registry.read_status(run_id)
-        if status is not None and status.get("status") == "starting":
+        if status is not None and status.get("status") in ("starting", "running", "waiting_approval"):
             self.registry.set_status(
                 run_id, "failed",
-                error="评审进程异常退出，未开始运行（详见 runner.log）")
+                error="评审进程已退出但没有最终结果（详见 runner.log）")
+        self._children.pop(run_id, None)
 
 
 def create_server(port: int = DEFAULT_PORT, runs_dir=None, repo=None,
@@ -341,6 +346,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "provider": self.server.default_provider,
                 "model": self.server.default_model,
                 "runs_root": str(self.server.runs_root)})
+        if path == "/api/automation":
+            return self._send_json(200, {"projects": self.server.automation.projects(), "jobs": self.server.automation.jobs(), "health": self.server.automation.health()})
         if path == "/api/models":
             return self._serve_models()
         if path == "/api/bench":
@@ -369,6 +376,16 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
+        if parts[:2] == ["api", "automation"]:
+            try:
+                if parts == ["api", "automation", "projects"]:
+                    ident = self.server.automation.save_project(self._read_json_body())
+                    return self._send_json(201, {"id": ident})
+                if len(parts) == 5 and parts[2] in ("projects", "jobs"):
+                    self.server.automation.action(parts[2], int(parts[3]), parts[4])
+                    return self._send_json(200, {"ok": True})
+            except (ValueError, RuntimeError) as exc:
+                return self._send_json(400, {"error": str(exc)})
         if len(parts) == 2 and parts[0] == "api" and parts[1] == "runs":
             return self._serve_create_run()
         if len(parts) == 2 and parts[0] == "api" and parts[1] == "models":
@@ -390,6 +407,12 @@ class _Handler(BaseHTTPRequestHandler):
     def do_PUT(self):
         parsed = urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
+        if len(parts) == 4 and parts[:3] == ["api", "automation", "projects"]:
+            try:
+                ident = self.server.automation.save_project(self._read_json_body(), int(parts[3]))
+                return self._send_json(200, {"id": ident})
+            except (ValueError, RuntimeError) as exc:
+                return self._send_json(400, {"error": str(exc)})
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "models":
             return self._serve_edit_model(parts[2])
         return self._send_json(404, {"error": f"unknown route {parsed.path}"})
@@ -623,71 +646,13 @@ class _Handler(BaseHTTPRequestHandler):
         except (ValueError, RuntimeError) as exc:
             return self._send_json(400, {"error": str(exc)})
 
-        # Model key check + merged config. This happens before the run
-        # is registered, so a key error fails fast with 400 and leaves
-        # no stray "starting" run. Shared with benchmark runs via
-        # custom_models.prepare_spawn: custom providers and built-ins
-        # with an override or a memory key get a merged config in the
-        # run dir (apiKey as $VAR only, key in the child env only);
-        # an untouched built-in whose key comes from a shell env var
-        # uses the base models.json as before. Unknown providers pass
-        # through unchanged, exactly as before (the runner fails later
-        # with a clear error).
         try:
-            merged_config, models_env_extra = custom_mod.prepare_spawn(
-                self.server.custom_models, provider, model,
-                key=body.get("key"),
-                key_env_var=body.get("key_env_var"))
+            result = launch_review(self.server, repo_raw=repo_raw, base=base, head=head,
+                                   provider=provider, model=model, require_approval=require_approval,
+                                   mr_info=mr_info, merge_sha=merge_sha, body=body)
         except (ValueError, RuntimeError) as exc:
             return self._send_json(400, {"error": str(exc)})
-
-        repo = Path(str(repo_raw)).expanduser()
-        run_id = secrets.token_hex(8)
-        run_dir = self._registry.run_dir(run_id)
-        self._registry.create_run(
-            run_id,
-            meta={"repo": str(repo), "base_sha": base, "head_sha": head,
-                  "provider": provider, "model": model,
-                  "output_dir": str(run_dir)},
-            status="starting",
-            extra={"require_approval": require_approval,
-                   "created_via": "dashboard", "merge_sha": merge_sha,
-                   "mr_url": mr_info["url"] if mr_info else None,
-                   "mr_title": mr_info["title"] if mr_info else None})
-        argv = [sys.executable, "-m", "review4.run", "run",
-                "--repo", str(repo), "--base", base, "--head", head,
-                "--provider", provider, "--model", model,
-                "--output-dir", str(run_dir),
-                "--runs-dir", str(self._registry.runs_root),
-                "--run-id", run_id]
-        if merged_config is not None:
-            # Custom model: the merged config lives in the run dir
-            # (temporary, never in the repo); apiKey is a $VAR ref only.
-            models_path = run_dir / "models.json"
-            runtime.write_json(models_path, merged_config)
-            argv += ["--models-config", str(models_path)]
-        if mr_info:
-            description_path = run_dir / "mr-description.txt"
-            description_path.write_text(mr_info["description"], encoding="utf-8")
-            description_path.chmod(0o600)
-            argv += ["--mr-description", str(description_path)]
-        if require_approval:
-            argv.append("--require-approval")
-        try:
-            proc, log_fh = self.server.spawn_review(
-                argv, _REPO_ROOT, run_dir / "runner.log",
-                env_extra=models_env_extra)
-        except Exception as exc:  # noqa: BLE001 - spawn failure must surface
-            self._registry.set_status(run_id, "failed",
-                                      error=f"启动评审进程失败：{exc}")
-            return self._send_json(500, {"error": f"启动评审进程失败：{exc}"})
-        self.server._children[run_id] = (proc, log_fh)
-        threading.Thread(target=self.server._watch_child,
-                         args=(run_id, proc, log_fh), daemon=True).start()
-        return self._send_json(201, {"run_id": run_id, "base_sha": base,
-                                     "head_sha": head, "merge_sha": merge_sha,
-                                     "require_approval": require_approval,
-                                     "output_dir": str(run_dir)})
+        return self._send_json(201, result)
 
     def _serve_run_review(self, run_id: str):
         """GET /api/runs/<id>/review: the run's final AI review conclusion.
@@ -763,11 +728,15 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             wanted = 200
         wanted = max(1, min(wanted, 1000))
+        kind = (query.get("kind") or ["runner"])[0]
+        if kind not in ("runner", "npm"):
+            return self._send_json(400, {"error": "未知日志类型"})
+        filename = "npm-ci.log" if kind == "npm" else "runner.log"
         try:
-            text = (self._registry.run_dir(run_id) / "runner.log").read_text(
+            text = (self._registry.run_dir(run_id) / filename).read_text(
                 encoding="utf-8", errors="replace")
         except OSError:
-            return self._send_json(404, {"error": "暂无 runner.log"})
+            return self._send_json(404, {"error": f"暂无 {filename}"})
         lines = text.splitlines()
         return self._send_json(200, {"run_id": run_id,
                                      "lines": lines[-wanted:],
@@ -966,6 +935,8 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog="review4.serve",
         description="review-4 MR review dashboard (local, http://127.0.0.1:PORT).")
+    parser.add_argument("--env-file", default=None,
+                        help="环境变量文件（默认读取项目根目录的 .env）")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT,
                         help=f"port to listen on (default {DEFAULT_PORT})")
     parser.add_argument("--runs-dir", default=None,
@@ -984,7 +955,13 @@ def build_parser():
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        automation.load_env_file(args.env_file or _REPO_ROOT / ".env",
+                                 required=bool(args.env_file))
+    except ValueError as exc:
+        parser.error(str(exc))
     server = create_server(args.port, args.runs_dir, repo=args.repo,
                            default_provider=args.default_provider,
                            default_model=args.default_model,
