@@ -444,7 +444,9 @@ class TestModelsEndpoint(unittest.TestCase):
         self.assertEqual(status, 200)
         text = body.decode("utf-8")
         self.assertIn("模型", text)
-        self.assertIn("自定义模型", text)
+        # 新工作台文案：模型页改叫“模型配置”，自定义服务只标“自定义”
+        self.assertIn("模型配置", text)
+        self.assertIn("自定义", text)
         self.assertIn('type="password"', text)
 
 
