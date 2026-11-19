@@ -89,8 +89,11 @@ class FactEngineTestBase(unittest.TestCase):
         self.addCleanup(remove_snapshot, self.snap)
 
     def _run_engine(self):
+        return self._run_engine_for(self.packet, self.snap)
+
+    def _run_engine_for(self, packet, snap):
         engine = FactEngine()
-        report = engine.retrieve(self.packet, self.snap)
+        report = engine.retrieve(packet, snap)
         return engine, report
 
     def _items(self, report, module=None, kind=None):
@@ -125,12 +128,23 @@ class TestFactEngineEndToEnd(FactEngineTestBase):
         # The contracts module was removed 2026-11-15 (user decision A):
         # no stat entry for it anymore.
         self.assertNotIn("contracts", rep.stats)
+        # test_mapping was turned off 2026-11-19 (user decision: test
+        # files are not reviewed and the "tested by" evidence goes too):
+        # no stat entry, no test items.
+        self.assertNotIn("test_mapping", rep.stats)
+        self.assertFalse([i for i in rep.items if i.kind == "test"])
+        # build_facts was turned off 2026-11-19 (user decision: build
+        # config changes are judged from the diff itself): no stat entry.
+        self.assertNotIn("build_facts", rep.stats)
+        # locals was turned off 2026-11-19 (user decision: capture
+        # reports without a reassignment check are noise): no stat entry.
+        self.assertNotIn("locals", rep.stats)
         self.assertTrue(any("Phase 3" in x for x in rep.limitations))
-        # Phase 1 modules all done (lint/secrets/build_facts/i18n became
+        # Phase 1 modules all done (lint/secrets/i18n became
         # real in Phase 1, 2026-11-15).
-        for name in ("ast_changes", "typecheck", "impact_graph", "test_mapping",
-                     "import_cycles", "locals", "lint", "secrets",
-                     "build_facts", "i18n", "unknown_scan"):
+        for name in ("ast_changes", "typecheck", "impact_graph",
+                     "import_cycles", "lint", "secrets",
+                     "i18n", "unknown_scan"):
             self.assertEqual(rep.stats[name].status, "done", name)
 
     def test_ast_changes(self):
@@ -140,6 +154,53 @@ class TestFactEngineEndToEnd(FactEngineTestBase):
         self.assertIn(("sendMessage", "symbol_modified"), by_symbol)
         self.assertIn(("n", "symbol_added"), by_symbol)
         self.assertIn(("navigateToChat", "symbol_modified"), by_symbol)
+
+    def test_text_hash_ignores_reindentation(self):
+        # Pure re-indentation must not mark a symbol modified (2026-11-19:
+        # `evt` in cal-3 was flagged modified by a 6-line re-indent).
+        from review4.modules.ast_changes import _text_hash
+        base = ["const evt = {", "  team: {", "    name: x,", "  },", "};"]
+        head = ["const evt = {", "    team: {", "      name: x,", "    },", "};"]
+        self.assertEqual(_text_hash(base, 1, 5), _text_hash(head, 1, 5))
+        # A real content change still flips the hash.
+        changed = ["const evt = {", "  team: {", "    name: y,", "  },", "};"]
+        self.assertNotEqual(_text_hash(base, 1, 5), _text_hash(changed, 1, 5))
+
+    def test_reindent_only_change_marks_no_symbol_modified(self):
+        # End-to-end: a head commit that only re-indents the body of
+        # sendMessage must not report sendMessage (or any chat.ts symbol)
+        # as modified.
+        repo = self.root / "repo-reindent"
+        repo.mkdir()
+        _copy_fixture(repo)
+        _git(repo, "init", "-q")
+        _git(repo, "config", "user.email", "test@example.com")
+        _git(repo, "config", "user.name", "Test")
+        with open(repo / ".git" / "info" / "exclude", "a", encoding="utf-8") as f:
+            f.write("node_modules\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "base")
+        base = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        chat = repo / "src" / "chat.ts"
+        lines = chat.read_text(encoding="utf-8").splitlines()
+        # Re-indent only the body of sendMessage (lines 12-16, 1-based).
+        for i in range(11, 16):
+            lines[i] = "  " + lines[i]
+        chat.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "head")
+        head = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        diff = _git(repo, "diff", base, head).stdout
+        packet = parse_diff(diff)
+        snap = create_snapshot(str(repo), head, base)
+        self.addCleanup(remove_snapshot, snap)
+        _, rep = self._run_engine_for(packet, snap)
+        by_symbol = {(i.symbol, i.kind) for i in self._items(rep, "ast_changes")}
+        self.assertNotIn(("sendMessage", "symbol_modified"), by_symbol)
+        self.assertEqual(
+            [s for s in by_symbol if s[1] in ("symbol_modified", "symbol_added",
+                                              "symbol_deleted", "default_modified")],
+            [])
 
     def test_typecheck_reports_changed_file_error(self):
         _, rep = self._run_engine()
@@ -164,16 +225,16 @@ class TestFactEngineEndToEnd(FactEngineTestBase):
         # DEFAULT_RETRY's caller is sendMessage (a "references" edge)
         self.assertTrue(any(c.symbol == "DEFAULT_RETRY" for c in callers))
 
-    def test_test_mapping(self):
+    def test_test_mapping_disabled(self):
+        # test_mapping was turned off 2026-11-19 (user decision: test
+        # files are not reviewed and the "tested by" evidence goes too).
+        # The engine must not emit test items, and test-file hunks must
+        # not reach the engine at all (parse_diff drops them).
         _, rep = self._run_engine()
-        tests = {(i.symbol, i.summary) for i in self._items(rep, "test_mapping", "test")}
-        send = [s for (sym, s) in tests if sym == "sendMessage"]
-        self.assertTrue(send and "has direct test" in send[0], send)
-        self.assertTrue(any("chat.test.ts" in s for s in send))
-        retry = [s for (sym, s) in tests if sym == "DEFAULT_RETRY"]
-        self.assertTrue(retry and "no direct test" in retry[0], retry)
-        nav = [s for (sym, s) in tests if sym == "navigateToChat"]
-        self.assertTrue(nav and "no direct test" in nav[0], nav)
+        self.assertNotIn("test_mapping", rep.stats)
+        self.assertFalse([i for i in rep.items if i.kind == "test"])
+        self.assertFalse([i for i in rep.items
+                          if i.file and i.file.endswith("chat.test.ts")])
 
     def test_unknown_scan(self):
         _, rep = self._run_engine()
@@ -204,13 +265,16 @@ class TestFactEngineEndToEnd(FactEngineTestBase):
         built = report_mod.build_report(rep.items, rep.unknown, rep.stats, rep.header)
         kinds = [i["kind"] for i in built["items"]]
         self.assertEqual(kinds[0], "type_break")
-        # sendMessage (modified, 2 callers) before DEFAULT_RETRY (default)
+        # sendMessage is modified but only 1 production caller remains
+        # (the chat.test.ts caller edge is dropped with the test-file
+        # exclusion, 2026-11-19), so it no longer meets the >=2-callers
+        # rank and sorts after DEFAULT_RETRY (default_modified, rank 2).
         syms = [(i["kind"], i.get("symbol")) for i in built["items"]]
         pos_sm = next(i for i, (k, s) in enumerate(syms)
                       if k == "symbol_modified" and s == "sendMessage")
         pos_dm = next(i for i, (k, s) in enumerate(syms)
                       if k == "default_modified" and s == "DEFAULT_RETRY")
-        self.assertLess(pos_sm, pos_dm)
+        self.assertLess(pos_dm, pos_sm)
 
     def test_ids_unique_and_costs_positive(self):
         _, rep = self._run_engine()
@@ -253,7 +317,8 @@ class TestModuleDegradation(unittest.TestCase):
     def test_registry_order_is_topological(self):
         order = list(MODULE_ORDER)
         self.assertLess(order.index("ast_changes"), order.index("impact_graph"))
-        self.assertLess(order.index("ast_changes"), order.index("test_mapping"))
+        # test_mapping is not registered (turned off 2026-11-19).
+        self.assertNotIn("test_mapping", order)
         self.assertEqual(len(order), len(REGISTRY))
         self.assertEqual(len(set(order)), len(order))
 

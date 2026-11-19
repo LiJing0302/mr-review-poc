@@ -183,20 +183,13 @@ class TestImportCyclesEndToEnd(EngineTestBase):
         self.assertEqual(schemas.validate_report(rep.to_dict()), [])
         self.assertFalse(rep.header["partial"])
 
-    def test_locals_capture_reported(self):
+    def test_locals_disabled(self):
+        # locals was turned off 2026-11-19 (user decision: capture
+        # reports without a reassignment check are noise; closure risk
+        # visible in the diff is judged by the reviewer from the diff).
         rep = self._run_engine()
-        self.assertEqual(rep.stats["locals"].status, "done")
-        caps = self._items(rep, "locals", "local_capture")
-        by_name = {c.summary.split("`")[1]: c for c in caps}
-        # raf1 is declared in sendMessage, used inside the task callback.
-        self.assertIn("raf1", by_name)
-        self.assertIn("nested callback", by_name["raf1"].summary)
-        self.assertEqual(by_name["raf1"].file, "src/chat.ts")
-        # msg is a param captured by the same callback.
-        self.assertIn("msg", by_name)
-        # retry and task are only used in the function body: no item.
-        self.assertNotIn("retry", by_name)
-        self.assertNotIn("task", by_name)
+        self.assertNotIn("locals", rep.stats)
+        self.assertEqual(self._items(rep, "locals", "local_capture"), [])
 
 
 class TestTypeOnlyBackEdge(EngineTestBase):

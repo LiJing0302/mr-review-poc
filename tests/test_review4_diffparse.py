@@ -96,5 +96,71 @@ class TestDiffparse(unittest.TestCase):
             diffparse.parse_diff(123)  # type: ignore[arg-type]
 
 
+WITH_TEST_FILES = """diff --git a/src/chat.ts b/src/chat.ts
+index 1111111..2222222 100644
+--- a/src/chat.ts
++++ b/src/chat.ts
+@@ -1,3 +1,3 @@
+ export function sendMessage(msg: string) {
+-  store.send(msg);
++  store.send(msg, { retry: true });
+ }
+diff --git a/src/chat.test.ts b/src/chat.test.ts
+index 3333333..4444444 100644
+--- a/src/chat.test.ts
++++ b/src/chat.test.ts
+@@ -1,2 +1,2 @@
+-import { sendMessage } from './chat';
++import { sendMessage } from './chat';
+diff --git a/src/__tests__/util.ts b/src/__tests__/util.ts
+new file mode 100644
+index 0000000..5555555
+--- /dev/null
++++ b/src/__tests__/util.ts
+@@ -0,0 +1,1 @@
++export const u = 1;
+diff --git a/src/legacy.spec.js b/src/legacy.spec.js
+index 6666666..7777777 100644
+--- a/src/legacy.spec.js
++++ b/src/legacy.spec.js
+@@ -1,1 +1,1 @@
+-const a = 1;
++const a = 2;
+"""
+
+
+class TestDiffparseTestFileExclusion(unittest.TestCase):
+    """Test files are excluded from review (2026-11-19 user decision)."""
+
+    def test_test_files_dropped(self):
+        pkt = diffparse.parse_diff(WITH_TEST_FILES)
+        self.assertEqual(pkt.changed_files(), ["src/chat.ts"])
+        self.assertEqual(pkt.dropped_test_files,
+                         ["src/chat.test.ts", "src/__tests__/util.ts",
+                          "src/legacy.spec.js"])
+
+    def test_review_diff_text_excludes_test_files(self):
+        pkt = diffparse.parse_diff(WITH_TEST_FILES)
+        self.assertIn("src/chat.ts", pkt.review_diff_text)
+        self.assertNotIn("chat.test.ts", pkt.review_diff_text)
+        self.assertNotIn("__tests__", pkt.review_diff_text)
+        self.assertNotIn("legacy.spec.js", pkt.review_diff_text)
+
+    def test_sha256_still_covers_original_diff(self):
+        pkt = diffparse.parse_diff(WITH_TEST_FILES)
+        self.assertEqual(pkt.sha256,
+                         hashlib.sha256(WITH_TEST_FILES.encode()).hexdigest())
+
+    def test_hunk_refs_skip_test_files(self):
+        pkt = diffparse.parse_diff(WITH_TEST_FILES)
+        refs = pkt.hunk_refs()
+        self.assertEqual([r["file"] for r in refs], ["src/chat.ts"])
+
+    def test_no_test_files_no_drop(self):
+        pkt = diffparse.parse_diff(SAMPLE)
+        self.assertEqual(pkt.dropped_test_files, [])
+        self.assertEqual(pkt.review_diff_text, SAMPLE)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -53,7 +53,15 @@ def _is_default_name(name: str) -> bool:
 
 
 def _text_hash(lines: list[str], start_line: int, end_line: int) -> str:
-    text = "\n".join(lines[max(0, start_line - 1): max(0, end_line)])
+    # Strip leading/trailing whitespace per line so a pure re-indentation
+    # does not mark a symbol modified (2026-11-19: `evt` in cal-3 was
+    # flagged modified by a 6-line re-indent, fanning out dozens of
+    # impact items). Internal whitespace and blank-line changes still
+    # count as modifications.
+    text = "\n".join(
+        line.strip()
+        for line in lines[max(0, start_line - 1): max(0, end_line)]
+    )
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 

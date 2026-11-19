@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from review4 import langspec
 from review4.diffparse import parse_diff
 from review4.langspec import (
-    TYPESCRIPT, spec_for_id, spec_for_path, specs_for_files,
+    TYPESCRIPT, is_test_path, spec_for_id, spec_for_path, specs_for_files,
     unsupported_files,
 )
 
@@ -132,6 +132,30 @@ class TestUnsupportedLimitation(unittest.TestCase):
         self.assertEqual(unsupported_files(files), ["ios/App.m"])
         self.assertEqual(specs_for_files(files),
                          {"typescript": ["src/a.ts"]})
+
+
+class TestIsTestPath(unittest.TestCase):
+    """is_test_path is the single test-file definition for review
+    exclusion (2026-11-19 user decision)."""
+
+    def test_test_suffixes(self):
+        for p in ("src/chat.test.ts", "src/chat.spec.tsx",
+                  "src/chat.test.js", "src/chat.spec.jsx",
+                  "a/b/c.test.ts"):
+            self.assertTrue(is_test_path(p), p)
+
+    def test_test_dirs(self):
+        self.assertTrue(is_test_path("src/__tests__/util.ts"))
+        self.assertTrue(is_test_path("__tests__/util.ts"))
+
+    def test_production_files(self):
+        for p in ("src/chat.ts", "src/contest.ts", "src/latest.ts",
+                  "src/test.ts", "src/spec.ts", "src/testutils.ts"):
+            self.assertFalse(is_test_path(p), p)
+
+    def test_empty_and_none(self):
+        self.assertFalse(is_test_path(None))
+        self.assertFalse(is_test_path(""))
 
 
 if __name__ == "__main__":

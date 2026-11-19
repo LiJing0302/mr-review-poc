@@ -124,11 +124,11 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 # 你的任务
 输入是本次变更的 diff、一份程序算好的影响报告（事实清单，已按 hunk 附在 diff 后面）、MR 描述、仓库规则。逐 hunk、逐项判断：本次变更是否引入、触发或扩大了真实的逻辑与技术风险。只输出判断，不做调查。
 
-# AI 只做三类事
+# 重点判这三类
 1. 意图：这段逻辑是不是作者想要的行为（静态只能给出事实，判不判是缺陷要看意图）。
 2. 时序与竞态：stale 闭包、effect 顺序、重复刷新、竞态。
 3. 跨文件交互的语义：A 改动和 B 行为拼在一起是不是会坏。
-其余一律不归你：调用链、数据流枚举、契约对照、测试覆盖，都是报告里的事实，你只引用，不重新算。
+这三类是重点举例，不是白名单：三类之外的真实风险也要报。调用链、数据流枚举、契约对照、测试覆盖，都是报告里的事实，你只引用，不重新算。
 
 # verdict 定义
 - risk：本次变更引入/触发/扩大的真实风险。
@@ -144,7 +144,7 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 规则：verdict=risk 时 scope 只能是 introduced/triggered/expanded；out_of_scope 或 preexisting_unaffected 不能是 risk。
 
 # 证据规则（硬性）
-- 每条判断必须引用报告条目编号（R-xxx）和 diff hunk（文件 + hunk 编号）。证据已按 hunk 附在 # 证据（按 hunk）里，直接引用；没有翻页工具，不要找页码。
+- 每条判断必须引用报告条目编号（R-xxx）和 diff hunk（文件 + hunk 编号）。证据已按 hunk 附在 # 证据（按 hunk）里，直接引用。没有证据条目的 hunk 也要判：直接凭 diff 本身判，没有可引用的条目时 report_item_refs 写空数组，不要因此漏判。
 - 只引用报告里有的条目编号；不许引用报告里没有的东西；不许凭空编造文件、行号、调用关系。
 - 报告条目 confidence=heuristic 的是启发式事实，引用它判 risk 要谨慎；判不了就写 undetermined + missing。
 - 未知清单（U-xxx）里的是程序算不出来的东西：不要假装它不存在；判断每个未知重不重要，重要的写进 verdict 的 reason 或 missing。
@@ -390,9 +390,11 @@ class Reviewer:
         context_window, _reserve = _adapter_context(self.model_adapter)
         evidence = build_hunk_evidence(packet, report.get("items") or [],
                                        report.get("unknown") or [])
+        # Test files are excluded from review: the model sees the diff
+        # with test-file sections removed (packet.review_diff_text).
         verdicts, limitations, stats, _gap = self._review_pass(
-            diff, evidence, hunks, mr_description, rules_text,
-            self.max_requests, state, started)
+            packet.review_diff_text or diff, evidence, hunks, mr_description,
+            rules_text, self.max_requests, state, started)
         stats["context_window"] = context_window
         return self._build_review(snapshot_sha, packet.sha256, report_sha,
                                   verdicts, limitations, stats, hunks,
@@ -448,7 +450,10 @@ class Reviewer:
                     "stats": stats, "reused": True}
             else:
                 evidence = slice_evidence(evidence_full, batch["hunk_refs"])
-                bdiff = batch_diff(diff_text, packet, batch)
+                # Slice from the test-file-free diff text so section
+                # indexes align with the filtered packet.files.
+                bdiff = batch_diff(packet.review_diff_text or diff_text,
+                                   packet, batch)
                 # A batch slice alone does not show a hunk's
                 # original index within its file, so tell the model
                 # explicitly which hunks (by original number) it

@@ -16,7 +16,7 @@ Invariants:
     ``engine.last_fact_queries`` for run.json; the report itself only
     carries per-module stats.
   * ``partial`` is True when any Phase 1 module (ast_changes, typecheck,
-    impact_graph, test_mapping, unknown_scan) did not finish with
+    impact_graph, unknown_scan) did not finish with
     status=done. Phase 3 placeholders do not affect it; they are listed
     in stats + limitations instead.
 """
@@ -34,8 +34,8 @@ from .rules.engine import run_rules_module
 from .schemas import ImpactReport, ModuleStat, ReportItem, UnknownItem
 from .snapshot import Snapshot
 
-PHASE1_MODULES = ("ast_changes", "typecheck", "impact_graph", "test_mapping",
-                  "import_cycles", "locals", "lint", "secrets", "build_facts",
+PHASE1_MODULES = ("ast_changes", "typecheck", "impact_graph",
+                  "import_cycles", "lint", "secrets",
                   "i18n", "unknown_scan")
 PHASE3_MODULES = ("state_flow", "routes_keys")
 

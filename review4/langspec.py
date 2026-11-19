@@ -131,3 +131,25 @@ def unsupported_files(files) -> list[str]:
     """Changed files no registered spec claims (diff only, no fact
     modules can run for them)."""
     return [f for f in files if f and spec_for_path(f) is None]
+
+
+# Test-file name shape for the languages without a registered spec yet
+# (plain JS/JSX). Mirrors test_mapping's _TEST_RE; the specs' own
+# test_suffixes are a subset of this.
+_TEST_FILE_RE = re.compile(r"\.(test|spec)\.(ts|tsx|js|jsx)$")
+
+
+def is_test_path(path: str | None) -> bool:
+    """True when `path` is a test file: a test suffix (``*.test.ts`` etc.)
+    or a path segment that is a registered spec's test dir (``__tests__``).
+
+    This is the single definition of "test file" for review exclusion:
+    diffparse drops these files from the review packet entirely
+    (2026-11-19 user decision: test files are not reviewed)."""
+    if not path:
+        return False
+    parts = path.split("/")
+    for spec in REGISTRY.values():
+        if any(d in parts for d in spec.test_dirs):
+            return True
+    return bool(_TEST_FILE_RE.search(path))

@@ -123,7 +123,10 @@ class TestEndToEndMockModel(unittest.TestCase):
             self.assertEqual(schemas.validate_report(report), [])
             self.assertEqual(schemas.validate_review(review, report), [])
             self.assertEqual([s["name"] for s in record["stages"]],
-                             ["snapshot", "diff", "engine", "reviewer", "assembler"])
+                             # trigger passes install_dependencies=True, so the
+                             # dependencies stage runs (skipped: no lockfile).
+                             ["snapshot", "dependencies", "diff", "engine",
+                              "reviewer", "assembler"])
             self.assertTrue(all(s["status"] == "completed"
                                 for s in record["stages"]))
             self.assertEqual(record["snapshot"]["snapshot_sha"], head)

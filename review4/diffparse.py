@@ -18,6 +18,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 import planner_input  # noqa: E402
 
+from . import langspec  # noqa: E402
+
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _PAGE_CHARS = 16000
@@ -69,6 +71,14 @@ class DiffPacket:
     page_count: int
     pages: list[dict]
     files: list[FileChange] = field(default_factory=list)
+    # Test files are excluded from review (2026-11-19 user decision):
+    # they are dropped from `files` (no hunks, no verdicts, no facts) and
+    # their sections are removed from `review_diff_text` (what the
+    # reviewer shows the model). `dropped_test_files` keeps the audit
+    # trail. sha256/characters/bytes still describe the ORIGINAL diff,
+    # so report diff_sha identity is unchanged.
+    dropped_test_files: list[str] = field(default_factory=list)
+    review_diff_text: str = ""
 
     def changed_files(self) -> list[str]:
         return [f.path for f in self.files if f.path]
@@ -118,13 +128,24 @@ def _parse_hunk_body(header: str, body: str) -> Hunk:
 
 
 def parse_diff(text: str, page_chars: int = _PAGE_CHARS) -> DiffPacket:
-    """Parse a unified diff into a DiffPacket (pages + file index + hunks)."""
+    """Parse a unified diff into a DiffPacket (pages + file index + hunks).
+
+    Test files (langspec.is_test_path) are excluded from review: they are
+    dropped from `files` and from `review_diff_text`, and listed in
+    `dropped_test_files`. The packet's sha256/characters/bytes still come
+    from planner_input over the ORIGINAL text, so diff identity (report
+    diff_sha, eval annotation matching) is unchanged.
+    """
     if not isinstance(text, str):
         raise ValueError("diff must be a string")
     packet = planner_input.prepare(text, page_chars=page_chars)
     files: list[FileChange] = []
+    dropped_test_files: list[str] = []
+    kept_sections: list[str] = []
     # Re-split the diff per file to get hunk bodies (planner_input only gives headers).
     boundaries = list(re.finditer(r"^diff --git (.+)$", text, re.M))
+    if boundaries and boundaries[0].start() > 0:
+        kept_sections.append(text[:boundaries[0].start()])
     for i, match in enumerate(boundaries):
         end = boundaries[i + 1].start() if i + 1 < len(boundaries) else len(text)
         section = text[match.start():end]
@@ -143,14 +164,21 @@ def parse_diff(text: str, page_chars: int = _PAGE_CHARS) -> DiffPacket:
             if n < len(entry_hunks):
                 parsed.pages = list(entry_hunks[n].get("pages", []))
             hunks.append(parsed)
-        files.append(FileChange(base_path=index_entry.get("base_path"),
-                                head_path=index_entry.get("head_path"),
-                                change_type=index_entry.get("change_type", "modified"),
-                                pages=list(index_entry.get("pages", [])),
-                                hunks=hunks))
+        fc = FileChange(base_path=index_entry.get("base_path"),
+                        head_path=index_entry.get("head_path"),
+                        change_type=index_entry.get("change_type", "modified"),
+                        pages=list(index_entry.get("pages", [])),
+                        hunks=hunks)
+        if langspec.is_test_path(fc.path):
+            dropped_test_files.append(fc.path)
+            continue
+        files.append(fc)
+        kept_sections.append(section)
     return DiffPacket(sha256=packet["sha256"], characters=packet["characters"],
                       bytes=packet["bytes"], page_count=packet["page_count"],
-                      pages=packet["pages"], files=files)
+                      pages=packet["pages"], files=files,
+                      dropped_test_files=dropped_test_files,
+                      review_diff_text="".join(kept_sections))
 
 
 def hunk_summaries(packet: "DiffPacket") -> list[dict]:

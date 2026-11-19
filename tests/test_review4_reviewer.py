@@ -1044,6 +1044,41 @@ class TestMultiVerdict(unittest.TestCase):
         self.assertIn("交卷前逐 hunk 自查有没有第二个独立问题。",
                       reviewer._FINAL_INSTRUCTION)
 
+    def test_prompt_three_categories_are_examples_not_whitelist(self):
+        # 三类是重点举例不是白名单：白名单外的真问题也要报（2026-11-19 改措辞）。
+        mock = model_adapter.MockAdapter([])
+        rev = reviewer.Reviewer(mock)
+        report = _report_dict()
+        evidence = hunk_evidence.build_hunk_evidence(
+            diffparse.parse_diff(DIFF), report["items"], report["unknown"])
+        msgs = rev.build_prompt(DIFF, evidence)
+        text = "\n".join(m["content"] for m in msgs)
+        self.assertIn("重点判这三类", text)
+        self.assertIn("这三类是重点举例，不是白名单：三类之外的真实风险也要报。",
+                      text)
+        self.assertNotIn("AI 只做三类事", text)
+        self.assertNotIn("其余一律不归你", text)
+
+    def test_prompt_no_evidence_hunk_judged_from_diff(self):
+        # 没证据的 hunk 也要凭 diff 本身判（2026-11-19）：提示词要求每条
+        # 判断引用 R-xxx，没证据的 hunk 没法满足就容易被跳过。空数组合规：
+        # VERDICT_JSON_SCHEMA 的 report_item_refs 没有 minItems。
+        mock = model_adapter.MockAdapter([])
+        rev = reviewer.Reviewer(mock)
+        report = _report_dict()
+        evidence = hunk_evidence.build_hunk_evidence(
+            diffparse.parse_diff(DIFF), report["items"], report["unknown"])
+        msgs = rev.build_prompt(DIFF, evidence)
+        text = "\n".join(m["content"] for m in msgs)
+        self.assertIn(
+            "没有证据条目的 hunk 也要判：直接凭 diff 本身判，"
+            "没有可引用的条目时 report_item_refs 写空数组，"
+            "不要因此漏判。", text)
+        # 瘦身：已经不翻页了，提示词里不留翻页相关描述。
+        self.assertNotIn("翻页", reviewer._SYSTEM_PROMPT)
+        self.assertNotIn("页码", reviewer._SYSTEM_PROMPT)
+        self.assertNotIn("翻页", reviewer._FINAL_INSTRUCTION)
+
     def test_two_risks_same_hunk_kept(self):
         mock = model_adapter.MockAdapter([
             {"content": self._multi_json([

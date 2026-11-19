@@ -26,7 +26,10 @@ pinned down the module falls back to the union of all same-named
 definitions (the old behaviour) instead of dropping evidence.
 
 Direct caller/callee edges are not capped (each is a concrete call
-site).
+site). Edges located in test files are dropped (2026-11-19 user
+decision: test files are not reviewed, and test-coverage evidence is
+off — a test file calling a changed symbol is the same signal
+test_mapping used to provide). The dropped count is kept in details.
 """
 from __future__ import annotations
 
@@ -35,6 +38,7 @@ import os
 import time
 from pathlib import Path
 
+from .. import langspec
 from ..schemas import ReportItem
 from ..snapshot import resolve_tool
 from .base import ModuleContext, ModuleResult, failed, log_query, run_cmd, skipped
@@ -183,10 +187,15 @@ def run(ctx: ModuleContext) -> ModuleResult:
     seen: set[tuple] = set()
     failures: list[str] = []
     selection: list[dict] = []
+    dropped_test_edges = 0
 
     def add(kind: str, symbol: str, file: str | None, line: int | None,
             summary: str, source: str, confidence: str = "confirmed") -> None:
+        nonlocal dropped_test_edges
         if not file:
+            return
+        if langspec.is_test_path(file):
+            dropped_test_edges += 1
             return
         key = (kind, file, line, summary)
         if key in seen:
@@ -241,4 +250,6 @@ def run(ctx: ModuleContext) -> ModuleResult:
         result.details["definition_selection"] = selection
     if failures:
         result.details["failures"] = failures
+    if dropped_test_edges:
+        result.details["test_file_edges_dropped"] = dropped_test_edges
     return result
