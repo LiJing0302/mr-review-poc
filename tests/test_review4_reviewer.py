@@ -486,13 +486,16 @@ class _ChunkAdapter:
     """
 
     def __init__(self, fail_above=None, fail_hunks=(), explore_error=False,
-                 extra_out_of_chunk=False, chunk_sleep=0.0):
+                 extra_out_of_chunk=False, chunk_sleep=0.0, voluntary_k=0):
         self.calls = []
         self.fail_above = fail_above
         self.fail_hunks = set(fail_hunks)
         self.explore_error = explore_error
         self.extra_out_of_chunk = extra_out_of_chunk
         self.chunk_sleep = chunk_sleep
+        # voluntary_k: exploration ends with a voluntary verdict
+        # submission covering only the first k hunks (no tool calls).
+        self.voluntary_k = voluntary_k
         self._vid = 0
 
     @property
@@ -506,6 +509,20 @@ class _ChunkAdapter:
             if self.explore_error:
                 raise model_adapter.ModelAdapterError(
                     "curl request timed out after 120s")
+            if self.voluntary_k:
+                verdicts = []
+                for num in range(1, self.voluntary_k + 1):
+                    self._vid += 1
+                    verdicts.append({
+                        "id": f"V-{self._vid:03d}",
+                        "hunk_ref": {"file": "src/big.ts", "hunk": num,
+                                     "header": "@@ x @@"},
+                        "report_item_refs": [], "verdict": "not_risk",
+                        "scope": "introduced",
+                        "reason": "voluntary exploration verdict",
+                        "missing": None})
+                return json.dumps({"verdicts": verdicts}), [], \
+                    {"prompt_tokens": 10, "completion_tokens": 5}
             return "garbage", [], {}
         if self.chunk_sleep:
             time.sleep(self.chunk_sleep)
@@ -884,6 +901,29 @@ class TestReviewer(unittest.TestCase):
         self.assertIn("src/big.ts#2", first_chunk)
         self.assertNotIn("src/big.ts#5", first_chunk)
 
+    def test_voluntary_partial_submission_still_chunks_the_rest(self):
+        # 2026-11-20 !5377: the model ended exploration with a
+        # voluntary verdict JSON covering 30/124 hunks; chunked final
+        # submission never ran and 94 hunks were filled unjudged.
+        # Missing hunks must still go through chunked submission.
+        diff = _many_hunks_diff(25)
+        adapter = _ChunkAdapter(voluntary_k=2)
+        rev = reviewer.Reviewer(adapter, final_chunk_size=10)
+        out = rev.review(diff, _report_for(diff))
+        self.assertEqual(schemas.validate_review(out, _report_for(diff)), [])
+        self.assertEqual(len(out["verdicts"]), 25)
+        self.assertTrue(all(v["verdict"] == "not_risk"
+                            for v in out["verdicts"]))
+        self.assertFalse(any(v["missing"] == "no verdict from model"
+                             for v in out["verdicts"]))
+        # 1 exploration call + 3 chunk calls for the missing 23 (10+10+3).
+        self.assertEqual(out["stats"]["model_requests"], 4)
+        # Chunk instructions ask only for missing hunks, never 1-2.
+        for call in adapter.calls[1:]:
+            content = call["messages"][-1]["content"]
+            self.assertNotIn("src/big.ts#1 ", content)
+            self.assertNotIn("src/big.ts#2 ", content)
+
     def test_chunk_timeout_splits_and_recovers(self):
         diff = _many_hunks_diff(6)
         adapter = _ChunkAdapter(fail_above=2)
@@ -958,9 +998,13 @@ class TestReviewer(unittest.TestCase):
         self.assertTrue(out["verdicts"][0]["missing"])
 
     def test_hunk_coverage_fills_missing_hunk(self):
+        # Voluntary submission covers hunk 1 only; hunk 2 now goes
+        # through chunked final submission (2026-11-20 !5377 fix).
+        # When that call also yields no verdict, the hunk is filled.
         data = json.loads(_verdicts_json())
         mock = model_adapter.MockAdapter(
-            [{"content": json.dumps({"verdicts": [data["verdicts"][0]]})}])
+            [{"content": json.dumps({"verdicts": [data["verdicts"][0]]})},
+             {"content": "still no verdicts"}])
         rev = reviewer.Reviewer(mock)
         out = rev.review(DIFF, _report_dict())
         self.assertEqual(len(out["verdicts"]), 2)

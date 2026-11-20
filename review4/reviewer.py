@@ -622,10 +622,28 @@ class Reviewer:
                 messages.append({"role": "tool", "tool_call_id": tc.get("id") or "",
                                  "content": result})
 
-        if verdicts_raw is None:
-            # Final submission. An exploration model error no longer skips
-            # it: submission is attempted whenever verdicts are still
-            # missing and budget remains (the error is kept as a note).
+        # Hunks still missing a verdict after exploration. The model
+        # may end exploration with a voluntary verdict submission (a
+        # text reply that parses as verdict JSON); hunks it did not
+        # cover must still go through final submission, otherwise a
+        # partial voluntary submission silently leaves most hunks
+        # unjudged and chunked submission never runs (MallApp !5377:
+        # 30/124 judged, 94 filled as not_executed).
+        covered_keys = set()
+        for v in verdicts_raw or []:
+            if isinstance(v, dict):
+                ref = v.get("hunk_ref") or {}
+                if isinstance(ref.get("file"), str) \
+                        and isinstance(ref.get("hunk"), int):
+                    covered_keys.add((ref["file"], ref["hunk"]))
+        missing_hunks = [h for h in hunks
+                         if (h["file"], h["hunk"]) not in covered_keys]
+
+        if missing_hunks:
+            # Final submission for the hunks still missing a verdict.
+            # An exploration model error no longer skips it: submission
+            # is attempted whenever verdicts are still missing and
+            # budget remains (the error is kept as a note).
             explore_gap = gap_reason
             gap_reason = None
             if ((final_deadline is not None
@@ -645,8 +663,9 @@ class Reviewer:
                         f"input over context window: {over_reason}")
                 else:
                     tokens_in_estimated += est
-                    if n_chunks <= 1:
-                        verdicts_raw, f_usage, f_attempts = \
+                    final_raw = None
+                    if n_chunks <= 1 and not verdicts_raw:
+                        final_raw, f_usage, f_attempts = \
                             self._final_structured_call(messages)
                         requests += f_attempts
                         state["requests_used"] += f_attempts
@@ -656,14 +675,17 @@ class Reviewer:
                     else:
                         merged, (c_in, c_out), c_attempts, c_notes = \
                             self._final_chunked_calls(
-                                messages, hunks, final_deadline)
+                                messages, missing_hunks, final_deadline)
                         requests += c_attempts
                         state["requests_used"] += c_attempts
                         tokens_in += c_in
                         tokens_out += c_out
                         limitations.extend(c_notes)
-                        verdicts_raw = merged
-                    if not verdicts_raw:
+                        final_raw = merged
+                    if final_raw:
+                        verdicts_raw = list(verdicts_raw or []) \
+                            + list(final_raw)
+                    elif not verdicts_raw:
                         if getattr(self, "_final_error", None):
                             gap_reason = f"model error: {self._final_error[:200]}"
                         else:
