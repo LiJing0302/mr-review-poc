@@ -105,6 +105,34 @@ class TestSecretsModule(unittest.TestCase):
         self.assertEqual(res.status, "done")
         self.assertEqual(res.items, [])
 
+    def test_lock_files_are_not_scanned(self):
+        # A lockfile integrity hash looks like a high-entropy secret;
+        # it must not be reported, and must not eat the item cap.
+        diff = (
+            "diff --git a/package-lock.json b/package-lock.json\n"
+            "--- a/package-lock.json\n"
+            "+++ b/package-lock.json\n"
+            "@@ -1,1 +1,2 @@\n"
+            " {\n"
+            f'+  "integrity": "sha512-{HIGH_ENTROPY}==",\n'
+            "diff --git a/yarn.lock b/yarn.lock\n"
+            "--- a/yarn.lock\n"
+            "+++ b/yarn.lock\n"
+            "@@ -1,1 +1,2 @@\n"
+            " # yarn lockfile\n"
+            f'+  integrity sha512-{HIGH_ENTROPY}==\n'
+            "diff --git a/src/a.ts b/src/a.ts\n"
+            "--- a/src/a.ts\n"
+            "+++ b/src/a.ts\n"
+            "@@ -1,1 +1,2 @@\n"
+            " export const a = 1;\n"
+            f'+const k = "{AWS_KEY}";\n')
+        res = self._run(diff)
+        self.assertEqual(res.status, "done")
+        self.assertEqual(len(res.items), 1)
+        self.assertEqual(res.items[0].file, "src/a.ts")
+        self.assertEqual(res.details["lock_files_skipped"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

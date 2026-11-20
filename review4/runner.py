@@ -308,7 +308,11 @@ def review_with_batches(reviewer, *, diff_text, report, packet,
 
 class Runner:
     def __init__(self, engine, reviewer, assembler, budget=None, snapshot_fn=None,
-                 runs_dir=None, require_approval=False, install_dependencies=False):
+                 runs_dir=None, require_approval=False, install_dependencies=False,
+                 revert_mode="auto"):
+        if revert_mode not in ("auto", "on", "off"):
+            raise ValueError(f"revert_mode must be auto/on/off, got {revert_mode!r}")
+        self.revert_mode = revert_mode
         self.engine = engine
         self.reviewer = reviewer
         self.assembler = assembler
@@ -446,6 +450,66 @@ class Runner:
         result = self.reviewer.review(diff_text, report, mr_description)
         return result.to_dict() if hasattr(result, "to_dict") else dict(result)
 
+    def _run_reviewer_dispatch(self, diff_text, report, mr_description, packet,
+                               output_dir, revert_check, revert_keep):
+        if revert_check is None:
+            return self._run_reviewer(diff_text, report, mr_description,
+                                      packet=packet, output_dir=output_dir)
+        return self._run_reviewer_revert(diff_text, report, mr_description,
+                                         packet, revert_check, revert_keep)
+
+    def _run_reviewer_revert(self, diff_text, report, mr_description, packet,
+                             revert_check, revert_keep):
+        """Lightweight revert review: model judges hand-written hunks only.
+
+        The reviewer sees a subset diff + subset report (kept hunks and
+        their evidence); its verdicts are remapped to full-packet hunk
+        indices, and every other hunk gets an explicit skip verdict so
+        coverage stays complete and honest (not_executed, with the
+        revert reason). Header SHAs are reset to the FULL diff/report.
+        """
+        from . import revert as revert_mod
+
+        refs = packet.hunk_refs()
+        verdicts: list[dict] = []
+        limitations: list[str] = []
+        stats = {"model_requests": 0, "tokens_in": 0, "tokens_out": 0,
+                 "duration_ms": 0, "spot_checks_used": 0}
+        header: dict = {}
+        if revert_keep:
+            subset_text, mapping = revert_mod.subset_diff_text(
+                diff_text, packet, revert_keep)
+            subset_rep = revert_mod.subset_report(report, packet, revert_keep)
+            result = self.reviewer.review(subset_text, subset_rep,
+                                          mr_description)
+            sub = result.to_dict() if hasattr(result, "to_dict") else dict(result)
+            verdicts = revert_mod.remap_verdicts(
+                sub.get("verdicts") or [], mapping, packet)
+            stats = sub.get("stats") or stats
+            limitations = list(sub.get("limitations") or [])
+            header = dict(sub.get("header") or {})
+        covered = {(v["hunk_ref"]["file"], v["hunk_ref"]["hunk"])
+                   for v in verdicts}
+        skipped = 0
+        for r in refs:
+            if (r["file"], r["hunk"]) not in covered:
+                verdicts.append(revert_mod.skip_verdict(r))
+                skipped += 1
+        rep_header = report.get("header") or {}
+        header["diff_sha"] = (rep_header.get("diff_sha")
+                              or header.get("diff_sha") or packet.sha256)
+        header["snapshot_sha"] = (rep_header.get("snapshot_sha")
+                                  or header.get("snapshot_sha") or "")
+        header["report_sha"] = schemas.canonical_sha256(report)
+        limitations.append(
+            f"revert 模式：{skipped} 个回滚 hunk 未逐条评审，"
+            f"检查结果见 revert_check.json")
+        return {"header": header, "verdicts": verdicts,
+                "limitations": limitations, "stats": stats,
+                "coverage": schemas.build_coverage(verdicts, refs),
+                "protocol": schemas.PROTOCOL,
+                "protocol_version": schemas.PROTOCOL_VERSION}
+
     def _reviewer_model_requests(self, review):
         for attr in ("model_request_log", "model_requests"):
             reqs = getattr(self.reviewer, attr, None)
@@ -570,6 +634,8 @@ class Runner:
         """The run body (split out so run() can own TMPDIR/scratch setup)."""
         snapshot_holder: dict = {}
         cleaned = {"done": False}
+        revert_check = None
+        revert_keep: set = set()
         # Live review progress (review_progress.json in output_dir):
         # static evidence once the engine finishes, then one event per
         # model request / spot check, then final verdicts. Best-effort
@@ -644,6 +710,23 @@ class Runner:
                             run_spot_check(_d, req, _m))
                 except (AttributeError, TypeError):
                     pass
+                # Revert (rollback) mode: detect revert commits on the
+                # MR branch; when found (or forced), run the three
+                # revert checks and let the reviewer judge only the
+                # hand-written hunks (see review4/revert.py).
+                if self.revert_mode != "off":
+                    from . import revert as revert_mod
+                    detected = revert_mod.detect_reverts(repo, base, head)
+                    if detected or self.revert_mode == "on":
+                        revert_check = self._stage(
+                            record, "revert_check",
+                            lambda: revert_mod.run_checks(
+                                repo, base, head, packet, report_dict,
+                                snap_dir, detected))
+                        revert_keep = {
+                            (h["file"], h["hunk"])
+                            for h in (revert_check.get("handwritten_hunks")
+                                      or [])}
                 if self.require_approval and self._approval_gate(
                         record, packet, report_dict, diff_text, mr_description):
                     # Human rejected at the gate: clean end, no model call.
@@ -651,6 +734,9 @@ class Runner:
                     progress.set_final(None, status="rejected")
                     record.ended_at = runtime.now()
                     runtime.write_json(output_dir / "report.json", report_dict)
+                    if revert_check is not None:
+                        runtime.write_json(output_dir / "revert_check.json",
+                                           revert_check)
                     runtime.write_json(output_dir / "run.json", record.to_dict())
                     self._registry_call(
                         lambda r, rid: r.set_status(rid, "rejected"))
@@ -671,8 +757,9 @@ class Runner:
                             adapter, progress)
                     review_dict = self._stage(
                         record, "reviewer",
-                        lambda: self._run_reviewer(diff_text, report_dict, mr_description,
-                                                   packet=packet, output_dir=output_dir))
+                        lambda: self._run_reviewer_dispatch(
+                            diff_text, report_dict, mr_description,
+                            packet, output_dir, revert_check, revert_keep))
                 finally:
                     if orig_adapter is not None:
                         try:
@@ -732,6 +819,17 @@ class Runner:
         progress.set_final(assembled, status="completed")
         runtime.write_json(output_dir / "report.json", report_dict)
         runtime.write_json(output_dir / "review.json", assembled)
+        if revert_check is not None:
+            runtime.write_json(output_dir / "revert_check.json", revert_check)
+            record.verification["revert_check"] = {
+                "detected_reverts": len(revert_check.get("detected_reverts") or []),
+                "targets": revert_check.get("targets") or [],
+                "scope_checked": bool((revert_check.get("scope") or {}).get("checked")),
+                "extra_files": len((revert_check.get("scope") or {}).get("extra_files") or []),
+                "missing_files": len((revert_check.get("scope") or {}).get("missing_files") or []),
+                "dangling_symbols": len((revert_check.get("dangling_refs") or {}).get("dangling") or []),
+                "handwritten_hunks": len(revert_keep),
+                "spotcheck_hunks": len(revert_check.get("spotcheck_hunks") or [])}
         runtime.write_json(output_dir / "run.json", record.to_dict())
         self._registry_call(lambda r, rid: r.set_review_summary(rid, assembled))
         self._registry_call(lambda r, rid: r.set_status(rid, "completed"))

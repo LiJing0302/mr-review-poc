@@ -447,6 +447,104 @@ def _fake_spot_check(output="line 42: sendMessage called here", ok=True):
     return _check
 
 
+def _many_hunks_diff(n, path="src/big.ts"):
+    parts = [f"diff --git a/{path} b/{path}\n"
+             "index 1111111..2222222 100644\n"
+             f"--- a/{path}\n+++ b/{path}\n"]
+    line = 1
+    for i in range(n):
+        parts.append(f"@@ -{line},2 +{line},3 @@ function f{i}() {{\n")
+        parts.append(f" const a{i} = {i};\n")
+        parts.append(f"+const b{i} = {i};\n")
+        parts.append(f" const c{i} = {i};\n")
+        line += 3
+    return "".join(parts)
+
+
+def _report_for(diff):
+    r = schemas.ImpactReport(
+        header={"snapshot_sha": "a" * 40,
+                "diff_sha": hashlib.sha256(diff.encode()).hexdigest(),
+                "base_sha": "c" * 40, "head_sha": "d" * 40,
+                "engine_version": schemas.ENGINE_VERSION,
+                "module_versions": {}, "generated_at": "2026-11-13T00:00:00+00:00",
+                "partial": False},
+        items=[], unknown=[], stats={})
+    return r.to_dict()
+
+
+class _ChunkAdapter:
+    """Exploration replies unparseable text; final calls verdict exactly
+    the hunks named in the chunk instruction.
+
+    fail_above: raise a timeout when a chunk lists more hunks than this.
+    fail_hunks: {(file, hunk)} that always raise a timeout.
+    explore_error: raise on the exploration (tools) call instead.
+    extra_out_of_chunk: also emit a stray risk verdict for hunk 5 in
+    chunks that do not contain it (must be filtered by the reviewer).
+    chunk_sleep: seconds to sleep on each final call (deadline tests).
+    """
+
+    def __init__(self, fail_above=None, fail_hunks=(), explore_error=False,
+                 extra_out_of_chunk=False, chunk_sleep=0.0):
+        self.calls = []
+        self.fail_above = fail_above
+        self.fail_hunks = set(fail_hunks)
+        self.explore_error = explore_error
+        self.extra_out_of_chunk = extra_out_of_chunk
+        self.chunk_sleep = chunk_sleep
+        self._vid = 0
+
+    @property
+    def supports_structured_output(self):
+        return True
+
+    def call(self, messages, tools=None, response_format=None, timeout=120):
+        self.calls.append({"messages": messages, "tools": tools,
+                           "response_format": response_format})
+        if tools is not None:
+            if self.explore_error:
+                raise model_adapter.ModelAdapterError(
+                    "curl request timed out after 120s")
+            return "garbage", [], {}
+        if self.chunk_sleep:
+            time.sleep(self.chunk_sleep)
+        refs = []
+        for line in messages[-1]["content"].splitlines():
+            if line.startswith("- ") and "#" in line:
+                path, _, rest = line[2:].partition("#")
+                num = rest.split(" ", 1)[0]
+                if num.isdigit():
+                    refs.append((path, int(num)))
+        if self.fail_above is not None and len(refs) > self.fail_above:
+            raise model_adapter.ModelAdapterError(
+                "curl request timed out after 120s")
+        if any(r in self.fail_hunks for r in refs):
+            raise model_adapter.ModelAdapterError(
+                "curl request timed out after 120s")
+        verdicts = []
+        for path, num in refs:
+            self._vid += 1
+            verdicts.append({
+                "id": f"V-{self._vid:03d}",
+                "hunk_ref": {"file": path, "hunk": num, "header": "@@ x @@"},
+                "report_item_refs": [], "verdict": "not_risk",
+                "scope": "introduced", "reason": "chunk test verdict",
+                "missing": None})
+        if (self.extra_out_of_chunk and refs
+                and (refs[0][0], 5) not in refs):
+            self._vid += 1
+            verdicts.append({
+                "id": f"V-{self._vid:03d}",
+                "hunk_ref": {"file": refs[0][0], "hunk": 5,
+                             "header": "@@ x @@"},
+                "report_item_refs": [], "verdict": "risk",
+                "scope": "introduced", "reason": "out of chunk stray",
+                "missing": None})
+        return json.dumps({"verdicts": verdicts}), [], \
+            {"prompt_tokens": 10, "completion_tokens": 5}
+
+
 class _ScriptAdapter:
     """Adapter stub driven by ("error", msg) / ("reply", content) steps.
 
@@ -765,6 +863,89 @@ class TestReviewer(unittest.TestCase):
         self.assertTrue(all(v["verdict"] == "undetermined" for v in out["verdicts"]))
         self.assertTrue(all(v["missing"] == "model output unparseable"
                             for v in out["verdicts"]))
+
+    def test_chunked_submission_merges_all_chunks(self):
+        # 2026-11-20: a 124-hunk pass cannot hand in all verdicts in one
+        # 120s request (!5377 twice). Large passes submit in chunks.
+        diff = _many_hunks_diff(5)
+        adapter = _ChunkAdapter()
+        rev = reviewer.Reviewer(adapter, final_chunk_size=2)
+        out = rev.review(diff, _report_for(diff))
+        self.assertEqual(schemas.validate_review(out, _report_for(diff)), [])
+        self.assertEqual(len(out["verdicts"]), 5)
+        self.assertTrue(all(v["verdict"] == "not_risk" for v in out["verdicts"]))
+        self.assertFalse(any(v["missing"] == "no verdict from model"
+                             for v in out["verdicts"]))
+        # 1 exploration call + 3 chunk calls (2+2+1).
+        self.assertEqual(out["stats"]["model_requests"], 4)
+        # First chunk instruction lists hunks 1-2 only.
+        first_chunk = adapter.calls[1]["messages"][-1]["content"]
+        self.assertIn("src/big.ts#1", first_chunk)
+        self.assertIn("src/big.ts#2", first_chunk)
+        self.assertNotIn("src/big.ts#5", first_chunk)
+
+    def test_chunk_timeout_splits_and_recovers(self):
+        diff = _many_hunks_diff(6)
+        adapter = _ChunkAdapter(fail_above=2)
+        rev = reviewer.Reviewer(adapter, final_chunk_size=3)
+        out = rev.review(diff, _report_for(diff))
+        self.assertEqual(len(out["verdicts"]), 6)
+        self.assertTrue(all(v["verdict"] == "not_risk" for v in out["verdicts"]))
+        # 1 exploration + 1 failed chunk of 3 + 6 single-hunk chunks
+        # (the halved size is kept for the remaining hunks).
+        self.assertEqual(out["stats"]["model_requests"], 8)
+
+    def test_chunk_failure_isolates_one_hunk(self):
+        diff = _many_hunks_diff(5)
+        adapter = _ChunkAdapter(fail_hunks={("src/big.ts", 3)})
+        rev = reviewer.Reviewer(adapter, final_chunk_size=2)
+        out = rev.review(diff, _report_for(diff))
+        by_hunk = {v["hunk_ref"]["hunk"]: v for v in out["verdicts"]}
+        self.assertEqual(len(out["verdicts"]), 5)
+        self.assertEqual(by_hunk[3]["verdict"], "undetermined")
+        self.assertEqual(by_hunk[3]["reason"], "模型未对该 hunk 给出判断")
+        for n in (1, 2, 4, 5):
+            self.assertEqual(by_hunk[n]["verdict"], "not_risk", n)
+        self.assertTrue(any(
+            "final submission failed for hunk src/big.ts:3" in lim
+            for lim in out["limitations"]))
+        self.assertEqual(schemas.validate_review(out, _report_for(diff)), [])
+
+    def test_out_of_chunk_verdict_filtered(self):
+        diff = _many_hunks_diff(5)
+        adapter = _ChunkAdapter(extra_out_of_chunk=True)
+        rev = reviewer.Reviewer(adapter, final_chunk_size=2)
+        out = rev.review(diff, _report_for(diff))
+        self.assertEqual(len(out["verdicts"]), 5)
+        by_hunk = {v["hunk_ref"]["hunk"]: v for v in out["verdicts"]}
+        # The stray risk verdict for hunk 5 in early chunks is filtered;
+        # hunk 5 keeps its own chunk's not_risk.
+        self.assertEqual(by_hunk[5]["verdict"], "not_risk")
+
+    def test_exploration_error_still_submits(self):
+        diff = _many_hunks_diff(5)
+        adapter = _ChunkAdapter(explore_error=True)
+        rev = reviewer.Reviewer(adapter, final_chunk_size=2)
+        out = rev.review(diff, _report_for(diff))
+        self.assertEqual(len(out["verdicts"]), 5)
+        self.assertTrue(all(v["verdict"] == "not_risk" for v in out["verdicts"]))
+        self.assertTrue(any("exploration ended early" in lim
+                            for lim in out["limitations"]))
+
+    def test_chunked_deadline_stops_submission(self):
+        diff = _many_hunks_diff(5)
+        adapter = _ChunkAdapter(chunk_sleep=0.3)
+        rev = reviewer.Reviewer(adapter, final_chunk_size=2,
+                                max_seconds=0.3, final_reserve_seconds=0.05)
+        out = rev.review(diff, _report_for(diff))
+        by_hunk = {v["hunk_ref"]["hunk"]: v for v in out["verdicts"]}
+        # Final deadline = 0.3 + 0.05*3 = 0.45s; chunks sleep 0.3s each:
+        # chunk 1 (0-0.3) and chunk 2 (0.3-0.6) run, chunk 3 is cut off.
+        for n in (1, 2, 3, 4):
+            self.assertEqual(by_hunk[n]["verdict"], "not_risk", n)
+        self.assertEqual(by_hunk[5]["verdict"], "undetermined")
+        self.assertTrue(any("deadline reached" in lim
+                            for lim in out["limitations"]))
 
     def test_undetermined_missing_filled(self):
         data = json.loads(_verdicts_json())

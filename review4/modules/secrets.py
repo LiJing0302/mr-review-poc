@@ -11,6 +11,11 @@ summary keeps only the first 4 and last 2 characters of the match, the
 rest is redacted.
 
 Runs on the diff only (no snapshot, no tools). Never fails the run.
+
+Lock files are skipped entirely: their integrity hashes are high-entropy
+strings that false-positive the entropy check, and a big lockfile diff
+would eat the whole item cap with noise (observed: 20/20 items from
+package-lock.json on a rollback MR).
 """
 from __future__ import annotations
 
@@ -42,6 +47,18 @@ PATTERNS: list[tuple[str, re.Pattern]] = [
 _QUOTED = re.compile(r"""['"`]([^'"`\s]{20,200})['"`]""")
 MIN_ENTROPY = 4.5
 MAX_ITEMS = 20
+
+# Dependency lock files: never scanned (see module docstring).
+LOCK_FILES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb",
+    "Gemfile.lock", "Cargo.lock", "poetry.lock", "Pipfile.lock",
+    "composer.lock", "go.sum",
+}
+
+
+def _is_lock_file(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return name in LOCK_FILES or name.endswith(".lock")
 
 
 def _entropy(text: str) -> float:
@@ -100,8 +117,12 @@ def run(ctx: ModuleContext) -> ModuleResult:
     module = "secrets"
     items: list[ReportItem] = []
     scanned = 0
+    lock_skipped = 0
     for f in ctx.diff.files:
         if not f.head_path:
+            continue
+        if _is_lock_file(f.head_path):
+            lock_skipped += 1
             continue
         for hunk in f.hunks:
             for line in hunk.added_lines():
@@ -125,6 +146,7 @@ def run(ctx: ModuleContext) -> ModuleResult:
     ms = int((time.monotonic() - started) * 1000)
     result = ModuleResult(module=module, status="done", items=items, ms=ms)
     result.details["added_lines_scanned"] = scanned
+    result.details["lock_files_skipped"] = lock_skipped
     if len(items) >= MAX_ITEMS:
         result.details["items_truncated"] = True
     return result

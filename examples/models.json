@@ -40,6 +40,10 @@
               "reasoning_effort": "high"
             }
           }
+        },
+        {
+          "id": "glm-5-fp8",
+          "contextWindow": 200000
         }
       ]
     },
@@ -52,7 +56,9 @@
           "id": "qwen3.6-plus",
           "contextWindow": 128000,
           "maxTokens": 8192,
-          "samplingParams": {"enable_thinking": false},
+          "samplingParams": {
+            "enable_thinking": false
+          },
           "compat": {
             "maxTokensField": "max_tokens"
           }
@@ -61,7 +67,9 @@
           "id": "qwen3.7-plus",
           "contextWindow": 128000,
           "maxTokens": 8192,
-          "samplingParams": {"enable_thinking": false},
+          "samplingParams": {
+            "enable_thinking": false
+          },
           "compat": {
             "maxTokensField": "max_tokens"
           }
@@ -70,7 +78,9 @@
           "id": "qwen3.8-flash",
           "contextWindow": 128000,
           "maxTokens": 8192,
-          "samplingParams": {"enable_thinking": false},
+          "samplingParams": {
+            "enable_thinking": false
+          },
           "compat": {
             "maxTokensField": "max_tokens"
           }

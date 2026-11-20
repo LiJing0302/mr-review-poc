@@ -52,6 +52,11 @@ DEFAULT_MAX_SECONDS = 600
 # submission call: exploration stops at max_seconds - reserve, so a
 # model that keeps calling tools still gets one chance to hand in verdicts.
 FINAL_RESERVE_SECONDS = 60
+# Hunks per final-submission chunk. One verdict is ~300 chars of JSON;
+# asking for 124 at once (~35k output tokens) cannot finish inside the
+# 120s request timeout (MallApp !5377, twice). Large passes submit in
+# chunks of this many hunks, halving a chunk when its call fails.
+DEFAULT_FINAL_CHUNK_SIZE = 10
 MAX_TOOL_RESULT_CHARS = 12000
 
 # suoxie (2026-11-13 probe) validates this schema in strict shape: EVERY
@@ -170,6 +175,15 @@ _FINAL_INSTRUCTION = (
     "undetermined 必须写 missing。"
     "交卷前逐 hunk 自查有没有第二个独立问题。"
 )
+
+
+def _chunk_instruction(chunk) -> str:
+    """Final instruction scoped to one submission chunk of hunks."""
+    lines = "\n".join(
+        f"- {h['file']}#{h['hunk']} {h['header']}" for h in chunk)
+    return (_FINAL_INSTRUCTION
+            + f"\n本批只判以下 {len(chunk)} 个 hunk（编号为原 diff 中的编号），"
+              "只对这些 hunk 出 verdict，不要写其他 hunk 的：\n" + lines)
 
 
 def _render_items(items) -> str:
@@ -324,6 +338,7 @@ class Reviewer:
                  timeout=DEFAULT_TIMEOUT,
                  max_seconds=DEFAULT_MAX_SECONDS,
                  final_reserve_seconds=FINAL_RESERVE_SECONDS,
+                 final_chunk_size=DEFAULT_FINAL_CHUNK_SIZE,
                  structured_output=True):
         self.model_adapter = model_adapter
         self.spot_check = spot_check
@@ -334,6 +349,7 @@ class Reviewer:
         self.timeout = timeout
         self.max_seconds = max_seconds
         self.final_reserve_seconds = final_reserve_seconds
+        self.final_chunk_size = final_chunk_size
         self.structured_output = structured_output
         self.spot_check_log: list[dict] = []
         self.model_request_log: list[dict] = []
@@ -548,11 +564,24 @@ class Reviewer:
         # Context budget (pre-request estimate vs post-request actual).
         context_window, output_reserve = _adapter_context(self.model_adapter)
         checks_before = len(self.spot_check_log)
+        # Final submission budget: large passes submit in chunks, so the
+        # reserve kept back from exploration scales with the chunk count
+        # (capped at half the budget so exploration always gets time),
+        # and the submission phase gets its own deadline past max_seconds.
+        chunk_size = max(1, self.final_chunk_size or DEFAULT_FINAL_CHUNK_SIZE)
+        n_chunks = max(1, -(-len(hunks) // chunk_size))
+        reserve_full = (self.final_reserve_seconds or 0) * n_chunks
+        if self.max_seconds is None:
+            explore_reserve = reserve_full
+            final_deadline = None
+        else:
+            explore_reserve = min(reserve_full, self.max_seconds * 0.5)
+            final_deadline = started + self.max_seconds + reserve_full
 
         while (self._under_cap(requests, max_requests_per_pass)
                and self._under_cap(state["requests_used"],
                                    state["max_requests"])
-               and not self._explore_time_up(started)):
+               and not self._explore_time_up(started, explore_reserve)):
             est, over, over_reason = self._check_input_budget(
                 messages, context_window, output_reserve)
             if over:
@@ -593,12 +622,18 @@ class Reviewer:
                 messages.append({"role": "tool", "tool_call_id": tc.get("id") or "",
                                  "content": result})
 
-        if verdicts_raw is None and gap_reason is None:
-            if (self._time_up(started)
+        if verdicts_raw is None:
+            # Final submission. An exploration model error no longer skips
+            # it: submission is attempted whenever verdicts are still
+            # missing and budget remains (the error is kept as a note).
+            explore_gap = gap_reason
+            gap_reason = None
+            if ((final_deadline is not None
+                    and time.monotonic() > final_deadline)
                     or not self._under_cap(requests, max_requests_per_pass)
                     or not self._under_cap(state["requests_used"],
                                            state["max_requests"])):
-                gap_reason = "reviewer budget"
+                gap_reason = explore_gap or "reviewer budget"
             else:
                 est, over, over_reason = self._check_input_budget(
                     messages, context_window, output_reserve)
@@ -606,25 +641,41 @@ class Reviewer:
                     self.model_request_log.append(
                         {"n": requests + 1, "tool_calls": 0,
                          "estimated_input_tokens": est, "refused": over_reason})
-                    gap_reason = f"input over context window: {over_reason}"
+                    gap_reason = explore_gap or (
+                        f"input over context window: {over_reason}")
                 else:
                     tokens_in_estimated += est
-                    verdicts_raw, f_usage, f_attempts = self._final_structured_call(messages)
-                    requests += f_attempts
-                    state["requests_used"] += f_attempts
-                    t_in, t_out = _usage_tokens(f_usage)
-                    tokens_in += t_in
-                    tokens_out += t_out
-                    if verdicts_raw is None:
+                    if n_chunks <= 1:
+                        verdicts_raw, f_usage, f_attempts = \
+                            self._final_structured_call(messages)
+                        requests += f_attempts
+                        state["requests_used"] += f_attempts
+                        t_in, t_out = _usage_tokens(f_usage)
+                        tokens_in += t_in
+                        tokens_out += t_out
+                    else:
+                        merged, (c_in, c_out), c_attempts, c_notes = \
+                            self._final_chunked_calls(
+                                messages, hunks, final_deadline)
+                        requests += c_attempts
+                        state["requests_used"] += c_attempts
+                        tokens_in += c_in
+                        tokens_out += c_out
+                        limitations.extend(c_notes)
+                        verdicts_raw = merged
+                    if not verdicts_raw:
                         if getattr(self, "_final_error", None):
                             gap_reason = f"model error: {self._final_error[:200]}"
                         else:
                             gap_reason = "model output unparseable"
+                    if explore_gap:
+                        limitations.append(
+                            f"exploration ended early: {explore_gap}")
 
         # Record unparsed model output (truncated) so a future parse
         # failure can be diagnosed instead of guessed at. Verdict text
         # contains no credentials.
-        if verdicts_raw is None:
+        if not verdicts_raw:
             for label, raw in (("model text reply", unparsed_text),
                                ("structured repair reply",
                                 getattr(self, "_final_unparsed", None))):
@@ -661,14 +712,15 @@ class Reviewer:
     def _under_cap(requests, cap) -> bool:
         return cap is None or requests < cap
 
-    def _explore_time_up(self, started) -> bool:
+    def _explore_time_up(self, started, reserve=None) -> bool:
         """Exploration deadline: max_seconds minus the reserve kept for
         the final submission call. When this hits, the tool loop stops
         and the run falls through to _final_structured_call instead of
         giving up with "reviewer budget"."""
         if self.max_seconds is None:
             return False
-        reserve = self.final_reserve_seconds or 0
+        if reserve is None:
+            reserve = self.final_reserve_seconds or 0
         return (time.monotonic() - started
                 >= max(0, self.max_seconds - reserve))
 
@@ -691,13 +743,16 @@ class Reviewer:
     def _supports_structured(self) -> bool:
         return bool(getattr(self.model_adapter, "supports_structured_output", True))
 
-    def _call_model(self, messages, tools=None, response_format=None):
+    def _call_model(self, messages, tools=None, response_format=None,
+                    max_attempts=2):
         """One logical model call (one retry on ModelAdapterError).
 
         Returns (content, tool_calls, usage). The number of HTTP attempts
         (1, or 2 when the first failed and the retry ran) is left in
         self._last_call_attempts so the caller can count real requests.
-        Raises ModelAdapterError when both attempts fail.
+        Raises ModelAdapterError when both attempts fail. Chunked final
+        submission passes max_attempts=1: a timed-out chunk is split and
+        retried smaller instead of repeated at the same size.
         """
         attempts = 0
         while True:
@@ -711,7 +766,7 @@ class Reviewer:
             except ModelAdapterError as e:
                 # Schema rejections are deterministic: do not waste the
                 # retry on the identical request.
-                if attempts >= 2 or _is_schema_error(e):
+                if attempts >= max_attempts or _is_schema_error(e):
                     self._last_call_attempts = attempts
                     raise
 
@@ -729,7 +784,8 @@ class Reviewer:
                 for tc in tool_calls]
         return msg
 
-    def _final_structured_call(self, messages):
+    def _final_structured_call(self, messages, instruction=None,
+                               max_attempts=2):
         """The one repair: tool-free call, response_format when supported.
 
         Returns (verdicts_or_None, usage, attempts). Attempts is 0 when the
@@ -749,13 +805,16 @@ class Reviewer:
                                    "schema": VERDICT_JSON_SCHEMA}}
         try:
             content, _, usage = self._call_model(
-                messages + [{"role": "user", "content": _FINAL_INSTRUCTION}],
-                tools=None, response_format=fmt)
+                messages + [{"role": "user",
+                             "content": instruction or _FINAL_INSTRUCTION}],
+                tools=None, response_format=fmt, max_attempts=max_attempts)
         except ModelAdapterError as e:
             self._final_error = str(e)
             if fmt is not None and _is_schema_error(e):
                 structured_attempts = self._last_call_attempts
-                parsed, usage, text_attempts = self._final_text_call(messages)
+                parsed, usage, text_attempts = self._final_text_call(
+                    messages, instruction=instruction,
+                    max_attempts=max_attempts)
                 return parsed, usage, structured_attempts + text_attempts
             return None, {}, self._last_call_attempts
         attempts = self._last_call_attempts
@@ -767,7 +826,7 @@ class Reviewer:
             self._final_unparsed = content or ""
         return parsed, usage or {}, attempts
 
-    def _final_text_call(self, messages):
+    def _final_text_call(self, messages, instruction=None, max_attempts=2):
         """Plain-text repair after a deterministic schema rejection.
 
         Same instruction, no response_format; the verdicts are parsed
@@ -778,8 +837,9 @@ class Reviewer:
         schema_error = self._final_error
         try:
             content, _, usage = self._call_model(
-                messages + [{"role": "user", "content": _FINAL_INSTRUCTION}],
-                tools=None, response_format=None)
+                messages + [{"role": "user",
+                             "content": instruction or _FINAL_INSTRUCTION}],
+                tools=None, response_format=None, max_attempts=max_attempts)
         except ModelAdapterError as e:
             self._final_error = (
                 f"text repair failed after schema rejection: {e} "
@@ -796,6 +856,58 @@ class Reviewer:
                 "structured output rejected and text repair did not parse "
                 f"as verdict JSON (schema error was: {schema_error})")
         return parsed, usage or {}, attempts
+
+    def _final_chunked_calls(self, messages, hunks, final_deadline):
+        """Submit verdicts in chunks of hunks; split a chunk on failure.
+
+        Each chunk gets its own _final_structured_call scoped by
+        _chunk_instruction, with a single attempt: a failed chunk is
+        halved and retried smaller (the smaller size is kept for the
+        remaining hunks) instead of repeated at the same size. A chunk
+        that still fails at size 1 leaves its hunk to _fill_gaps; other
+        chunks are unaffected. Returned verdicts are filtered to the
+        chunk's hunks before merging, so an out-of-chunk verdict cannot
+        duplicate a later chunk's. Returns (merged_raw_verdicts,
+        (tokens_in, tokens_out), attempts, gap_notes).
+        """
+        remaining = list(hunks)
+        size = max(1, self.final_chunk_size or DEFAULT_FINAL_CHUNK_SIZE)
+        merged: list[dict] = []
+        tokens_in = tokens_out = 0
+        attempts_total = 0
+        gap_notes: list[str] = []
+        while remaining:
+            if (final_deadline is not None
+                    and time.monotonic() > final_deadline):
+                gap_notes.append(
+                    "final submission deadline reached; "
+                    f"{len(remaining)} hunks not submitted")
+                break
+            chunk = remaining[:size]
+            parsed, usage, attempts = self._final_structured_call(
+                messages, instruction=_chunk_instruction(chunk),
+                max_attempts=1)
+            attempts_total += attempts
+            t_in, t_out = _usage_tokens(usage)
+            tokens_in += t_in
+            tokens_out += t_out
+            if parsed is None:
+                if len(chunk) > 1:
+                    size = max(1, len(chunk) // 2)
+                    continue
+                gap_notes.append(
+                    "final submission failed for hunk "
+                    f"{chunk[0]['file']}:{chunk[0]['hunk']} "
+                    f"({self._final_error or 'unparseable output'})")
+                remaining = remaining[1:]
+                continue
+            keys = {(h["file"], h["hunk"]) for h in chunk}
+            for v in parsed:
+                ref = v.get("hunk_ref") or {}
+                if (ref.get("file"), ref.get("hunk")) in keys:
+                    merged.append(v)
+            remaining = remaining[len(chunk):]
+        return merged, (tokens_in, tokens_out), attempts_total, gap_notes
 
     # -- tool execution ---------------------------------------------------
 
