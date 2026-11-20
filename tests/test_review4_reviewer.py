@@ -1012,10 +1012,37 @@ class TestReviewer(unittest.TestCase):
         self.assertEqual(filler["verdict"], "undetermined")
         self.assertEqual(filler["missing"], "no verdict from model")
 
+    def test_voluntary_bad_scope_verdicts_are_reasked(self):
+        # 2026-11-20 !5391: the voluntary text submission carried
+        # scope=None on every verdict; validation dropped all of
+        # them and the pass judged 0 hunks. Coverage must be judged
+        # on verdicts that survive validation, so dropped hunks are
+        # re-asked through final submission.
+        data = json.loads(_verdicts_json())
+        for v in data["verdicts"]:
+            v["scope"] = None
+        mock = model_adapter.MockAdapter(
+            [{"content": json.dumps(data)},
+             {"content": _verdicts_json()}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertTrue(all(v["verdict"] != "undetermined"
+                            for v in out["verdicts"]))
+        self.assertFalse(any(v["missing"] == "no verdict from model"
+                             for v in out["verdicts"]))
+        self.assertTrue(any("bad scope" in lim
+                            for lim in out["limitations"]))
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+
     def test_bad_citation_dropped_and_hunk_filled(self):
+        # Hunk 1's verdict cites only an unknown item -> dropped by
+        # validation -> hunk 1 counts as missing and is re-asked; the
+        # completion call yields nothing, so it is filled.
         data = json.loads(_verdicts_json())
         data["verdicts"][0]["report_item_refs"] = ["R-999"]
-        mock = model_adapter.MockAdapter([{"content": json.dumps(data)}])
+        mock = model_adapter.MockAdapter(
+            [{"content": json.dumps(data)}, {"content": "garbage"}])
         rev = reviewer.Reviewer(mock)
         out = rev.review(DIFF, _report_dict())
         h1 = [v for v in out["verdicts"] if v["hunk_ref"]["hunk"] == 1][0]

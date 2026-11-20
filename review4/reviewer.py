@@ -629,15 +629,23 @@ class Reviewer:
         # partial voluntary submission silently leaves most hunks
         # unjudged and chunked submission never runs (MallApp !5377:
         # 30/124 judged, 94 filled as not_executed).
-        covered_keys = set()
-        for v in verdicts_raw or []:
-            if isinstance(v, dict):
-                ref = v.get("hunk_ref") or {}
-                if isinstance(ref.get("file"), str) \
-                        and isinstance(ref.get("hunk"), int):
-                    covered_keys.add((ref["file"], ref["hunk"]))
+        #
+        # Coverage is judged on verdicts that SURVIVE validation: a
+        # voluntary text submission bypasses the structured-output
+        # schema, so it can carry verdicts _normalize_verdicts drops
+        # (MallApp !5391: all 6 verdicts had scope=None, all dropped,
+        # 0 judged). Dropped hunks count as missing and are re-asked.
+        visible_ids = evidence_item_ids(evidence)
+        early_verdicts: list[dict] = []
+        if verdicts_raw:
+            early_verdicts, early_dropped = self._normalize_verdicts(
+                verdicts_raw, visible_ids, hunks)
+            limitations.extend(early_dropped)
+        covered_keys = {(v["hunk_ref"]["file"], v["hunk_ref"]["hunk"])
+                        for v in early_verdicts}
         missing_hunks = [h for h in hunks
                          if (h["file"], h["hunk"]) not in covered_keys]
+        final_verdicts: list[dict] = []
 
         if missing_hunks:
             # Final submission for the hunks still missing a verdict.
@@ -664,7 +672,7 @@ class Reviewer:
                 else:
                     tokens_in_estimated += est
                     final_raw = None
-                    if n_chunks <= 1 and not verdicts_raw:
+                    if n_chunks <= 1 and not early_verdicts:
                         final_raw, f_usage, f_attempts = \
                             self._final_structured_call(messages)
                         requests += f_attempts
@@ -683,9 +691,11 @@ class Reviewer:
                         limitations.extend(c_notes)
                         final_raw = merged
                     if final_raw:
-                        verdicts_raw = list(verdicts_raw or []) \
-                            + list(final_raw)
-                    elif not verdicts_raw:
+                        final_verdicts, final_dropped = \
+                            self._normalize_verdicts(
+                                final_raw, visible_ids, hunks)
+                        limitations.extend(final_dropped)
+                    elif not early_verdicts:
                         if getattr(self, "_final_error", None):
                             gap_reason = f"model error: {self._final_error[:200]}"
                         else:
@@ -697,7 +707,7 @@ class Reviewer:
         # Record unparsed model output (truncated) so a future parse
         # failure can be diagnosed instead of guessed at. Verdict text
         # contains no credentials.
-        if not verdicts_raw:
+        if not early_verdicts and not final_verdicts:
             for label, raw in (("model text reply", unparsed_text),
                                ("structured repair reply",
                                 getattr(self, "_final_unparsed", None))):
@@ -706,10 +716,9 @@ class Reviewer:
                         f"{label} did not parse as verdict JSON "
                         f"(first 4000 chars): {raw[:4000]}")
 
-        verdicts, dropped = self._normalize_verdicts(
-            verdicts_raw, evidence_item_ids(evidence), hunks)
-        for note in dropped:
-            limitations.append(note)
+        verdicts = early_verdicts + final_verdicts
+        for i, v in enumerate(verdicts, 1):
+            v["id"] = f"V-{i:03d}"
         verdicts, gap_notes = self._fill_gaps(verdicts, hunks, gap_reason)
         limitations.extend(gap_notes)
 
