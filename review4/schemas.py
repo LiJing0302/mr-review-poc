@@ -45,6 +45,12 @@ class ReportItem:
     source: str                # how it was computed, e.g. "codegraph impact sendMessage --json"
     confidence: str            # confirmed | heuristic
     cost_tokens: int = 0       # estimated tokens, for budget packing
+    end_line: int | None = None      # symbol span end (1-based inclusive),
+                                     # symbol_* items only; attachment aid for
+                                     # hunk_evidence, never rendered
+    symbol_file: str | None = None   # definition file of `symbol`,
+                                     # caller/callee items only; attachment
+                                     # aid for hunk_evidence, never rendered
 
 
 @dataclass

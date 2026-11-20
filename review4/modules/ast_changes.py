@@ -234,7 +234,8 @@ def run(ctx: ModuleContext) -> ModuleResult:
                     items.append(ReportItem(id="", module=module, kind=kind, file=rel,
                                             line=sym["line"], symbol=sym["name"],
                                             summary=f"{sym['name']}: {sym['kind']} added in {rel}:{sym['line']}",
-                                            source=f"ts_ast.js {rel}", confidence="confirmed"))
+                                            source=f"ts_ast.js {rel}", confidence="confirmed",
+                                            end_line=sym["end_line"]))
                     changed_symbols.append({"name": sym["name"], "kind": sym["kind"],
                                             "file": rel, "line": sym["line"], "change": "added"})
                 elif sym["text_hash"] != base_syms[key]["text_hash"]:
@@ -243,7 +244,8 @@ def run(ctx: ModuleContext) -> ModuleResult:
                     items.append(ReportItem(id="", module=module, kind=kind, file=rel,
                                             line=sym["line"], symbol=sym["name"],
                                             summary=f"{sym['name']}: {sym['kind']} modified in {rel}:{sym['line']}",
-                                            source=f"ts_ast.js {rel}", confidence="confirmed"))
+                                            source=f"ts_ast.js {rel}", confidence="confirmed",
+                                            end_line=sym["end_line"]))
                     changed_symbols.append({"name": sym["name"], "kind": sym["kind"],
                                             "file": rel, "line": sym["line"], "change": "modified"})
             for key, sym in sorted(base_syms.items()):
@@ -251,7 +253,8 @@ def run(ctx: ModuleContext) -> ModuleResult:
                     items.append(ReportItem(id="", module=module, kind="symbol_deleted", file=rel,
                                             line=sym["line"], symbol=sym["name"],
                                             summary=f"{sym['name']}: {sym['kind']} deleted (was {rel}:{sym['line']})",
-                                            source=f"ts_ast.js {rel}", confidence="confirmed"))
+                                            source=f"ts_ast.js {rel}", confidence="confirmed",
+                                            end_line=sym["end_line"]))
         ctx.shared["changed_symbols"] = sorted(
             changed_symbols, key=lambda s: (s["file"], s["line"], s["name"]))
         ms = int((time.monotonic() - started) * 1000)

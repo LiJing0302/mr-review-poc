@@ -8,10 +8,16 @@ Attachment rules (deterministic, in report order — the report is
 already priority-sorted, so within a hunk the order is priority order):
 
 1. Caller / callee / impact items attach to the hunk that changed the
-   item's symbol. The symbol -> hunk map comes from the symbol_modified
-   / symbol_added / symbol_deleted items (their file + line pin the
-   hunk). A symbol changed in several hunks maps to the first one;
-   a symbol with no symbol_* item falls through to rule 2.
+   item's symbol. The (file, symbol) -> hunk map comes from the
+   symbol_modified / symbol_added / symbol_deleted items: a symbol maps
+   to the hunk holding its definition line when there is one (signature
+   first), else to the first hunk intersecting its span [line, end_line]
+   (a body-only change leaves the definition line outside every hunk).
+   Edge items look the symbol up by its definition file (symbol_file)
+   so same-named symbols in different files do not collide; items
+   without symbol_file fall back to a name-only map. A symbol changed
+   in several hunks maps to the first one; a symbol with no symbol_*
+   item falls through to rule 2.
 2. Any other item with file + line attaches to the hunk in that file
    whose new or old line range contains the line (old range covers
    deleted symbols, whose line is a base-file line).
@@ -78,6 +84,16 @@ def _find_hunk(by_file, path, line):
     return None
 
 
+def _find_hunk_span(by_file, path, lo, hi):
+    """(file, hunk_no) of the first hunk intersecting [lo, hi), or None."""
+    if path is None or lo is None or hi is None:
+        return None
+    for n, _header, spans in by_file.get(path, ()):  # file order
+        if any(slo < hi and lo < shi for slo, shi in spans):
+            return (path, n)
+    return None
+
+
 def _first_hunk(by_file, path):
     """(file, hunk_no) of the first hunk of a file, or None."""
     entries = by_file.get(path)
@@ -106,17 +122,38 @@ def build_hunk_evidence(packet, items, unknown=None):
         for n, header, _spans in entries:
             headers[(path, n)] = header
 
-    # Symbol -> hunk, from the symbol_* items (first hunk wins).
+    # (file, symbol) -> hunk, from the symbol_* items (first hunk wins).
+    # A symbol maps to the hunk holding its definition line when there
+    # is one (signature first: caller compatibility breaks at the
+    # signature); otherwise to the first hunk intersecting the symbol's
+    # span [line, end_line]. A body-only change leaves the definition
+    # line outside every hunk, and those symbols used to miss the map
+    # entirely, sending all their caller/callee evidence to the global
+    # section (2026-11-20 MallApp MR!5377: 15 symbols, 94 items).
+    # Keying by (file, symbol) keeps same-named symbols in different
+    # files apart; a name-only map remains as fallback for edge items
+    # that carry no symbol_file (older reports / other producers).
     symbol_hunk = {}
+    symbol_hunk_by_name = {}
     for it in items:
         if _get(it, "kind") not in _SYMBOL_KINDS:
             continue
         symbol = _get(it, "symbol")
-        if not symbol or symbol in symbol_hunk:
+        path = _get(it, "file")
+        line = _get(it, "line")
+        if not symbol or not path or line is None:
             continue
-        key = _find_hunk(by_file, _get(it, "file"), _get(it, "line"))
+        fkey = (path, symbol)
+        if fkey in symbol_hunk:
+            continue
+        key = _find_hunk(by_file, path, line)
+        if key is None:
+            end_line = _get(it, "end_line")
+            hi = (end_line + 1) if isinstance(end_line, int) and end_line >= line else line + 1
+            key = _find_hunk_span(by_file, path, line, hi)
         if key is not None:
-            symbol_hunk[symbol] = key
+            symbol_hunk[fkey] = key
+            symbol_hunk_by_name.setdefault(symbol, key)
 
     per_hunk: dict[tuple, list] = {}
     global_items: list[dict] = []
@@ -128,7 +165,11 @@ def build_hunk_evidence(packet, items, unknown=None):
         line = _get(it, "line")
         key = None
         if kind in _EDGE_KINDS and symbol:
-            key = symbol_hunk.get(symbol)
+            symbol_file = _get(it, "symbol_file")
+            if symbol_file:
+                key = symbol_hunk.get((symbol_file, symbol))
+            if key is None:
+                key = symbol_hunk_by_name.get(symbol)
         if key is None:
             key = _find_hunk(by_file, path, line)
         if key is None and path is not None:

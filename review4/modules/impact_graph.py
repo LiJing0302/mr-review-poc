@@ -190,7 +190,8 @@ def run(ctx: ModuleContext) -> ModuleResult:
     dropped_test_edges = 0
 
     def add(kind: str, symbol: str, file: str | None, line: int | None,
-            summary: str, source: str, confidence: str = "confirmed") -> None:
+            summary: str, source: str, confidence: str = "confirmed",
+            symbol_file: str | None = None) -> None:
         nonlocal dropped_test_edges
         if not file:
             return
@@ -203,7 +204,7 @@ def run(ctx: ModuleContext) -> ModuleResult:
         seen.add(key)
         items.append(ReportItem(id="", module=module, kind=kind, file=file, line=line,
                                 symbol=symbol, summary=summary, source=source,
-                                confidence=confidence))
+                                confidence=confidence, symbol_file=symbol_file))
 
     for sym in changed:
         name = sym["name"]
@@ -243,7 +244,8 @@ def run(ctx: ModuleContext) -> ModuleResult:
                 else:
                     summary = f"{name} calls {other} ({f}:{line})"
                 add(kind, name, f, line, summary,
-                    f"codegraph {key} {name} --json")
+                    f"codegraph {key} {name} --json",
+                    symbol_file=sym.get("file"))
     ms = int((time.monotonic() - started) * 1000)
     result = ModuleResult(module=module, status="done", items=items, ms=ms)
     if selection:
