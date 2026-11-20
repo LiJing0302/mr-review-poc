@@ -100,6 +100,46 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(self.store.jobs()[0]['status'],'running')
         reg.set_status('r1','completed'); a.reconcile(self.store,reg)
         self.assertEqual(self.store.jobs()[0]['status'],'completed')
+    def test_manual_rerun_of_merged_mr_survives_scan_and_dispatches(self):
+        self.scan()
+        self.mr['state']='merged'
+        self.scan()
+        old=self.store.jobs()[0]
+        self.assertEqual(old['status'], 'cancelled')
+        self.store.action('jobs', old['id'], 'rerun')
+        self.scan()
+        job=self.store.jobs()[0]
+        self.assertEqual((job['status'], job['manual'], job['base_sha'], job['head_sha']),
+                         ('queued', 1, BASE, HEAD))
+        reg=RunRegistry(Path(self.tmp.name)/'runs')
+        class Server: registry=reg
+        info={'url':job['url'], 'base_sha':BASE, 'head_sha':HEAD, 'title':'test', 'description':'d'}
+        def launch(server, **kw):
+            self.assertEqual((kw['base'], kw['head']), (BASE, HEAD))
+            reg.create_run('merged-run')
+            return {'run_id':'merged-run'}
+        with mock.patch.object(a.mrcreate, 'load_gitlab_mr', return_value=info):
+            a.dispatch(self.store, Server(), launch, lambda p:self.client)
+        self.assertEqual(self.store.jobs()[0]['status'], 'running')
+
+    def test_merged_rerun_rejects_changed_snapshot(self):
+        self.scan()
+        self.mr['state']='merged'
+        self.scan()
+        self.store.action('jobs', self.store.jobs()[0]['id'], 'rerun')
+        self.mr['diff_refs']={**self.mr['diff_refs'], 'head_sha':HEAD2}
+        launch=mock.Mock()
+        a.dispatch(self.store, object(), launch, lambda p:self.client)
+        launch.assert_not_called()
+        self.assertEqual(self.store.jobs()[0]['status'], 'superseded')
+
+    def test_rerun_of_closed_mr_is_rejected(self):
+        self.scan()
+        self.mr['state']='closed'
+        self.scan()
+        with self.assertRaisesRegex(ValueError, 'MR 未打开、未合并或快照未就绪'):
+            self.store.action('jobs', self.store.jobs()[0]['id'], 'rerun')
+
     def test_changed_snapshot_not_launched(self):
         self.scan(); self.mr['diff_refs']={**self.mr['diff_refs'],'head_sha':HEAD2}
         launch=mock.Mock(); a.dispatch(self.store,object(),launch,lambda p:self.client)
@@ -211,6 +251,11 @@ class AutomationTests(unittest.TestCase):
 
     def test_dashboard_api_create_pause_and_scan(self):
         from review4.serve import create_server
+        self.scan()
+        reg=RunRegistry(self.store.path.parent)
+        reg.create_run('reviewed')
+        (reg.run_dir('reviewed')/'review.json').write_text(json.dumps({'verdicts': [
+            {'verdict':'risk'}, {'verdict':'not_risk'}, {'verdict':'undetermined'}]}))
         server=create_server(0, runs_dir=self.store.path.parent)
         thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
         try:
@@ -220,6 +265,13 @@ class AutomationTests(unittest.TestCase):
                 r=con.getresponse(); value=json.loads(r.read()); status=r.status; con.close(); return status,value
             status,value=request('GET','/api/automation'); self.assertEqual(status,200)
             self.assertEqual(value['projects'][0]['id'],self.pid)
+            self.assertEqual(value['jobs'][0]['url'], 'https://git.example/g/repo/-/merge_requests/1')
+            self.assertIsNone(value['jobs'][0]['review_counts'])
+            with self.store.connect() as db:
+                db.execute("UPDATE jobs SET run_id='reviewed'")
+            _,value=request('GET','/api/automation')
+            self.assertEqual(value['jobs'][0]['review_counts'],
+                             {'risk':1, 'not_risk':1, 'undetermined':1, 'total':3})
             self.assertFalse(value['health']['online'])
             self.assertEqual(request('POST',f'/api/automation/projects/{self.pid}/pause',{})[0],200)
             self.assertFalse(self.project()['enabled'])

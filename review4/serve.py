@@ -81,6 +81,7 @@ from . import gate as gate_mod  # noqa: E402
 from . import mrcreate  # noqa: E402
 from .launch import launch_review  # noqa: E402
 from . import automation  # noqa: E402
+from . import gitlab_comments  # noqa: E402
 from . import review_progress as progress_mod  # noqa: E402
 from .registry import RunRegistry, default_runs_root, validate_run_id  # noqa: E402
 
@@ -347,7 +348,11 @@ class _Handler(BaseHTTPRequestHandler):
                 "model": self.server.default_model,
                 "runs_root": str(self.server.runs_root)})
         if path == "/api/automation":
-            return self._send_json(200, {"projects": self.server.automation.projects(), "jobs": self.server.automation.jobs(), "health": self.server.automation.health()})
+            jobs = self.server.automation.jobs()
+            for job in jobs:
+                job["review_counts"] = (review_counts_for_run(self._registry, job["run_id"])
+                                        if job.get("run_id") else None)
+            return self._send_json(200, {"projects": self.server.automation.projects(), "jobs": jobs, "health": self.server.automation.health()})
         if path == "/api/models":
             return self._serve_models()
         if path == "/api/bench":
@@ -355,6 +360,11 @@ class _Handler(BaseHTTPRequestHandler):
         parts = [p for p in path.split("/") if p]
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "runs":
             return self._serve_run_detail(parts[2])
+        if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "gitlab-comment":
+            try:
+                return self._send_json(200, gitlab_comments.preview(self.server.automation, self._registry, parts[2]))
+            except ValueError:
+                return self._send_json(400, {"error": "无效的运行编号"})
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "runs" \
                 and parts[3] == "log":
             return self._serve_run_log(parts[2], parse_qs(parsed.query))
@@ -385,6 +395,17 @@ class _Handler(BaseHTTPRequestHandler):
                     self.server.automation.action(parts[2], int(parts[3]), parts[4])
                     return self._send_json(200, {"ok": True})
             except (ValueError, RuntimeError) as exc:
+                return self._send_json(400, {"error": str(exc)})
+        if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "gitlab-comment":
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                return self._send_json(415, {"error": "请求必须使用 application/json"})
+            origin = self.headers.get("Origin")
+            if origin and origin != "http://" + self.headers.get("Host", ""):
+                return self._send_json(403, {"error": "请求来源不匹配"})
+            try:
+                result = gitlab_comments.publish(self.server.automation, self._registry, parts[2], self._read_json_body().get("digest"))
+                return self._send_json(200, result)
+            except (ValueError, gitlab_comments.PublishError) as exc:
                 return self._send_json(400, {"error": str(exc)})
         if len(parts) == 2 and parts[0] == "api" and parts[1] == "runs":
             return self._serve_create_run()

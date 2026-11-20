@@ -43,6 +43,7 @@ class Store:
         with self.connect() as db:
             db.executescript('''
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS gitlab_comments (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, note_id INTEGER, url TEXT, updated_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS projects (
               id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, repo TEXT NOT NULL,
               token_env TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
@@ -167,7 +168,7 @@ class Store:
                 old = db.execute('SELECT * FROM jobs WHERE id=?', (ident,)).fetchone()
                 if not old: raise ValueError('任务不存在')
                 obs = db.execute('SELECT * FROM observations WHERE project_id=? AND iid=?', (old['project_id'], old['iid'])).fetchone()
-                if not obs or obs['state'] != 'opened' or not obs['base_sha'] or not obs['head_sha']: raise ValueError('MR 未打开或快照未就绪')
+                if not obs or obs['state'] not in ('opened', 'merged') or not obs['base_sha'] or not obs['head_sha']: raise ValueError('MR 未打开、未合并或快照未就绪')
                 if action == 'retry' and old['status'] not in ('failed', 'unknown'): raise ValueError('只能重试失败或状态未知的任务')
                 if old['status'] == 'unknown':
                     if old['process_group'] and process_group.members(old['process_group']) != []:
@@ -256,7 +257,7 @@ def observe(db, project, mr, ts):
     db.execute('''INSERT INTO observed_pushes(project_id,iid,sha) VALUES(?,?,?)
         ON CONFLICT(project_id,iid) DO UPDATE SET sha=COALESCE(excluded.sha, observed_pushes.sha)''', (project['id'], iid, push_sha))
     if state != 'opened':
-        db.execute("UPDATE jobs SET status='cancelled',updated_at=? WHERE project_id=? AND iid=? AND status IN ('waiting_snapshot','debouncing','queued')",(ts,project['id'],iid)); return
+        db.execute("UPDATE jobs SET status='cancelled',updated_at=? WHERE project_id=? AND iid=? AND status IN ('waiting_snapshot','debouncing','queued') AND NOT (manual=1 AND ?='merged')", (ts,project['id'],iid,state)); return
     if not base or not head:
         # A not-yet-materialized diff must remain visible and be rechecked even
         # when GitLab does not advance updated_at after calculating diff_refs.
@@ -477,7 +478,7 @@ def dispatch(store, server, launcher, client_factory=GitLab):
         client = client_factory(project)
         latest = client.detail(job['iid']); refs = latest.get('diff_refs') or {}
         if not isinstance(refs, dict): refs = {}
-        eligible = (latest.get('state') == 'opened' and
+        eligible = (latest.get('state') in (('opened', 'merged') if job['manual'] else ('opened',)) and
                     (not job['target_branch'] or latest.get('target_branch') == job['target_branch']) and
                     (job['include_draft'] or not (latest.get('draft') or latest.get('work_in_progress'))))
         if (not eligible or _sha(refs.get('base_sha')) != job['base_sha'] or
@@ -493,7 +494,7 @@ def dispatch(store, server, launcher, client_factory=GitLab):
         current = client.detail(job['iid'])
         current_refs = current.get('diff_refs') or {}
         if not isinstance(current_refs, dict): current_refs = {}
-        current_eligible = (current.get('state') == 'opened' and
+        current_eligible = (current.get('state') in (('opened', 'merged') if job['manual'] else ('opened',)) and
                             (not job['target_branch'] or current.get('target_branch') == job['target_branch']) and
                             (job['include_draft'] or not (current.get('draft') or current.get('work_in_progress'))))
         current_matches = (_sha(current_refs.get('base_sha')) == job['base_sha'] and
