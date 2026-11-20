@@ -101,6 +101,42 @@ class TestDetectScopeHandwritten(unittest.TestCase):
             repo, base, bad, revert, head = _make_revert_repo(Path(tmp))
             self.assertEqual(revert_mod.detect_reverts(repo, base, bad), [])
 
+    def test_revert_of_merge_commit(self):
+        # Reverting a MERGE commit: the inverse diff must use the
+        # first parent explicitly (`<merge>^!` yields an empty diff).
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            _git(repo, "config", "user.name", "test")
+            _git(repo, "config", "user.email", "test@example.com")
+            (repo / "a.txt").write_text("line1\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "base")
+            branch = _git(repo, "branch", "--show-current")
+            _git(repo, "checkout", "-qb", "feature")
+            (repo / "a.txt").write_text("line1\nfeature line\n")
+            (repo / "b.txt").write_text("new file\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "feature")
+            _git(repo, "checkout", "-q", branch)
+            _git(repo, "merge", "-q", "--no-ff", "feature",
+                 "-m", "merge feature")
+            merge = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "revert", "--no-edit", "-m", "1", merge)
+            head = _git(repo, "rev-parse", "HEAD")
+            detected = revert_mod.detect_reverts(repo, merge, head)
+            self.assertEqual(len(detected), 1)
+            self.assertEqual(detected[0]["target"], merge)
+            diff = _git(repo, "diff", f"{merge}..{head}")
+            packet = parse_diff(diff)
+            scope, keep = revert_mod.scope_and_handwritten(
+                repo, [merge], packet)
+            self.assertTrue(scope["checked"])
+            self.assertEqual(scope["extra_files"], [])
+            self.assertEqual(scope["missing_files"], [])
+            self.assertEqual(keep, set())
+
 
 class TestDanglingRefs(unittest.TestCase):
     def test_deleted_symbol_still_referenced(self):
@@ -130,6 +166,27 @@ class TestDanglingRefs(unittest.TestCase):
             self.assertTrue(any(r["file"] == "src/c.ts"
                                 for r in d["references"]))
             self.assertEqual(out["typecheck_other_item_ids"], ["R-003"])
+
+    def test_same_name_local_is_not_dangling(self):
+        # Another file declaring its own `foo` is a different symbol,
+        # not a dangling reference to the deleted one.
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "snap"
+            (snap / "src").mkdir(parents=True)
+            (snap / "src" / "other.ts").write_text(
+                "const foo = () => 1;\nfoo();\n")
+            (snap / "src" / "a.ts").write_text("export const x = 1;\n")
+            items = [{"id": "R-001", "module": "ast_changes",
+                      "kind": "symbol_deleted", "file": "src/a.ts",
+                      "symbol": "foo", "summary": "foo deleted"}]
+            out = revert_mod.dangling_refs(items, str(snap))
+            self.assertEqual(out["deleted_symbols"], 1)
+            # The declaration line is dropped; the bare `foo();` usage
+            # in that same file still shows (heuristic), so assert on
+            # the declaration specifically.
+            for d in out["dangling"]:
+                for r in d["references"]:
+                    self.assertNotIn("const foo", r["text"])
 
 
 class TestSubsetAndRemap(unittest.TestCase):

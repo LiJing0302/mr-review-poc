@@ -100,8 +100,13 @@ def detect_reverts(repo, base, head) -> list[dict]:
 # ---------------------------------------------------------------- checks 2+3
 
 def _inverse_packet(repo, target):
-    """DiffPacket of what `target` introduced (vs first parent), or None."""
-    text = _git(repo, ["diff", f"{target}^!"])
+    """DiffPacket of what `target` introduced (vs first parent), or None.
+
+    Explicit two-tree form `<target>^1 <target>`: the `<target>^!`
+    shorthand yields an EMPTY diff for merge commits (verified), and
+    reverting a merge uses the first parent as mainline anyway.
+    """
+    text = _git(repo, ["diff", f"{target}^1", target])
     if text is None:
         return None
     try:
@@ -169,8 +174,29 @@ def spotcheck_hunks(packet) -> list[dict]:
 
 # ---------------------------------------------------------------- check 1
 
+def _is_declaration(text: str, name: str) -> bool:
+    """True when a hit line DECLARES `name` (a different, local symbol).
+
+    Word search alone drowns in same-name locals (`const scrollOffset
+    = ...` in an unrelated file). A declaration line is another
+    symbol that happens to share the name, not a dangling reference.
+    """
+    n = re.escape(name)
+    if re.match(rf"\s*(export\s+)?(default\s+)?(abstract\s+)?"
+                rf"(const|let|var|function|interface|type|class|enum)\s+{n}\b",
+                text):
+        return True
+    if re.match(rf"\s*(const|let|var)\s*[\[{{][^\]}}]*\b{n}\b", text):
+        return True
+    return False
+
+
 def _rg_search(snapshot_dir, name, cap):
-    """Word-boundary hits for `name` in the snapshot: [{file,line,text}]."""
+    """Word-boundary hits for `name` in the snapshot: [{file,line,text}].
+
+    Declaration lines (same-name locals in other files) are dropped;
+    usages and imports are kept.
+    """
     hits = []
     if not snapshot_dir or not Path(snapshot_dir).is_dir():
         return hits
@@ -202,8 +228,11 @@ def _rg_search(snapshot_dir, name, cap):
         path = m.group(1)
         if path.startswith(base + "/"):
             path = path[len(base) + 1:]
+        text = m.group(3).strip()[:200]
+        if _is_declaration(text, name):
+            continue
         hits.append({"file": path, "line": int(m.group(2)),
-                     "text": m.group(3).strip()[:200]})
+                     "text": text})
         if len(hits) >= cap:
             break
     return hits
