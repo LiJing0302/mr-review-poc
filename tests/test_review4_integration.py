@@ -158,6 +158,22 @@ class TestEndToEndMockModel(unittest.TestCase):
                                   capture_output=True, text=True, check=True)
             self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
 
+    def test_spot_check_exists(self):
+        # 2026-11-23 !5397 误报：模型用 rg 搜文件名判断图片不存在。
+        # exists 是程序可查的事实，返回 true/false 都算 ok。
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "img.png").write_bytes(b"\x89PNG")
+            result = run_spot_check(tmp, {"kind": "exists", "path": "img.png"})
+            self.assertTrue(result["ok"])
+            self.assertIn("exists: true", result["output"])
+            result = run_spot_check(tmp, {"kind": "exists", "path": "nope.png"})
+            self.assertTrue(result["ok"])
+            self.assertIn("exists: false", result["output"])
+            result = run_spot_check(tmp, {"kind": "exists", "path": "../x"})
+            self.assertFalse(result["ok"])
+            result = run_spot_check(tmp, {"kind": "exists"})
+            self.assertFalse(result["ok"])
+
     def test_spot_check_refuses_path_escape(self):
         with tempfile.TemporaryDirectory() as tmp:
             result = run_spot_check(tmp, {"kind": "read", "path": "../escape.txt"})

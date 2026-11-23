@@ -639,6 +639,9 @@ class TestReviewer(unittest.TestCase):
     def test_tools_only_spot_check(self):
         names = [t["function"]["name"] for t in reviewer.TOOLS]
         self.assertEqual(names, ["spot_check"])
+        kinds = reviewer.TOOLS[0]["function"]["parameters"]["properties"]["kind"]["enum"]
+        self.assertEqual(kinds, ["read", "rg", "exists"])
+        self.assertIn("rg 无结果不能证明文件不存在", reviewer._SYSTEM_PROMPT)
 
     def test_unknown_tool_rejected(self):
         # A model that still asks for the removed get_report_page tool

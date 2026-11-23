@@ -131,15 +131,15 @@ TOOLS = [
     {"type": "function",
      "function": {
          "name": "spot_check",
-         "description": "定点核对：读文件或 rg 搜索。必须锚定一个未知清单条目 id（如 U-001）、一个 hunk（如 hunk:src/chat.ts:1）或一个本轮可见的报告条目（如 R-001，核对该条目指向的代码位置）。每 MR 最多 N 次（见系统提示）。不许调图、不许调搜索做收集。",
+         "description": "定点核对：读文件、rg 搜索文件内容，或 exists 查文件是否存在。必须锚定一个未知清单条目 id（如 U-001）、一个 hunk（如 hunk:src/chat.ts:1）或一个本轮可见的报告条目（如 R-001，核对该条目指向的代码位置）。每 MR 最多 N 次（见系统提示）。不许调图、不许调搜索做收集。",
          "parameters": {"type": "object",
                         "properties": {
                             "anchor": {"type": "string",
                                       "description": "未知清单条目 id（如 U-001）、hunk 锚点（如 hunk:src/chat.ts:1）或报告条目 id（如 R-001）"},
-                            "kind": {"type": "string", "enum": ["read", "rg"],
-                                    "description": "read=读文件，rg=搜索"},
+                            "kind": {"type": "string", "enum": ["read", "rg", "exists"],
+                                    "description": "read=读文件，rg=搜索文件内容，exists=查文件是否存在（图片等资源存在性用这个）"},
                             "path": {"type": "string",
-                                    "description": "仓库内相对路径（read 必填，锚 R-xxx 时可省、默认读该条目文件；rg 可选，缺省为全仓，锚 R-xxx 时缺省只搜该条目文件）"},
+                                    "description": "仓库内相对路径（read/exists 必填，read 锚 R-xxx 时可省、默认读该条目文件；rg 可选，缺省为全仓，锚 R-xxx 时缺省只搜该条目文件）"},
                             "pattern": {"type": "string",
                                        "description": "rg 的搜索模式（kind=rg 时必填）"},
                             "start_line": {"type": "integer",
@@ -200,7 +200,7 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 
 # 工具
 你只有一个工具：
-1. spot_check：定点核对（读文件 / rg 搜索）。硬约束：每 MR 最多 {max_spot_checks} 次；每次必须锚定一个未知清单条目 id（U-xxx）、一个 hunk（hunk:<文件>:<编号>）或一个本轮可见的报告条目（R-xxx，如 R-001）；锚 R-xxx 是核对该条目指向的代码位置：read 可不给 path，默认读该条目文件、该行前后 25 行，rg 不给 path 时只搜该条目文件；不许调图、不许调搜索做收集；核对结果要写进对应 verdict 的 missing（如果是 undetermined）或 reason。
+1. spot_check：定点核对（读文件 / rg 搜索 / exists 查存在性）。硬约束：每 MR 最多 {max_spot_checks} 次；每次必须锚定一个未知清单条目 id（U-xxx）、一个 hunk（hunk:<文件>:<编号>）或一个本轮可见的报告条目（R-xxx，如 R-001）；锚 R-xxx 是核对该条目指向的代码位置：read 可不给 path，默认读该条目文件、该行前后 25 行，rg 不给 path 时只搜该条目文件；不许调图、不许调搜索做收集；核对结果要写进对应 verdict 的 missing（如果是 undetermined）或 reason。文件或资源（图片、字体等）是否存在，用 exists 核对（给 path，返回 exists: true/false）；rg 搜的是文件内容，文件名不会出现在文件内容里，rg 无结果不能证明文件不存在；判「引用了不存在的资源」必须有 exists 返回 false 的核对结果，没有就判 undetermined + missing。
 没有锚点的核对会被拒绝；超预算的核对会被拒绝。不要反复核对同一个点。
 """
 
@@ -1173,8 +1173,11 @@ class Reviewer:
         anchor_err = self._validate_anchor(anchor, unknown_ids, hunks, report_ids)
         if anchor_err:
             return json.dumps({"ok": False, "error": anchor_err}, ensure_ascii=False)
-        if kind not in ("read", "rg"):
-            return json.dumps({"ok": False, "error": "kind must be 'read' or 'rg'"},
+        if kind not in ("read", "rg", "exists"):
+            return json.dumps({"ok": False, "error": "kind must be 'read', 'rg' or 'exists'"},
+                              ensure_ascii=False)
+        if kind == "exists" and not args.get("path"):
+            return json.dumps({"ok": False, "error": "exists requires path"},
                               ensure_ascii=False)
         # read without path is only allowed on a report anchor: the
         # runner resolves the path from the item (its file, line +-25).

@@ -138,7 +138,7 @@ def real_snapshot_fn(*, repo, base, head, snapshot_dir):
 def run_spot_check(snapshot_dir, request, items_by_id=None) -> dict:
     """Execute one reviewer spot check against the frozen snapshot.
 
-    request: {"anchor", "kind" ("read"|"rg"), "path"?, "pattern"?,
+    request: {"anchor", "kind" ("read"|"rg"|"exists"), "path"?, "pattern"?,
     "start_line"?, "end_line"?}. Returns {"ok", "output", "error"}.
     Paths are confined to the snapshot: anything escaping it is refused.
     Output is bounded (4000 chars); rg matches are capped at 50 lines.
@@ -196,6 +196,25 @@ def run_spot_check(snapshot_dir, request, items_by_id=None) -> dict:
             end = max(start, min(int(end), len(lines)))
             return {"ok": True,
                     "output": "\n".join(lines[start - 1:end])[:4000], "error": None}
+        if kind == "exists":
+            # Existence is a program-checkable fact; rg searches file
+            # contents and cannot prove a file (e.g. a PNG asset) is
+            # missing (2026-11-23 false positive on !5397).
+            rel = (request or {}).get("path")
+            if not rel:
+                return {"ok": False, "output": "", "error": "exists requires path"}
+            target = (base / rel).resolve()
+            if not target.is_relative_to(base):
+                return {"ok": False, "output": "",
+                        "error": f"path escapes snapshot: {rel!r}"}
+            if target.is_file():
+                return {"ok": True,
+                        "output": f"exists: true (file, {target.stat().st_size} bytes)",
+                        "error": None}
+            if target.is_dir():
+                return {"ok": True, "output": "exists: true (directory)",
+                        "error": None}
+            return {"ok": True, "output": "exists: false", "error": None}
         if kind == "rg":
             pattern = (request or {}).get("pattern")
             if not pattern:
