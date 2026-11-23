@@ -99,9 +99,14 @@ VERDICT_JSON_SCHEMA = {
                              "scope", "reason", "issue", "missing"],
                 "additionalProperties": False,
             },
-        }
+        },
+        # Hunks the model judges clean are listed here as "file#n"
+        # instead of one not_risk verdict each; the reviewer expands
+        # them back into not_risk verdicts. Always present (possibly
+        # empty) so the strict schema shape holds.
+        "clean": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["verdicts"],
+    "required": ["verdicts", "clean"],
     "additionalProperties": False,
 }
 
@@ -161,8 +166,9 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 
 # 输出格式
 查完就判。最后一次回复只输出 JSON，不要任何解释、不要 markdown 围栏、不要多余文字：
-{"verdicts": [{"id": "V-001", "hunk_ref": {"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@"}, "report_item_refs": ["R-001"], "verdict": "risk", "scope": "introduced", "reason": "一两句话", "issue": "一句话问题名", "missing": null}]}
-- 按问题出判决：一个 hunk 有几个互不相关的独立问题就出几条，每条讲一个问题（不同的原因、不同的证据、修法不同，才算两个问题；同一问题的不同表现合一条）。没有问题的 hunk 出一条 not_risk，不要漏。同一问题只在一处报；跨多个 hunk 的同一个问题只报一条，用 additional_hunk_refs 列其他 hunk。每条 verdict 写 issue（一句话问题名，如「token 不匹配」），同一 hunk 的多条 verdict issue 必须不同。交卷前逐 hunk 自查：除了已经报的问题，这个 hunk 还有没有原因、证据、修法都不同的第二个独立问题？有就再出一条 verdict，没有再交卷。
+{"verdicts": [{"id": "V-001", "hunk_ref": {"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@"}, "report_item_refs": ["R-001"], "verdict": "risk", "scope": "introduced", "reason": "一两句话", "issue": "一句话问题名", "missing": null}], "clean": ["src/chat.ts#2"]}
+- 按问题出判决：一个 hunk 有几个互不相关的独立问题就出几条，每条讲一个问题（不同的原因、不同的证据、修法不同，才算两个问题；同一问题的不同表现合一条）。同一问题只在一处报；跨多个 hunk 的同一个问题只报一条，用 additional_hunk_refs 列其他 hunk。每条 verdict 写 issue（一句话问题名，如「token 不匹配」），同一 hunk 的多条 verdict issue 必须不同。交卷前逐 hunk 自查：除了已经报的问题，这个 hunk 还有没有原因、证据、修法都不同的第二个独立问题？有就再出一条 verdict，没有再交卷。
+- 无风险的 hunk 不要逐条出 not_risk verdict，把「文件#编号」列进顶层 clean 数组（如 "src/chat.ts#2"）。clean 键总是输出，没有就写空数组。每个 hunk 必须在 verdicts 或 clean 里出现恰好一次：有问题的出 verdict，没问题的进 clean，不要漏。
 - missing 只在 undetermined 时填，其他时候为 null.
 - id 从 V-001 开始顺序编号。
 
@@ -173,8 +179,9 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 """
 
 _FINAL_INSTRUCTION = (
-    "只输出最终判断清单的 JSON（{\"verdicts\": [...]})，不要任何解释、不要 markdown 围栏。"
-    "按问题出判决；没有问题的 hunk 一条 not_risk；同一问题只报一次；"
+    "只输出最终判断清单的 JSON（{\"verdicts\": [...], \"clean\": [...]})，不要任何解释、不要 markdown 围栏。"
+    "按问题出判决；没有问题的 hunk 把「文件#编号」列进 clean，不要逐条出 not_risk；"
+    "每个 hunk 必须在 verdicts 或 clean 里出现恰好一次；同一问题只报一次；"
     "只引用报告里有的条目编号；"
     "undetermined 必须写 missing。"
     "交卷前逐 hunk 自查有没有第二个独立问题。"
@@ -187,7 +194,7 @@ def _chunk_instruction(chunk) -> str:
         f"- {h['file']}#{h['hunk']} {h['header']}" for h in chunk)
     return (_FINAL_INSTRUCTION
             + f"\n本批只判以下 {len(chunk)} 个 hunk（编号为原 diff 中的编号），"
-              "只对这些 hunk 出 verdict，不要写其他 hunk 的：\n" + lines)
+              "只对这些 hunk 出 verdict 或列入 clean，不要写其他 hunk 的：\n" + lines)
 
 
 def _render_items(items) -> str:
@@ -570,6 +577,7 @@ class Reviewer:
         requests = 0
         gap_reason = None
         verdicts_raw = None
+        clean_raw: list[str] = []
         unparsed_text = None
         # Context budget (pre-request estimate vs post-request actual).
         context_window, output_reserve = _adapter_context(self.model_adapter)
@@ -620,12 +628,14 @@ class Reviewer:
                  "usage": dict(usage or {})})
             messages.append(self._assistant_message(content, tool_calls))
             if not tool_calls:
-                verdicts_raw = self._try_parse_verdicts(content or "")
-                if verdicts_raw is not None:
+                submission = self._try_parse_submission(content or "")
+                if submission is not None:
+                    verdicts_raw, clean_raw = submission
                     entry = self._record_raw_output(
                         content or "", usage or {}, verdicts_raw,
                         kind="voluntary", final_structured=False)
-                    self._annotate_raw_output(entry, hunks, verdicts_raw)
+                    self._annotate_raw_output(entry, hunks, verdicts_raw,
+                                              clean=clean_raw)
                     break
                 # Text reply but not verdict JSON: keep it for diagnosis,
                 # then one structured repair call. Record it in the raw
@@ -658,9 +668,12 @@ class Reviewer:
         # 0 judged). Dropped hunks count as missing and are re-asked.
         visible_ids = evidence_item_ids(evidence)
         early_verdicts: list[dict] = []
-        if verdicts_raw:
+        if verdicts_raw or clean_raw:
+            expanded, clean_notes = self._expand_clean(
+                verdicts_raw or [], clean_raw, hunks)
+            limitations.extend(clean_notes)
             early_verdicts, early_dropped = self._normalize_verdicts(
-                verdicts_raw, visible_ids, hunks)
+                expanded, visible_ids, hunks)
             limitations.extend(early_dropped)
         covered_keys = {(v["hunk_ref"]["file"], v["hunk_ref"]["hunk"])
                         for v in early_verdicts}
@@ -693,6 +706,7 @@ class Reviewer:
                 else:
                     tokens_in_estimated += est
                     final_raw = None
+                    final_clean: list[str] = []
                     if n_chunks <= 1 and not early_verdicts:
                         log_before = len(self.raw_output_log)
                         final_raw, f_usage, f_attempts = \
@@ -702,9 +716,11 @@ class Reviewer:
                         t_in, t_out = _usage_tokens(f_usage)
                         tokens_in += t_in
                         tokens_out += t_out
+                        final_clean = getattr(self, "_final_clean", [])
                         if len(self.raw_output_log) > log_before:
                             self._annotate_raw_output(
-                                self.raw_output_log[-1], hunks, final_raw)
+                                self.raw_output_log[-1], hunks, final_raw,
+                                clean=final_clean)
                     else:
                         merged, (c_in, c_out), c_attempts, c_notes = \
                             self._final_chunked_calls(
@@ -715,10 +731,16 @@ class Reviewer:
                         tokens_out += c_out
                         limitations.extend(c_notes)
                         final_raw = merged
-                    if final_raw:
+                    # Chunked finals already expanded their clean
+                    # entries per chunk; only the single final call
+                    # still needs expansion here.
+                    if final_raw or final_clean:
+                        expanded, clean_notes = self._expand_clean(
+                            final_raw or [], final_clean, hunks)
+                        limitations.extend(clean_notes)
                         final_verdicts, final_dropped = \
                             self._normalize_verdicts(
-                                final_raw, visible_ids, hunks)
+                                expanded, visible_ids, hunks)
                         limitations.extend(final_dropped)
                     elif not early_verdicts:
                         if getattr(self, "_final_error", None):
@@ -867,8 +889,13 @@ class Reviewer:
         return [f"{file}#{hunk}" for file, hunk in keys]
 
     def _annotate_raw_output(self, entry, hunks, parsed, *,
-                             chunk_index=None):
-        """Add chunk hit/filter/missing diagnostics to a raw entry."""
+                             chunk_index=None, clean=None):
+        """Add chunk hit/filter/missing diagnostics to a raw entry.
+
+        Clean-list hits count as matched (they are the model's
+        not_risk verdicts for those hunks), so zero-match chunk
+        diagnostics stay meaningful under the clean format.
+        """
         if entry is None:
             return
         chunk_keys = [(h["file"], h["hunk"]) for h in hunks]
@@ -877,13 +904,19 @@ class Reviewer:
         for v in parsed or []:
             ref = (v or {}).get("hunk_ref") or {}
             returned.append((ref.get("file"), ref.get("hunk")))
+        clean_keys = [k for k in (self._parse_clean_key(c)
+                                  for c in clean or []) if k is not None]
         matched = [k for k in returned if k in chunk_set]
+        matched += [k for k in clean_keys
+                    if k in chunk_set and k not in set(matched)]
         filtered = [k for k in returned if k not in chunk_set]
         matched_set = set(matched)
         missing = [k for k in chunk_keys if k not in matched_set]
         entry["chunk_hunks"] = self._hunk_labels(chunk_keys)
         if chunk_index is not None:
             entry["chunk_index"] = chunk_index
+        entry["clean_hunks"] = [c for c in clean or []
+                                if isinstance(c, str)]
         entry["returned_hunks"] = self._hunk_labels(returned)
         entry["matched_hunks"] = self._hunk_labels(matched)
         entry["filtered_hunks"] = self._hunk_labels(filtered)
@@ -903,6 +936,7 @@ class Reviewer:
         """
         self._final_error = None
         self._final_unparsed = None
+        self._final_clean = []
         fmt = None
         if self.structured_output and self._supports_structured():
             fmt = {"type": "json_schema",
@@ -926,7 +960,9 @@ class Reviewer:
         self.model_request_log.append(
             {"n": "final", "tool_calls": 0, "usage": dict(usage or {}),
              "final_structured": True})
-        parsed = self._try_parse_verdicts(content or "")
+        submission = self._try_parse_submission(content or "")
+        parsed = submission[0] if submission is not None else None
+        self._final_clean = submission[1] if submission is not None else []
         if parsed is None:
             self._final_unparsed = content or ""
         self._record_raw_output(content or "", usage or {}, parsed,
@@ -957,7 +993,9 @@ class Reviewer:
         self.model_request_log.append(
             {"n": "final-text", "tool_calls": 0, "usage": dict(usage or {}),
              "final_structured": False})
-        parsed = self._try_parse_verdicts(content or "")
+        submission = self._try_parse_submission(content or "")
+        parsed = submission[0] if submission is not None else None
+        self._final_clean = submission[1] if submission is not None else []
         if parsed is None:
             self._final_unparsed = content or ""
             self._final_error = (
@@ -1012,8 +1050,10 @@ class Reviewer:
                     getattr(self, "_final_unparsed", None) or "", usage,
                     parsed, kind="final", final_structured=True,
                     error=self._final_error)
+            chunk_clean = getattr(self, "_final_clean", [])
             self._annotate_raw_output(raw_entry, chunk, parsed,
-                                      chunk_index=chunk_index)
+                                      chunk_index=chunk_index,
+                                      clean=chunk_clean)
             if parsed is None:
                 if len(chunk) > 1:
                     size = max(1, len(chunk) // 2)
@@ -1025,10 +1065,20 @@ class Reviewer:
                 remaining = remaining[1:]
                 continue
             keys = {(h["file"], h["hunk"]) for h in chunk}
+            chunk_raw = []
             for v in parsed:
                 ref = v.get("hunk_ref") or {}
                 if (ref.get("file"), ref.get("hunk")) in keys:
-                    merged.append(v)
+                    chunk_raw.append(v)
+            # Out-of-chunk clean entries are filtered like
+            # out-of-chunk verdicts; in-chunk ones expand here.
+            in_chunk_clean = [
+                c for c in chunk_clean
+                if self._parse_clean_key(c) in keys]
+            expanded, clean_notes = self._expand_clean(
+                chunk_raw, in_chunk_clean, chunk)
+            gap_notes.extend(clean_notes)
+            merged.extend(expanded)
             remaining = remaining[len(chunk):]
         return merged, (tokens_in, tokens_out), attempts_total, gap_notes
 
@@ -1121,8 +1171,14 @@ class Reviewer:
     # -- verdict parsing / normalisation -----------------------------------
 
     @staticmethod
-    def _try_parse_verdicts(text):
-        """Extract a verdict list from model text, or None when unparseable."""
+    def _try_parse_submission(text):
+        """Extract (verdicts, clean) from model text, or None.
+
+        clean is the list of "file#n" strings for hunks judged
+        not_risk (possibly empty; submissions without a clean key
+        parse as before). A dict carrying only clean (all hunks
+        clean) is a valid submission with zero verdicts.
+        """
         if not isinstance(text, str) or not text.strip():
             return None
         candidate = text.strip()
@@ -1138,11 +1194,86 @@ class Reviewer:
                     parsed = json.loads(candidate[i:j + 1])
                 except ValueError:
                     continue
-                if isinstance(parsed, dict) and isinstance(parsed.get("verdicts"), list):
-                    return parsed["verdicts"]
+                if isinstance(parsed, dict) and (
+                        isinstance(parsed.get("verdicts"), list)
+                        or isinstance(parsed.get("clean"), list)):
+                    verdicts = parsed.get("verdicts")
+                    clean = parsed.get("clean")
+                    return (verdicts if isinstance(verdicts, list) else [],
+                            [c for c in clean if isinstance(c, str)]
+                            if isinstance(clean, list) else [])
                 if isinstance(parsed, list):
-                    return parsed
+                    return parsed, []
         return None
+
+    @staticmethod
+    def _try_parse_verdicts(text):
+        """Extract a verdict list from model text, or None when unparseable."""
+        submission = Reviewer._try_parse_submission(text)
+        return submission[0] if submission is not None else None
+
+    @staticmethod
+    def _parse_clean_key(entry):
+        """Parse a clean entry "file#n" into (file, n), or None."""
+        if not isinstance(entry, str):
+            return None
+        file_part, sep, num = entry.rpartition("#")
+        if not sep or not file_part:
+            return None
+        try:
+            return file_part, int(num)
+        except ValueError:
+            return None
+
+    @classmethod
+    def _expand_clean(cls, raw, clean, hunks):
+        """Expand clean entries into raw not_risk verdicts.
+
+        Returns (raw + synthetic, notes). A clean entry naming a
+        hunk that already has a verdict loses to the verdict; an
+        entry naming no diff hunk is dropped; both are noted.
+        Synthetic verdicts carry the hunk's real header so they
+        survive _normalize_verdicts and count as the model's own
+        verdict for coverage.
+        """
+        raw = list(raw or [])
+        notes: list[str] = []
+        if not clean:
+            return raw, notes
+        hunk_map = {(h["file"], h["hunk"]): h for h in hunks}
+        raw_keys = set()
+        for v in raw:
+            ref = (v or {}).get("hunk_ref") or {}
+            raw_keys.add((ref.get("file"), ref.get("hunk")))
+        expanded = set()
+        for entry in clean:
+            key = cls._parse_clean_key(entry)
+            if key is None or key not in hunk_map:
+                notes.append(
+                    f"clean entry {entry!r} does not match any diff "
+                    "hunk, dropped")
+                continue
+            if key in raw_keys:
+                notes.append(
+                    f"clean entry {entry!r} conflicts with a verdict "
+                    "for the same hunk, verdict kept, clean dropped")
+                continue
+            if key in expanded:
+                continue
+            expanded.add(key)
+            hunk = hunk_map[key]
+            raw.append({
+                "id": "",
+                "hunk_ref": {"file": hunk["file"], "hunk": hunk["hunk"],
+                             "header": hunk["header"]},
+                "report_item_refs": [],
+                "verdict": "not_risk",
+                "scope": "introduced",
+                "reason": "模型在 clean 清单中判定无风险",
+                "issue": "无风险",
+                "missing": None,
+            })
+        return raw, notes
 
     def _normalize_verdicts(self, raw, visible_ids, hunks):
         """Validate model verdicts; drop invalid ones. Returns (verdicts, dropped_notes).

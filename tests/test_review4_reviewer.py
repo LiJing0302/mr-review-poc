@@ -1126,6 +1126,108 @@ class TestReviewer(unittest.TestCase):
                             for lim in out["limitations"]))
         self.assertEqual(schemas.validate_review(out, _report_dict()), [])
 
+    def test_voluntary_clean_expands_to_not_risk(self):
+        # Clean format: risk verdict for hunk 1, hunk 2 listed in
+        # clean -> expanded back into a not_risk verdict so the
+        # review output shape is unchanged.
+        data = json.loads(_verdicts_json())
+        data["verdicts"] = data["verdicts"][:1]
+        data["clean"] = ["src/chat.ts#2"]
+        mock = model_adapter.MockAdapter([{"content": json.dumps(data)}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        h2 = [v for v in out["verdicts"] if v["hunk_ref"]["hunk"] == 2][0]
+        self.assertEqual(h2["verdict"], "not_risk")
+        self.assertEqual(h2["reason"], "模型在 clean 清单中判定无风险")
+        self.assertEqual(h2["issue"], "无风险")
+        self.assertEqual(h2["report_item_refs"], [])
+        self.assertIsNone(h2["missing"])
+        self.assertFalse(any(v["missing"] == "no verdict from model"
+                             for v in out["verdicts"]))
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+        self.assertEqual(rev.raw_output_log[0]["clean_hunks"],
+                         ["src/chat.ts#2"])
+        self.assertIn("src/chat.ts#2",
+                      rev.raw_output_log[0]["matched_hunks"])
+
+    def test_all_clean_submission(self):
+        # A submission with zero verdicts and every hunk in clean
+        # still counts as full model coverage.
+        data = {"verdicts": [], "clean": ["src/chat.ts#1", "src/chat.ts#2"]}
+        mock = model_adapter.MockAdapter([{"content": json.dumps(data)}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        self.assertTrue(all(v["verdict"] == "not_risk"
+                            for v in out["verdicts"]))
+        self.assertFalse(any(v["missing"] == "no verdict from model"
+                             for v in out["verdicts"]))
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+
+    def test_clean_conflict_verdict_wins(self):
+        # Same hunk in clean and in verdicts: the verdict wins and
+        # the conflict is noted in limitations.
+        data = json.loads(_verdicts_json())
+        data["clean"] = ["src/chat.ts#1"]
+        mock = model_adapter.MockAdapter([{"content": json.dumps(data)}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        h1 = [v for v in out["verdicts"] if v["hunk_ref"]["hunk"] == 1][0]
+        self.assertEqual(h1["verdict"], "risk")
+        self.assertTrue(any("conflicts with a verdict" in lim
+                            for lim in out["limitations"]))
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+
+    def test_clean_unknown_hunk_dropped_and_noted(self):
+        data = json.loads(_verdicts_json())
+        data["clean"] = ["src/chat.ts#99", "src/nope.ts#1", "garbage"]
+        mock = model_adapter.MockAdapter([{"content": json.dumps(data)}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict())
+        self.assertEqual(len(out["verdicts"]), 2)
+        notes = [lim for lim in out["limitations"]
+                 if "does not match any diff hunk" in lim]
+        self.assertEqual(len(notes), 3)
+        self.assertEqual(schemas.validate_review(out, _report_dict()), [])
+
+    def test_chunked_clean_covers_and_matches(self):
+        # Chunked finals answering with clean only: hunks count as
+        # matched in the raw log and coverage is complete.
+        class _CleanChunkAdapter:
+            @property
+            def supports_structured_output(self):
+                return True
+
+            def call(self, messages, tools=None, response_format=None,
+                     timeout=120):
+                if tools is not None:
+                    return "garbage", [], {}
+                refs = []
+                for line in messages[-1]["content"].splitlines():
+                    if line.startswith("- ") and "#" in line:
+                        path, _, rest = line[2:].partition("#")
+                        num = rest.split(" ", 1)[0]
+                        if num.isdigit():
+                            refs.append(f"{path}#{num}")
+                return json.dumps({"verdicts": [], "clean": refs}), [], \
+                    {"prompt_tokens": 10, "completion_tokens": 5}
+
+        diff = _many_hunks_diff(12)
+        rev = reviewer.Reviewer(_CleanChunkAdapter(), final_chunk_size=10)
+        out = rev.review(diff, _report_for(diff))
+        self.assertEqual(len(out["verdicts"]), 12)
+        self.assertTrue(all(v["verdict"] == "not_risk"
+                            for v in out["verdicts"]))
+        self.assertFalse(any(v["missing"] == "no verdict from model"
+                             for v in out["verdicts"]))
+        finals = [e for e in rev.raw_output_log if e["kind"] == "final"]
+        self.assertEqual(len(finals), 2)
+        for e in finals:
+            self.assertEqual(e["clean_hunks"], e["chunk_hunks"])
+            self.assertEqual(e["matched_hunks"], e["chunk_hunks"])
+            self.assertEqual(e["missing_hunks"], [])
+
     def test_try_parse_verdicts_variants(self):
         self.assertEqual(
             reviewer.Reviewer._try_parse_verdicts("```json\n" + _verdicts_json() + "\n```"),
@@ -1353,7 +1455,9 @@ class TestMultiVerdict(unittest.TestCase):
         self.assertIn("同一 hunk 的多条 verdict issue 必须不同", text)
         self.assertIn("一句话问题名", text)
         self.assertNotIn("恰好一条 verdict", text)
-        self.assertIn("按问题出判决；没有问题的 hunk 一条 not_risk；同一问题只报一次",
+        self.assertIn("按问题出判决；没有问题的 hunk 把「文件#编号」列进 clean，"
+                      "不要逐条出 not_risk；每个 hunk 必须在 verdicts 或 clean "
+                      "里出现恰好一次；同一问题只报一次",
                       reviewer._FINAL_INSTRUCTION)
 
     def test_prompt_self_check_second_issue(self):
