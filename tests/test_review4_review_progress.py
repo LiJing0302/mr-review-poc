@@ -162,6 +162,35 @@ class TestReviewProgressUnit(unittest.TestCase):
             self.assertEqual(doc["events"][0]["error"], "timed out after 120s")
             self.assertEqual(doc["events"][0]["tokens_in"], 0)
 
+    def test_record_verdicts_accumulates_and_persists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prog = ReviewProgress(Path(tmp), run_id="r1")
+            prog.record_verdicts([
+                {"file": "src/chat.ts", "hunk": 1, "verdict": "risk",
+                 "issue": "retry flag", "reason": "must not be stored"},
+                {"file": "src/chat.ts", "hunk": 2,
+                 "verdict": "not_risk", "issue": "无风险"},
+            ])
+            prog.record_verdicts([
+                {"file": "src/other.ts", "hunk": 1,
+                 "verdict": "undetermined", "issue": "看不清"},
+                "not-a-dict",
+            ])
+            prog.record_verdicts([])  # empty batch: no event
+            doc = load_progress(Path(tmp))
+            self.assertEqual(len(doc["verdicts_so_far"]), 3)
+            self.assertEqual(doc["verdicts_so_far"][0],
+                             {"file": "src/chat.ts", "hunk": 1,
+                              "verdict": "risk", "issue": "retry flag"})
+            events = [e for e in doc["events"] if e["type"] == "verdicts"]
+            self.assertEqual([e["count"] for e in events], [2, 1])
+            # Final verdicts stay separate until set_final.
+            self.assertIsNone(doc["verdicts"])
+            prog.set_final(_sample_review(), status="completed")
+            doc = load_progress(Path(tmp))
+            self.assertEqual(len(doc["verdicts"]), 2)
+            self.assertEqual(len(doc["verdicts_so_far"]), 3)
+
     def test_set_final_without_review(self):
         with tempfile.TemporaryDirectory() as tmp:
             prog = ReviewProgress(Path(tmp), run_id="r1")
@@ -475,6 +504,8 @@ class TestProgressUI(unittest.TestCase):
         self.assertIn("定点核查事件表示模型实际请求过核查", text)
         self.assertIn("最终结论在评审结束后显示", text)
         self.assertIn("renderGraph", text)
+        self.assertIn("verdicts_so_far", text)
+        self.assertIn("已判", text)
         self.assertIn("<canvas id=\"evidence-canvas\"", text)
         self.assertIn("getContext('2d')", text)
 

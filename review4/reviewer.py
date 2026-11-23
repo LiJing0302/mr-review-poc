@@ -341,9 +341,15 @@ class Reviewer:
       request: {"anchor", "kind" ("read"|"rg"), "path"?, "pattern"?,
                 "start_line"?, "end_line"?}. Implemented by the runner
       (path checks + bounded output); None means no spot checks.
+    on_verdicts: optional callback(delta: list[dict]) invoked after
+      each submission batch lands verdicts (voluntary submission,
+      single final, each chunk). Each delta item is
+      {"file", "hunk", "verdict", "issue"}. Best-effort: exceptions
+      are swallowed and never affect the review.
     """
 
     def __init__(self, model_adapter, spot_check=None,
+                 on_verdicts=None,
                  max_spot_checks=DEFAULT_MAX_SPOT_CHECKS,
                  max_requests=None,
                  timeout=DEFAULT_TIMEOUT,
@@ -353,6 +359,7 @@ class Reviewer:
                  structured_output=True):
         self.model_adapter = model_adapter
         self.spot_check = spot_check
+        self.on_verdicts = on_verdicts
         self.max_spot_checks = max_spot_checks
         # None means no request-count cap: only the time budget limits
         # the run. An explicit int still caps (kept for tests/callers).
@@ -675,6 +682,7 @@ class Reviewer:
             early_verdicts, early_dropped = self._normalize_verdicts(
                 expanded, visible_ids, hunks)
             limitations.extend(early_dropped)
+            self._emit_verdicts(early_verdicts)
         covered_keys = {(v["hunk_ref"]["file"], v["hunk_ref"]["hunk"])
                         for v in early_verdicts}
         missing_hunks = [h for h in hunks
@@ -707,6 +715,7 @@ class Reviewer:
                     tokens_in_estimated += est
                     final_raw = None
                     final_clean: list[str] = []
+                    chunked_used = False
                     if n_chunks <= 1 and not early_verdicts:
                         log_before = len(self.raw_output_log)
                         final_raw, f_usage, f_attempts = \
@@ -722,6 +731,7 @@ class Reviewer:
                                 self.raw_output_log[-1], hunks, final_raw,
                                 clean=final_clean)
                     else:
+                        chunked_used = True
                         merged, (c_in, c_out), c_attempts, c_notes = \
                             self._final_chunked_calls(
                                 messages, missing_hunks, final_deadline)
@@ -742,6 +752,11 @@ class Reviewer:
                             self._normalize_verdicts(
                                 expanded, visible_ids, hunks)
                         limitations.extend(final_dropped)
+                        # Chunked finals already emitted per chunk
+                        # inside _final_chunked_calls; only the single
+                        # final call emits here.
+                        if not chunked_used:
+                            self._emit_verdicts(final_verdicts)
                     elif not early_verdicts:
                         if getattr(self, "_final_error", None):
                             gap_reason = f"model error: {self._final_error[:200]}"
@@ -861,6 +876,30 @@ class Reviewer:
                                             ensure_ascii=False)}}
                 for tc in tool_calls]
         return msg
+
+    def _emit_verdicts(self, verdicts) -> None:
+        """Notify on_verdicts of one landed batch. Best-effort only:
+        a broken callback must never affect the review."""
+        if self.on_verdicts is None or not verdicts:
+            return
+        delta = []
+        for v in verdicts:
+            if not isinstance(v, dict):
+                continue
+            ref = v.get("hunk_ref") or {}
+            if not isinstance(ref.get("file"), str) \
+                    or not isinstance(ref.get("hunk"), int) \
+                    or v.get("verdict") not in VERDICTS:
+                continue
+            delta.append({"file": ref["file"], "hunk": ref["hunk"],
+                          "verdict": v["verdict"],
+                          "issue": v.get("issue") or ""})
+        if not delta:
+            return
+        try:
+            self.on_verdicts(delta)
+        except Exception:
+            pass
 
     def _record_raw_output(self, content, usage, parsed, *,
                            kind="final", final_structured=True,
@@ -1079,6 +1118,7 @@ class Reviewer:
                 chunk_raw, in_chunk_clean, chunk)
             gap_notes.extend(clean_notes)
             merged.extend(expanded)
+            self._emit_verdicts(expanded)
             remaining = remaining[len(chunk):]
         return merged, (tokens_in, tokens_out), attempts_total, gap_notes
 

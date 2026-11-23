@@ -1,18 +1,24 @@
 """Live progress of one AI review run (review_progress.json).
 
-The reviewer is a single synchronous model session: it does not
-stream verdicts. So the progress file records, honestly, only what
-really happens while the run is alive:
+The reviewer is a single synchronous model session. Verdicts land
+in submission batches (a voluntary submission during exploration,
+then chunked final submissions), and each batch is recorded here
+as it lands (record_verdicts -> "verdicts_so_far"), so the
+dashboard can colour hunks in real time. Those live verdicts are
+provisional: the assembler may still drop or merge some of them,
+so the final verdicts (set_final, copied from review.json) win
+once the run ends. What the progress file records while the run
+is alive:
 
 - static evidence: the per-hunk evidence mapping (which report items
   attach to each hunk), computed once the fact engine finishes — the
   dashboard can show it from the start, because all of it is already
   in the reviewer's first message;
 - real-time signals: every model request (count, duration, tool calls
-  made, tokens) and every spot check (anchor, kind, ok or not);
-- final verdicts: one or more per hunk (one per issue), only after
-  the model submits them all at once in the final call (set_final
-  copies them from review.json).
+  made, tokens), every spot check (anchor, kind, ok or not), and
+  every landed verdict batch (file, hunk, verdict, issue only);
+- final verdicts: one or more per hunk (one per issue), copied from
+  review.json by set_final.
 
 The file lives in the run's output directory (next to report.json /
 review.json / run.json), is written atomically after every event, and
@@ -21,10 +27,11 @@ run. Recording is best-effort and must never break a review: every
 write is guarded, and no model content (prompts, diff text, spot
 check output) is stored here — only ids, counts and short labels.
 
-Wiring (no reviewer.py change needed): the runner wraps the
-reviewer's model adapter in RecordingAdapter (each call() is one
-real request, including retries) and the spot_check callback in
-recording_spot_check, both of which record into this file.
+Wiring: the runner wraps the reviewer's model adapter in
+RecordingAdapter (each call() is one real request, including
+retries), the spot_check callback in recording_spot_check, and
+assigns the reviewer's on_verdicts callback to record_verdicts —
+all of which record into this file.
 """
 from __future__ import annotations
 
@@ -108,6 +115,10 @@ class ReviewProgress:
             "events": [],
             "counts": {"model_requests": 0, "spot_checks": 0,
                        "tokens_in": 0, "tokens_out": 0},
+            # Live verdicts landed so far (record_verdicts), one
+            # entry per verdict: provisional until set_final copies
+            # the assembled verdicts into "verdicts" below.
+            "verdicts_so_far": [],
             # Final verdicts (set_final only): one or more per hunk
             # (one per issue), copied from review.json. None while
             # the run is alive.
@@ -202,6 +213,29 @@ class ReviewProgress:
                     error=(str(result.get("error") or "")[:200]
                            or None))
         self.state["counts"]["spot_checks"] += 1
+        self.write()
+
+    def record_verdicts(self, delta) -> None:
+        """Verdicts landed by one submission batch (live, provisional).
+
+        delta: [{file, hunk, verdict, issue}] — only these fields are
+        kept (no reason text; the final verdicts carry it). Appended
+        to verdicts_so_far in landing order; set_final's assembled
+        verdicts supersede them at the end of the run.
+        """
+        clean = []
+        for item in (delta or []):
+            if not isinstance(item, dict):
+                continue
+            clean.append({
+                "file": item.get("file"), "hunk": item.get("hunk"),
+                "verdict": item.get("verdict"),
+                "issue": str(item.get("issue") or "")[:120],
+            })
+        if not clean:
+            return
+        self.state.setdefault("verdicts_so_far", []).extend(clean)
+        self._event("verdicts", count=len(clean))
         self.write()
 
     def set_final(self, review=None, status="completed", error=None) -> None:

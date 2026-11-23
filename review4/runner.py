@@ -722,6 +722,10 @@ class Runner:
                         progress,
                         lambda req, _d=snap_dir, _m=items_by_id:
                             run_spot_check(_d, req, _m))
+                    # Live verdict batches -> progress file, so the
+                    # dashboard evidence graph colours hunks as
+                    # verdicts land (provisional until assembly).
+                    self.reviewer.on_verdicts = progress.record_verdicts
                 except (AttributeError, TypeError):
                     pass
                 # Revert (rollback) mode: detect revert commits on the

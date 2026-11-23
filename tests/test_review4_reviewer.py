@@ -949,6 +949,42 @@ class TestReviewer(unittest.TestCase):
         self.assertTrue(all(e["kind"] == "final"
                             for e in rev.raw_output_log[1:]))
 
+    def test_on_verdicts_called_for_voluntary_and_chunks(self):
+        # Live verdict batches: voluntary submission emits once,
+        # then each chunk emits its own batch as it lands.
+        diff = _many_hunks_diff(25)
+        batches = []
+        adapter = _ChunkAdapter(voluntary_k=2)
+        rev = reviewer.Reviewer(adapter, final_chunk_size=10,
+                                on_verdicts=batches.append)
+        out = rev.review(diff, _report_for(diff))
+        self.assertEqual(len(out["verdicts"]), 25)
+        # 1 voluntary batch (2) + 3 chunk batches (10+10+3).
+        self.assertEqual([len(b) for b in batches], [2, 10, 10, 3])
+        flat = [item for b in batches for item in b]
+        self.assertEqual(
+            {(i["file"], i["hunk"]) for i in flat},
+            {("src/big.ts", n) for n in range(1, 26)})
+        self.assertTrue(all(i["verdict"] == "not_risk" for i in flat))
+        self.assertTrue(all(set(i) == {"file", "hunk", "verdict", "issue"}
+                            for i in flat))
+
+    def test_on_verdicts_exception_does_not_break_review(self):
+        diff = _many_hunks_diff(25)
+
+        def boom(_delta):
+            raise RuntimeError("progress sink down")
+
+        rev = reviewer.Reviewer(_ChunkAdapter(voluntary_k=2),
+                                final_chunk_size=10,
+                                on_verdicts=boom)
+        out = rev.review(diff, _report_for(diff))
+        self.assertEqual(len(out["verdicts"]), 25)
+        self.assertTrue(all(v["verdict"] == "not_risk"
+                            for v in out["verdicts"]))
+        self.assertEqual(schemas.validate_review(out, _report_for(diff)),
+                         [])
+
     def test_chunk_timeout_splits_and_recovers(self):
         diff = _many_hunks_diff(6)
         adapter = _ChunkAdapter(fail_above=2)
