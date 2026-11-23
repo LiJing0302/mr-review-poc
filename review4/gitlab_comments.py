@@ -35,6 +35,97 @@ def _hunk_index(diff):
     return index
 
 
+def _diff_file_index(diff):
+    """Map file path -> diff file entry, or {} when diff is unusable."""
+    index = {}
+    if not isinstance(diff, dict):
+        return index
+    for entry in diff.get('files') or []:
+        if isinstance(entry, dict) and entry.get('file'):
+            index[entry['file']] = entry
+    return index
+
+
+def _verdict_key(verdict):
+    """Stable per-verdict key for inline-comment bookkeeping."""
+    vid = verdict.get('id')
+    if isinstance(vid, str) and vid:
+        return vid
+    ref = verdict.get('hunk_ref') or {}
+    raw = f"{ref.get('file')}#{ref.get('hunk')}#{verdict.get('issue') or ''}"
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _inline_anchor(verdict, diff, hunks, files):
+    """First changed line of the verdict's hunk, for a GitLab position.
+
+    Returns (anchor, None) or (None, skip_reason). Added lines anchor on
+    the new file; deletion-only hunks anchor on the old file.
+    """
+    ref = verdict.get('hunk_ref') or {}
+    if diff is None:
+        return None, '无 diff 数据'
+    hunk = hunks.get((ref.get('file'), ref.get('hunk')))
+    if hunk is None:
+        return None, 'diff 中未找到该变更块'
+    entry = files.get(ref.get('file')) or {}
+    old_path = entry.get('base_path') or ref.get('file')
+    new_path = entry.get('head_path') or ref.get('file')
+    raw = [ln for ln in hunk.get('lines') or [] if isinstance(ln, dict)]
+    for ln in raw:
+        if ln.get('kind') == 'add' and isinstance(ln.get('new_no'), int):
+            return {'file': ref.get('file'), 'line': ln['new_no'], 'line_kind': 'new',
+                    'old_path': old_path, 'new_path': new_path}, None
+    for ln in raw:
+        if ln.get('kind') == 'del' and isinstance(ln.get('old_no'), int):
+            return {'file': ref.get('file'), 'line': ln['old_no'], 'line_kind': 'old',
+                    'old_path': old_path, 'new_path': new_path}, None
+    return None, '变更块无新增或删除行'
+
+
+def render_inline_body(verdict):
+    """Inline discussion body: title + description + suggestion, escaped."""
+    lines = [f"**{_text(verdict.get('issue') or '风险详情')}**", '',
+             f"**问题描述：** {_text(verdict.get('reason') or '未提供说明')}"]
+    suggestion = verdict.get('suggestion')
+    if isinstance(suggestion, str) and suggestion.strip():
+        lines += ['', f'**建议：** {_text(suggestion)}']
+    return '\n'.join(lines)
+
+
+def inline_items(review, diff):
+    """One inline-discussion candidate per risk verdict (no DB state)."""
+    hunks = _hunk_index(diff)
+    files = _diff_file_index(diff)
+    items = []
+    for verdict in review.get('verdicts', []):
+        if verdict.get('verdict') != 'risk':
+            continue
+        anchor, skip_reason = _inline_anchor(verdict, diff, hunks, files)
+        item = {'verdict_key': _verdict_key(verdict),
+                'verdict_id': verdict.get('id'),
+                'file': (verdict.get('hunk_ref') or {}).get('file'),
+                'title': verdict.get('issue') or '风险详情',
+                'body': render_inline_body(verdict),
+                'anchorable': anchor is not None}
+        if anchor:
+            item.update({'line': anchor['line'], 'line_kind': anchor['line_kind'],
+                         'old_path': anchor['old_path'], 'new_path': anchor['new_path']})
+        else:
+            item.update({'line': None, 'line_kind': None, 'skip_reason': skip_reason})
+        items.append(item)
+    return items
+
+
+def _comment_digest(body, items):
+    """Digest over summary body + inline content (not publication state)."""
+    content = [{'verdict_key': i['verdict_key'], 'file': i['file'], 'line': i['line'],
+                'line_kind': i['line_kind'], 'title': i['title'], 'body': i['body'],
+                'anchorable': i['anchorable']} for i in items]
+    raw = body + '\n' + json.dumps(content, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def _line_range(hunk):
     """New-file line range covered by a diff hunk, or None."""
     numbers = [ln['new_no'] for ln in hunk.get('lines') or []
@@ -116,6 +207,8 @@ def preview(store, registry, run_id):
             WHERE j.run_id=? OR EXISTS (SELECT 1 FROM attempts a WHERE a.job_id=j.id AND a.run_id=?)
             ORDER BY j.id DESC LIMIT 1''', (run_id, run_id)).fetchone()
         record = db.execute('SELECT state,note_id,url,updated_at FROM gitlab_comments WHERE run_id=?', (run_id,)).fetchone()
+        inline_records = {r['verdict_key']: dict(r) for r in db.execute(
+            'SELECT verdict_key,state,discussion_id,updated_at FROM gitlab_inline_comments WHERE run_id=?', (run_id,))}
     if not row or row['head_sha'] != status.get('head_sha') or row['base_sha'] != status.get('base_sha'):
         return {'available': False}
     try:
@@ -132,17 +225,70 @@ def preview(store, registry, run_id):
         except (OSError, ValueError):
             diff = None
         body = render_comment(run_id, row['head_sha'], review, diff)
+        items = inline_items(review, diff)
     except (OSError, ValueError, TypeError, KeyError):
         return {'available': False}
+    for item in items:
+        rec = inline_records.get(item['verdict_key'])
+        item['publication'] = ({'state': rec['state'], 'discussion_id': rec['discussion_id'],
+                                'updated_at': rec['updated_at']} if rec else None)
     url = row['project_url'].rstrip('/') + '/-/merge_requests/' + str(row['iid'])
     return {'available': True, 'mr_url': url, 'head_sha': row['head_sha'],
             'stale': bool(row['latest_head'] != row['head_sha'] or row['latest_base'] != row['base_sha']),
-            'body': body, 'digest': hashlib.sha256(body.encode()).hexdigest(),
+            'body': body, 'digest': _comment_digest(body, items), 'inline': items,
             'publication': dict(record) if record else None}
 
 
 class PublishError(Exception):
     pass
+
+
+def _publish_inline(store, client, run_id, iid, refs, items):
+    """Send pending inline discussions one by one; never rolls back.
+
+    Items already sent/sending/unknown are left alone (unknown is not
+    auto-retried, same discipline as the summary note). Returns counts.
+    """
+    counts = {'sent': 0, 'failed': 0, 'unknown': 0, 'already_sent': 0,
+              'skipped': sum(1 for i in items if not i['anchorable'])}
+    for item in items:
+        if not item['anchorable']:
+            continue
+        state = (item.get('publication') or {}).get('state')
+        if state == 'sent':
+            counts['already_sent'] += 1
+            continue
+        if state in ('sending', 'unknown'):
+            counts['unknown'] += 1
+            continue
+        with store.connect() as db:
+            db.execute('''INSERT INTO gitlab_inline_comments(run_id,verdict_key,file,line,line_kind,state,updated_at)
+                          VALUES(?,?,?,?,?,'sending',?)
+                          ON CONFLICT(run_id,verdict_key) DO UPDATE SET file=excluded.file,line=excluded.line,
+                            line_kind=excluded.line_kind,state='sending',updated_at=excluded.updated_at''',
+                       (run_id, item['verdict_key'], item['file'], item['line'], item['line_kind'], time.time()))
+        position = {'base_sha': refs.get('base_sha'), 'start_sha': refs.get('start_sha'),
+                    'head_sha': refs.get('head_sha'), 'position_type': 'text',
+                    'old_path': item['old_path'], 'new_path': item['new_path']}
+        position['new_line' if item['line_kind'] == 'new' else 'old_line'] = item['line']
+        try:
+            data = client.post('/merge_requests/' + str(int(iid)) + '/discussions',
+                               {'body': item['body'], 'position': position})
+            discussion_id = data.get('id') if isinstance(data, dict) else None
+            if not isinstance(discussion_id, str) or not discussion_id:
+                raise automation.GitLabError('GitLab 行内讨论响应无效')
+        except automation.GitLabError as exc:
+            new_state = 'failed' if exc.permanent else 'unknown'
+            counts[new_state] += 1
+            with store.connect() as db:
+                db.execute('UPDATE gitlab_inline_comments SET state=?,updated_at=? WHERE run_id=? AND verdict_key=?',
+                           (new_state, time.time(), run_id, item['verdict_key']))
+            continue
+        counts['sent'] += 1
+        with store.connect() as db:
+            db.execute("UPDATE gitlab_inline_comments SET state='sent',discussion_id=?,updated_at=? WHERE run_id=? AND verdict_key=?",
+                       (discussion_id, time.time(), run_id, item['verdict_key']))
+    return counts
 
 
 def publish(store, registry, run_id, digest):
@@ -159,35 +305,59 @@ def publish(store, registry, run_id, digest):
         client = automation.GitLab(dict(row))
     except automation.GitLabError as exc:
         raise PublishError(str(exc)) from None
+    items = result.get('inline') or []
+    pending = [i for i in items if i['anchorable']
+               and (i.get('publication') or {}).get('state') not in ('sent', 'sending', 'unknown')]
+    refs = None
+    if pending:
+        # Inline anchors are only valid against the reviewed snapshot;
+        # refuse everything up front if the MR has moved on.
+        try:
+            refs = client.detail(row['iid']).get('diff_refs') or {}
+        except automation.GitLabError as exc:
+            raise PublishError(str(exc)) from None
+        if refs.get('head_sha') != result['head_sha'] or not refs.get('base_sha') or not refs.get('start_sha'):
+            raise PublishError('MR 最新版本与评审快照不一致，拒绝发送行内评论')
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        old = db.execute('SELECT state FROM gitlab_comments WHERE run_id=?', (run_id,)).fetchone()
-        if old and old['state'] in ('sending', 'unknown', 'sent'):
+        old = db.execute('SELECT state,note_id,url FROM gitlab_comments WHERE run_id=?', (run_id,)).fetchone()
+        if old and old['state'] in ('sending', 'unknown'):
             raise PublishError('该运行已发送或发送状态未确认，请先检查 GitLab 评论')
-        db.execute('''INSERT INTO gitlab_comments(run_id,state,updated_at) VALUES(?, 'sending', ?)
-                      ON CONFLICT(run_id) DO UPDATE SET state='sending',updated_at=excluded.updated_at''', (run_id, time.time()))
-    url = client.origin + '/api/v4/projects/' + client.path + '/merge_requests/' + str(int(row['iid'])) + '/notes'
-    req = urllib.request.Request(url, data=json.dumps({'body': result['body']}).encode(),
-        headers={'PRIVATE-TOKEN': client.token, 'Content-Type': 'application/json', 'Accept': 'application/json'}, method='POST')
-    try:
-        with client.opener.open(req, timeout=20) as res:
-            data = json.load(res)
-        note_id = data.get('id')
-        if isinstance(note_id, bool) or not isinstance(note_id, int) or note_id <= 0:
-            raise ValueError('missing note id')
-    except urllib.error.HTTPError as exc:
-        definite = 400 <= exc.code < 500 and exc.code not in (408, 409)
-        state = 'failed' if definite else 'unknown'
+        summary_sent = bool(old and old['state'] == 'sent')
+        if summary_sent and not pending:
+            raise PublishError('该运行已发送或发送状态未确认，请先检查 GitLab 评论')
+        if not summary_sent:
+            db.execute('''INSERT INTO gitlab_comments(run_id,state,updated_at) VALUES(?, 'sending', ?)
+                          ON CONFLICT(run_id) DO UPDATE SET state='sending',updated_at=excluded.updated_at''', (run_id, time.time()))
+    if summary_sent:
+        note_id, comment_url = old['note_id'], old['url']
+    else:
+        url = client.origin + '/api/v4/projects/' + client.path + '/merge_requests/' + str(int(row['iid'])) + '/notes'
+        req = urllib.request.Request(url, data=json.dumps({'body': result['body']}).encode(),
+            headers={'PRIVATE-TOKEN': client.token, 'Content-Type': 'application/json', 'Accept': 'application/json'}, method='POST')
+        try:
+            with client.opener.open(req, timeout=20) as res:
+                data = json.load(res)
+            note_id = data.get('id')
+            if isinstance(note_id, bool) or not isinstance(note_id, int) or note_id <= 0:
+                raise ValueError('missing note id')
+        except urllib.error.HTTPError as exc:
+            definite = 400 <= exc.code < 500 and exc.code not in (408, 409)
+            state = 'failed' if definite else 'unknown'
+            with store.connect() as db:
+                db.execute('UPDATE gitlab_comments SET state=?,updated_at=? WHERE run_id=?', (state, time.time(), run_id))
+            if definite:
+                raise PublishError(f'GitLab 返回 HTTP {exc.code}，请检查 Token 权限和 MR 状态') from None
+            raise PublishError('发送结果无法确认，请先检查 GitLab 评论，避免重复发送') from None
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, TypeError, AttributeError):
+            with store.connect() as db:
+                db.execute("UPDATE gitlab_comments SET state='unknown',updated_at=? WHERE run_id=?", (time.time(), run_id))
+            raise PublishError('发送结果无法确认，请先检查 GitLab 评论，避免重复发送') from None
+        comment_url = result['mr_url'] + '#note_' + str(note_id)
         with store.connect() as db:
-            db.execute('UPDATE gitlab_comments SET state=?,updated_at=? WHERE run_id=?', (state, time.time(), run_id))
-        if definite:
-            raise PublishError(f'GitLab 返回 HTTP {exc.code}，请检查 Token 权限和 MR 状态') from None
-        raise PublishError('发送结果无法确认，请先检查 GitLab 评论，避免重复发送') from None
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, TypeError, AttributeError):
-        with store.connect() as db:
-            db.execute("UPDATE gitlab_comments SET state='unknown',updated_at=? WHERE run_id=?", (time.time(), run_id))
-        raise PublishError('发送结果无法确认，请先检查 GitLab 评论，避免重复发送') from None
-    comment_url = result['mr_url'] + '#note_' + str(note_id)
-    with store.connect() as db:
-        db.execute("UPDATE gitlab_comments SET state='sent',note_id=?,url=?,updated_at=? WHERE run_id=?", (note_id, comment_url, time.time(), run_id))
-    return {'state': 'sent', 'note_id': note_id, 'url': comment_url}
+            db.execute("UPDATE gitlab_comments SET state='sent',note_id=?,url=?,updated_at=? WHERE run_id=?", (note_id, comment_url, time.time(), run_id))
+    inline_counts = _publish_inline(store, client, run_id, row['iid'], refs, items) if refs else {
+        'sent': 0, 'failed': 0, 'unknown': 0,
+        'already_sent': sum(1 for i in items if (i.get('publication') or {}).get('state') == 'sent'),
+        'skipped': sum(1 for i in items if not i['anchorable'])}
+    return {'state': 'sent', 'note_id': note_id, 'url': comment_url, 'inline': inline_counts}

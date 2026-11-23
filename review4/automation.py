@@ -49,6 +49,7 @@ class Store:
             db.executescript('''
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS gitlab_comments (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, note_id INTEGER, url TEXT, updated_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS gitlab_inline_comments (run_id TEXT NOT NULL, verdict_key TEXT NOT NULL, file TEXT, line INTEGER, line_kind TEXT, state TEXT NOT NULL, discussion_id TEXT, updated_at REAL NOT NULL, PRIMARY KEY(run_id, verdict_key));
             CREATE TABLE IF NOT EXISTS projects (
               id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, repo TEXT NOT NULL,
               token_env TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
@@ -236,6 +237,20 @@ class GitLab:
         data, _ = self.get('/merge_requests/' + str(int(iid)))
         if not isinstance(data, dict): raise GitLabError('GitLab MR 详情格式无效')
         return data
+
+    def post(self, path, payload):
+        url = self.origin + '/api/v4/projects/' + self.path + path
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+            headers={'PRIVATE-TOKEN': self.token, 'Content-Type': 'application/json', 'Accept': 'application/json'}, method='POST')
+        try:
+            with self.opener.open(req, timeout=20) as res:
+                return json.load(res)
+        except urllib.error.HTTPError as e:
+            # 4xx (except timeout/conflict) definitely did not create anything.
+            definite = 400 <= e.code < 500 and e.code not in (408, 409)
+            raise GitLabError(f'GitLab HTTP {e.code}', definite) from None
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            raise GitLabError('GitLab 网络错误或响应无效') from None
 
 
 def _sha(value):

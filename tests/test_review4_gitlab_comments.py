@@ -19,6 +19,51 @@ class Response:
     def read(self, *args): return b'{"id":42}'
 
 
+class JsonResponse:
+    headers = {}
+    def __init__(self, payload): self._body = json.dumps(payload).encode()
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def read(self, *args): return self._body
+
+
+DIFF = {'files': [
+    {'file': 'src/test.ts', 'hunks': [{'hunk': 1, 'lines': [
+        {'kind': 'ctx', 'old_no': 10, 'new_no': 10, 'text': 'const a = 1;'},
+        {'kind': 'del', 'old_no': 11, 'new_no': None, 'text': 'oldCall();'},
+        {'kind': 'add', 'old_no': None, 'new_no': 11, 'text': 'newCall();'},
+    ]}]},
+    {'file': 'src/gone.ts', 'hunks': [{'hunk': 1, 'lines': [
+        {'kind': 'del', 'old_no': 5, 'new_no': None, 'text': 'removed();'},
+    ]}]},
+]}
+
+
+def two_risk_review():
+    return {'verdicts': [
+        {'verdict': 'risk', 'issue': '问题一', 'reason': '原因一', 'hunk_ref': {'file': 'src/test.ts', 'hunk': 1}},
+        {'verdict': 'risk', 'issue': '问题二', 'reason': '原因二', 'suggestion': '改掉它', 'hunk_ref': {'file': 'src/gone.ts', 'hunk': 1}},
+    ]}
+
+
+def fake_gitlab(detail_refs=None, fail_discussions=0):
+    """Opener side effect dispatching by URL; records POST payloads."""
+    calls = {'posts': []}
+    state = {'discussions': 0}
+    def open_(req, timeout=None):
+        url = req.full_url
+        if req.get_method() == 'GET':
+            return JsonResponse({'diff_refs': detail_refs or {'base_sha': BASE, 'start_sha': 'c' * 40, 'head_sha': HEAD}})
+        calls['posts'].append((url, json.loads(req.data)))
+        if url.endswith('/notes'):
+            return JsonResponse({'id': 42})
+        state['discussions'] += 1
+        if state['discussions'] <= fail_discussions:
+            raise urllib.error.HTTPError(url, 400, 'bad position', {}, io.BytesIO())
+        return JsonResponse({'id': f'disc{state["discussions"]}'})
+    return open_, calls
+
+
 class GitLabCommentsTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -96,6 +141,97 @@ class GitLabCommentsTests(unittest.TestCase):
         self.assertIsNone(comments.preview(self.store, self.registry, 'run1')['publication'])
         with self.store.connect() as db: db.execute('UPDATE observations SET head_sha=?', ('c'*40,))
         self.assertTrue(comments.preview(self.store, self.registry, 'run1')['stale'])
+
+    def _write_diff_and_review(self, review):
+        run_dir = self.registry.run_dir('run1')
+        (run_dir / 'review.json').write_text(json.dumps(review))
+        (run_dir / 'diff.json').write_text(json.dumps(DIFF))
+
+    def test_inline_anchor_rules(self):
+        items = comments.inline_items(two_risk_review(), DIFF)
+        self.assertEqual(len(items), 2)
+        self.assertTrue(items[0]['anchorable'])
+        self.assertEqual((items[0]['line'], items[0]['line_kind']), (11, 'new'))
+        self.assertTrue(items[1]['anchorable'])
+        self.assertEqual((items[1]['line'], items[1]['line_kind']), (5, 'old'))
+        self.assertIn('改掉它', items[1]['body'])
+        missing = comments.inline_items({'verdicts': [
+            {'verdict': 'risk', 'issue': 'x', 'reason': 'y', 'hunk_ref': {'file': 'nope.ts', 'hunk': 9}}]}, DIFF)
+        self.assertFalse(missing[0]['anchorable']); self.assertIn('未找到', missing[0]['skip_reason'])
+        no_diff = comments.inline_items(two_risk_review(), None)
+        self.assertFalse(no_diff[0]['anchorable']); self.assertIn('无 diff', no_diff[0]['skip_reason'])
+
+    def test_preview_includes_inline_and_digest_covers_it(self):
+        self._write_diff_and_review(two_risk_review())
+        p = comments.preview(self.store, self.registry, 'run1')
+        self.assertEqual(len(p['inline']), 2)
+        self.assertTrue(all(i['publication'] is None for i in p['inline']))
+        import hashlib
+        self.assertNotEqual(p['digest'], hashlib.sha256(p['body'].encode()).hexdigest())
+        changed = json.loads(json.dumps(DIFF)); changed['files'][0]['hunks'][0]['lines'][2]['new_no'] = 12
+        (self.registry.run_dir('run1') / 'diff.json').write_text(json.dumps(changed))
+        p2 = comments.preview(self.store, self.registry, 'run1')
+        self.assertNotEqual(p['digest'], p2['digest'])
+
+    def test_publish_inline_success_and_position(self):
+        self._write_diff_and_review(two_risk_review())
+        p = comments.preview(self.store, self.registry, 'run1')
+        opener, calls = fake_gitlab()
+        with mock.patch('urllib.request.OpenerDirector.open', side_effect=opener):
+            sent = comments.publish(self.store, self.registry, 'run1', p['digest'])
+        self.assertEqual(sent['inline'], {'sent': 2, 'failed': 0, 'unknown': 0, 'already_sent': 0, 'skipped': 0})
+        discussions = [payload for url, payload in calls['posts'] if url.endswith('/discussions')]
+        self.assertEqual(len(discussions), 2)
+        pos = discussions[0]['position']
+        self.assertEqual(pos['new_line'], 11); self.assertNotIn('old_line', pos)
+        self.assertEqual(pos['head_sha'], HEAD); self.assertEqual(pos['base_sha'], BASE)
+        self.assertEqual(pos['new_path'], 'src/test.ts'); self.assertEqual(pos['position_type'], 'text')
+        pos2 = discussions[1]['position']
+        self.assertEqual(pos2['old_line'], 5); self.assertNotIn('new_line', pos2)
+        after = comments.preview(self.store, self.registry, 'run1')
+        self.assertEqual([i['publication']['state'] for i in after['inline']], ['sent', 'sent'])
+        self.assertEqual(after['inline'][0]['publication']['discussion_id'], 'disc1')
+
+    def test_publish_head_mismatch_refuses_everything(self):
+        self._write_diff_and_review(two_risk_review())
+        p = comments.preview(self.store, self.registry, 'run1')
+        opener, calls = fake_gitlab(detail_refs={'base_sha': BASE, 'start_sha': 'c' * 40, 'head_sha': 'd' * 40})
+        with mock.patch('urllib.request.OpenerDirector.open', side_effect=opener):
+            with self.assertRaisesRegex(comments.PublishError, '不一致'):
+                comments.publish(self.store, self.registry, 'run1', p['digest'])
+        self.assertEqual(calls['posts'], [])
+        self.assertIsNone(comments.preview(self.store, self.registry, 'run1')['publication'])
+
+    def test_publish_inline_partial_failure_and_retry(self):
+        self._write_diff_and_review(two_risk_review())
+        p = comments.preview(self.store, self.registry, 'run1')
+        opener, calls = fake_gitlab(fail_discussions=1)
+        with mock.patch('urllib.request.OpenerDirector.open', side_effect=opener):
+            sent = comments.publish(self.store, self.registry, 'run1', p['digest'])
+        self.assertEqual(sent['inline']['sent'], 1); self.assertEqual(sent['inline']['failed'], 1)
+        mid = comments.preview(self.store, self.registry, 'run1')
+        self.assertEqual([i['publication']['state'] for i in mid['inline']], ['failed', 'sent'])
+        opener2, calls2 = fake_gitlab()
+        with mock.patch('urllib.request.OpenerDirector.open', side_effect=opener2):
+            retried = comments.publish(self.store, self.registry, 'run1', mid['digest'])
+        self.assertEqual(retried['inline']['sent'], 1); self.assertEqual(retried['inline']['already_sent'], 1)
+        # retry must not repost the summary note, only the failed discussion
+        self.assertEqual([u for u, _ in calls2['posts'] if u.endswith('/notes')], [])
+        self.assertEqual(len([u for u, _ in calls2['posts'] if u.endswith('/discussions')]), 1)
+        final = comments.preview(self.store, self.registry, 'run1')
+        self.assertEqual([i['publication']['state'] for i in final['inline']], ['sent', 'sent'])
+
+    def test_publish_inline_sent_not_resent(self):
+        self._write_diff_and_review(two_risk_review())
+        p = comments.preview(self.store, self.registry, 'run1')
+        opener, _ = fake_gitlab()
+        with mock.patch('urllib.request.OpenerDirector.open', side_effect=opener):
+            comments.publish(self.store, self.registry, 'run1', p['digest'])
+        opener2, calls2 = fake_gitlab()
+        with mock.patch('urllib.request.OpenerDirector.open', side_effect=opener2):
+            with self.assertRaisesRegex(comments.PublishError, '已发送'):
+                comments.publish(self.store, self.registry, 'run1', p['digest'])
+        self.assertEqual(calls2['posts'], [])
 
     def test_http_preview_confirmation_and_persistent_status(self):
         import http.client
