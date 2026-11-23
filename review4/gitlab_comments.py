@@ -21,17 +21,78 @@ def _text(value):
     return value.replace('@', '&#64;').replace('\r', '').replace('\n', '  \n')
 
 
-def render_comment(run_id, head_sha, review):
+def _hunk_index(diff):
+    """Map (file, hunk) -> diff hunk dict, or {} when diff is unusable."""
+    index = {}
+    if not isinstance(diff, dict):
+        return index
+    for entry in diff.get('files') or []:
+        if not isinstance(entry, dict):
+            continue
+        for hunk in entry.get('hunks') or []:
+            if isinstance(hunk, dict) and hunk.get('hunk') is not None:
+                index[(entry.get('file'), hunk['hunk'])] = hunk
+    return index
+
+
+def _line_range(hunk):
+    """New-file line range covered by a diff hunk, or None."""
+    numbers = [ln['new_no'] for ln in hunk.get('lines') or []
+               if isinstance(ln, dict) and isinstance(ln.get('new_no'), int)]
+    if not numbers:
+        return None
+    return min(numbers), max(numbers)
+
+
+def _snippet_lines(hunk, context=2, limit=30):
+    """Changed lines of a hunk with a little context, diff-prefixed.
+
+    Returns (rendered_lines, total_selected). Long snippets are cut at
+    `limit` lines; the caller notes the truncation.
+    """
+    raw = [ln for ln in hunk.get('lines') or [] if isinstance(ln, dict)]
+    keep = set()
+    for i, ln in enumerate(raw):
+        if ln.get('kind') in ('add', 'del'):
+            keep.update(range(max(0, i - context), min(len(raw), i + context + 1)))
+    selected = [raw[i] for i in sorted(keep)]
+    rendered = []
+    for ln in selected:
+        prefix = {'add': '+', 'del': '-'}.get(ln.get('kind'), ' ')
+        rendered.append(prefix + str(ln.get('text') or ''))
+    return rendered[:limit], len(rendered)
+
+
+def _fence(text):
+    """A backtick fence longer than any backtick run inside the text."""
+    longest = max((len(m.group()) for m in re.finditer(r'`+', text)), default=0)
+    return '`' * max(3, longest + 1)
+
+
+def render_comment(run_id, head_sha, review, diff=None):
     risks = [v for v in review.get('verdicts', []) if v.get('verdict') == 'risk']
+    hunks = _hunk_index(diff)
     lines = ['## 🤖 AI 代码评审', '', f'发现 **{len(risks)} 项风险**' if risks else '本次未产生风险结论']
     for index, verdict in enumerate(risks, 1):
         ref = verdict.get('hunk_ref') or {}
         title = _text(verdict.get('issue') or '风险详情')
         location = _text(ref.get('file') or '位置未知')
-        if ref.get('hunk') is not None:
+        hunk = hunks.get((ref.get('file'), ref.get('hunk')))
+        span = _line_range(hunk) if hunk else None
+        if span:
+            location += f' · 第 {span[0]}–{span[1]} 行（新文件）'
+        elif ref.get('hunk') is not None:
             location += f' · 第 {int(ref["hunk"])} 个变更块'
-        lines += ['', f'### {index}. {title}', '', f'**位置：** {location}', '',
-                  f'**问题：** {_text(verdict.get("reason") or "未提供说明")}']
+        lines += ['', f'### {index}. {title}', '', f'**代码位置：** {location}', '',
+                  f'**问题描述：** {_text(verdict.get("reason") or "未提供说明")}']
+        if hunk:
+            snippet, total = _snippet_lines(hunk)
+            if snippet:
+                body = '\n'.join(snippet)
+                fence = _fence(body)
+                lines += ['', '**代码片段：**', '', f'{fence}diff', body, fence]
+                if total > len(snippet):
+                    lines += ['', f'（片段已截断，共 {total} 行）']
         suggestion = verdict.get('suggestion')
         if isinstance(suggestion, str) and suggestion.strip():
             lines += ['', f'**建议：** {_text(suggestion)}']
@@ -62,7 +123,15 @@ def preview(store, registry, run_id):
             review = json.load(f)
         if not isinstance(review, dict) or not isinstance(review.get('verdicts'), list):
             return {'available': False}
-        body = render_comment(run_id, row['head_sha'], review)
+        diff = None
+        try:
+            with (registry.run_dir(run_id) / 'diff.json').open(encoding='utf-8') as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and isinstance(loaded.get('files'), list):
+                diff = loaded
+        except (OSError, ValueError):
+            diff = None
+        body = render_comment(run_id, row['head_sha'], review, diff)
     except (OSError, ValueError, TypeError, KeyError):
         return {'available': False}
     url = row['project_url'].rstrip('/') + '/-/merge_requests/' + str(row['iid'])

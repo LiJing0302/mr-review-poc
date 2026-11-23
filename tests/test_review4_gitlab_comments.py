@@ -46,6 +46,28 @@ class GitLabCommentsTests(unittest.TestCase):
         self.assertNotIn('top-secret', json.dumps(p))
         self.assertIn('本次未产生风险结论', comments.render_comment('run1', HEAD, {'verdicts': []}))
 
+    def test_render_includes_line_range_and_snippet(self):
+        diff = {'files': [{'file': 'src/test.ts', 'hunks': [{'hunk': 1, 'lines': [
+            {'kind': 'ctx', 'new_no': 10, 'text': 'const a = 1;'},
+            {'kind': 'del', 'new_no': None, 'text': 'oldCall();'},
+            {'kind': 'add', 'new_no': 11, 'text': 'newCall(); // ``` tricky'},
+            {'kind': 'ctx', 'new_no': 12, 'text': 'return a;'},
+        ]}]}]}
+        body = comments.render_comment('run1', HEAD, self.review, diff)
+        self.assertIn('**代码位置：**', body)
+        self.assertIn('第 10–12 行（新文件）', body)
+        self.assertIn('**问题描述：**', body)
+        self.assertIn('**代码片段：**', body)
+        self.assertIn('-oldCall();', body)
+        self.assertIn('+newCall(); // ``` tricky', body)
+        # fence must be longer than the triple backtick inside the code
+        self.assertIn('````diff', body)
+
+    def test_render_without_diff_falls_back(self):
+        body = comments.render_comment('run1', HEAD, self.review)
+        self.assertIn('第 1 个变更块', body)
+        self.assertNotIn('代码片段', body)
+
     def test_success_persists_and_duplicate_blocked(self):
         p = comments.preview(self.store, self.registry, 'run1')
         with mock.patch('urllib.request.OpenerDirector.open', return_value=Response()) as request:
