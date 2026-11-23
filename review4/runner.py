@@ -682,6 +682,14 @@ class Runner:
                     record.snapshot = snapshot_manifest(snapshot)
                 packet = self._stage(
                     record, "diff", lambda: diffparse.parse_diff(diff_text))
+                # Persist the structured diff (per-hunk old/new lines) so
+                # a run's changed content can be audited afterwards; a
+                # write failure must not sink the review.
+                try:
+                    runtime.write_json(output_dir / "diff.json",
+                                       diffparse.packet_to_dict(packet))
+                except Exception:
+                    pass
                 self._registry_call(lambda r, rid: r.set_diff(rid, packet))
                 report_dict = self._stage(
                     record, "engine",

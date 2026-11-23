@@ -181,6 +181,45 @@ def parse_diff(text: str, page_chars: int = _PAGE_CHARS) -> DiffPacket:
                       review_diff_text="".join(kept_sections))
 
 
+def packet_to_dict(packet: "DiffPacket") -> dict:
+    """Serialize a DiffPacket for the run artifact diff.json.
+
+    Keeps the full per-hunk line detail (kind + old/new line numbers +
+    text) so a run's changed content can be audited after the fact
+    without the original repo. Test files stay excluded (they are not
+    in `files`); `dropped_test_files` records what was left out.
+    """
+    return {
+        "sha256": packet.sha256,
+        "dropped_test_files": list(packet.dropped_test_files),
+        "files": [
+            {
+                "file": f.path,
+                "base_path": f.base_path,
+                "head_path": f.head_path,
+                "change_type": f.change_type,
+                "hunks": [
+                    {
+                        "hunk": i,
+                        "header": h.header,
+                        "old_start": h.old_start,
+                        "old_count": h.old_count,
+                        "new_start": h.new_start,
+                        "new_count": h.new_count,
+                        "lines": [
+                            {"kind": x.kind, "old_no": x.old_no,
+                             "new_no": x.new_no, "text": x.text}
+                            for x in h.lines
+                        ],
+                    }
+                    for i, h in enumerate(f.hunks, start=1)
+                ],
+            }
+            for f in packet.files
+        ],
+    }
+
+
 def hunk_summaries(packet: "DiffPacket") -> list[dict]:
     """Per-hunk size summary (registry / gate display).
 

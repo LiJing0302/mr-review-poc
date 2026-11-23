@@ -199,6 +199,22 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(record["verification"]["reviewer_raw_outputs"],
                          {"count": 1, "zero_match_chunks": 1})
 
+    def test_diff_artifact_written(self):
+        self._run()
+        saved = json.loads((self.out / "diff.json").read_text())
+        self.assertEqual(saved["sha256"],
+                         hashlib.sha256(SAMPLE_DIFF.encode()).hexdigest())
+        self.assertEqual(saved["dropped_test_files"], [])
+        self.assertEqual(len(saved["files"]), 1)
+        f0 = saved["files"][0]
+        self.assertEqual(f0["file"], "src/chat.ts")
+        self.assertEqual(len(f0["hunks"]), 2)
+        self.assertTrue(f0["hunks"][0]["header"].startswith("@@ -1,3 +1,4 @@"))
+        self.assertTrue(f0["hunks"][1]["header"].startswith("@@ -10,2 +11,3 @@"))
+        kinds = [x["kind"] for x in f0["hunks"][0]["lines"]]
+        self.assertIn("add", kinds)
+        self.assertIn("del", kinds)
+
     def test_budget_exceeded_is_recorded_and_surfaced(self):
         # An explicit request cap still flags and surfaces; the
         # default budget has no request-count check (2026-11-16:

@@ -86,6 +86,36 @@ class TestDiffparse(unittest.TestCase):
         self.assertEqual(refs[0]["hunk"], 1)
         self.assertTrue(refs[0]["header"].startswith("@@ -1,3 +1,4 @@"))
 
+    def test_packet_to_dict(self):
+        pkt = diffparse.parse_diff(SAMPLE)
+        d = diffparse.packet_to_dict(pkt)
+        self.assertEqual(d["sha256"], pkt.sha256)
+        self.assertEqual(d["dropped_test_files"], [])
+        self.assertEqual(len(d["files"]), 3)
+        f0 = d["files"][0]
+        self.assertEqual(f0["file"], "src/chat.ts")
+        self.assertEqual(f0["base_path"], "src/chat.ts")
+        self.assertEqual(f0["head_path"], "src/chat.ts")
+        self.assertEqual(f0["change_type"], "modified")
+        self.assertEqual(len(f0["hunks"]), 2)
+        h1 = f0["hunks"][0]
+        self.assertEqual(h1["hunk"], 1)
+        self.assertTrue(h1["header"].startswith("@@ -1,3 +1,4 @@"))
+        self.assertEqual((h1["old_start"], h1["old_count"],
+                          h1["new_start"], h1["new_count"]), (1, 3, 1, 4))
+        kinds = [(x["kind"], x["old_no"], x["new_no"]) for x in h1["lines"]]
+        self.assertIn(("add", None, 2), kinds)   # +import retry
+        self.assertIn(("del", 3, None), kinds)   # -store.send(msg);
+        self.assertIn(("ctx", 1, 1), kinds)      # context import store
+        texts = [x["text"] for x in h1["lines"] if x["kind"] == "add"]
+        self.assertIn("import { retry } from './retry';", texts)
+        # Deleted file: head_path is None, file falls back to base_path.
+        f2 = d["files"][2]
+        self.assertEqual(f2["file"], "src/old.ts")
+        self.assertEqual(f2["change_type"], "deleted")
+        self.assertEqual([x["kind"] for x in f2["hunks"][0]["lines"]],
+                         ["del", "del"])
+
     def test_empty_diff(self):
         pkt = diffparse.parse_diff("")
         self.assertEqual(pkt.files, [])
