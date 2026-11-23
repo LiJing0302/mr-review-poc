@@ -82,9 +82,10 @@ class FakeEngine:
 
 
 class FakeReviewer:
-    def __init__(self, verdicts=(), stats=None):
+    def __init__(self, verdicts=(), stats=None, raw_outputs=()):
         self.calls = []
         self.verdicts = list(verdicts)
+        self.raw_output_log = list(raw_outputs)
         self.stats = stats or {"model_requests": 1, "tokens_in": 100,
                                "tokens_out": 50, "duration_ms": 10,
                                "spot_checks_used": 0}
@@ -183,6 +184,20 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(record["verification"]["review_validation"], [])
         self.assertEqual(record["verification"]["budget"]["exceeded"], [])
         self.assertEqual(len(record["run_id"]), 16)
+
+    def test_reviewer_raw_outputs_artifact_written(self):
+        raw = [{"n": 1, "kind": "final", "tokens_out": 123,
+                "chunk_hunks": ["src/chat.ts#1"],
+                "matched_hunks": [], "filtered_hunks": ["src/chat.ts#9"],
+                "missing_hunks": ["src/chat.ts#1"],
+                "raw_content": "{\"verdicts\": []}"}]
+        self.reviewer = FakeReviewer(verdicts=[_verdict()], raw_outputs=raw)
+        _, record = self._run()
+        saved = json.loads(
+            (self.out / "reviewer_raw_outputs.json").read_text())
+        self.assertEqual(saved, raw)
+        self.assertEqual(record["verification"]["reviewer_raw_outputs"],
+                         {"count": 1, "zero_match_chunks": 1})
 
     def test_budget_exceeded_is_recorded_and_surfaced(self):
         # An explicit request cap still flags and surfaces; the

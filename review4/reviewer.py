@@ -58,6 +58,10 @@ FINAL_RESERVE_SECONDS = 60
 # chunks of this many hunks, halving a chunk when its call fails.
 DEFAULT_FINAL_CHUNK_SIZE = 10
 MAX_TOOL_RESULT_CHARS = 12000
+# Cap for one recorded final-submission raw output. Final verdict JSON
+# is normally a few thousand chars per chunk; the cap only guards
+# against a runaway reply bloating the run artifacts.
+MAX_RAW_OUTPUT_CHARS = 200_000
 
 # suoxie (2026-11-13 probe) validates this schema in strict shape: EVERY
 # object must carry "additionalProperties": false AND "required" listing
@@ -353,6 +357,10 @@ class Reviewer:
         self.structured_output = structured_output
         self.spot_check_log: list[dict] = []
         self.model_request_log: list[dict] = []
+        # Raw final-submission outputs (one entry per交卷 call), kept
+        # for post-run diagnosis: token counts alone cannot tell an
+        # empty verdict list from verdicts filtered for wrong hunks.
+        self.raw_output_log: list[dict] = []
         self.last_batch_summary: list[dict] = []
         self.stats: dict = {}
         self._last_call_attempts = 0
@@ -402,6 +410,7 @@ class Reviewer:
         report_sha = schemas.canonical_sha256(report)
         self.spot_check_log = []
         self.model_request_log = []
+        self.raw_output_log = []
         state = {"requests_used": 0, "max_requests": self.max_requests}
         context_window, _reserve = _adapter_context(self.model_adapter)
         evidence = build_hunk_evidence(packet, report.get("items") or [],
@@ -441,6 +450,7 @@ class Reviewer:
         report_sha = schemas.canonical_sha256(report)
         self.spot_check_log = []
         self.model_request_log = []
+        self.raw_output_log = []
         self.last_batch_summary = []
         state = {"requests_used": 0, "max_requests": self.max_requests}
         context_window, _reserve = _adapter_context(self.model_adapter)
@@ -612,6 +622,10 @@ class Reviewer:
             if not tool_calls:
                 verdicts_raw = self._try_parse_verdicts(content or "")
                 if verdicts_raw is not None:
+                    entry = self._record_raw_output(
+                        content or "", usage or {}, verdicts_raw,
+                        kind="voluntary", final_structured=False)
+                    self._annotate_raw_output(entry, hunks, verdicts_raw)
                     break
                 # Text reply but not verdict JSON: keep it for diagnosis,
                 # then one structured repair call.
@@ -673,6 +687,7 @@ class Reviewer:
                     tokens_in_estimated += est
                     final_raw = None
                     if n_chunks <= 1 and not early_verdicts:
+                        log_before = len(self.raw_output_log)
                         final_raw, f_usage, f_attempts = \
                             self._final_structured_call(messages)
                         requests += f_attempts
@@ -680,6 +695,9 @@ class Reviewer:
                         t_in, t_out = _usage_tokens(f_usage)
                         tokens_in += t_in
                         tokens_out += t_out
+                        if len(self.raw_output_log) > log_before:
+                            self._annotate_raw_output(
+                                self.raw_output_log[-1], hunks, final_raw)
                     else:
                         merged, (c_in, c_out), c_attempts, c_notes = \
                             self._final_chunked_calls(
@@ -815,6 +833,55 @@ class Reviewer:
                 for tc in tool_calls]
         return msg
 
+    def _record_raw_output(self, content, usage, parsed, *,
+                           kind="final", final_structured=True,
+                           error=None):
+        """Record one final-submission raw output for later diagnosis."""
+        raw = content or ""
+        t_in, t_out = _usage_tokens(usage or {})
+        if parsed is None and not error:
+            error = "unparseable output"
+        entry = {
+            "n": len(self.raw_output_log) + 1,
+            "kind": kind,
+            "final_structured": bool(final_structured),
+            "tokens_in": t_in,
+            "tokens_out": t_out,
+            "parsed_count": len(parsed) if isinstance(parsed, list) else None,
+            "raw_content": raw[:MAX_RAW_OUTPUT_CHARS],
+            "raw_truncated": len(raw) > MAX_RAW_OUTPUT_CHARS,
+            "error": error,
+        }
+        self.raw_output_log.append(entry)
+        return entry
+
+    @staticmethod
+    def _hunk_labels(keys):
+        return [f"{file}#{hunk}" for file, hunk in keys]
+
+    def _annotate_raw_output(self, entry, hunks, parsed, *,
+                             chunk_index=None):
+        """Add chunk hit/filter/missing diagnostics to a raw entry."""
+        if entry is None:
+            return
+        chunk_keys = [(h["file"], h["hunk"]) for h in hunks]
+        chunk_set = set(chunk_keys)
+        returned = []
+        for v in parsed or []:
+            ref = (v or {}).get("hunk_ref") or {}
+            returned.append((ref.get("file"), ref.get("hunk")))
+        matched = [k for k in returned if k in chunk_set]
+        filtered = [k for k in returned if k not in chunk_set]
+        matched_set = set(matched)
+        missing = [k for k in chunk_keys if k not in matched_set]
+        entry["chunk_hunks"] = self._hunk_labels(chunk_keys)
+        if chunk_index is not None:
+            entry["chunk_index"] = chunk_index
+        entry["returned_hunks"] = self._hunk_labels(returned)
+        entry["matched_hunks"] = self._hunk_labels(matched)
+        entry["filtered_hunks"] = self._hunk_labels(filtered)
+        entry["missing_hunks"] = self._hunk_labels(missing)
+
     def _final_structured_call(self, messages, instruction=None,
                                max_attempts=2):
         """The one repair: tool-free call, response_format when supported.
@@ -855,6 +922,9 @@ class Reviewer:
         parsed = self._try_parse_verdicts(content or "")
         if parsed is None:
             self._final_unparsed = content or ""
+        self._record_raw_output(content or "", usage or {}, parsed,
+                                kind="final", final_structured=True,
+                                error=self._final_error)
         return parsed, usage or {}, attempts
 
     def _final_text_call(self, messages, instruction=None, max_attempts=2):
@@ -886,6 +956,9 @@ class Reviewer:
             self._final_error = (
                 "structured output rejected and text repair did not parse "
                 f"as verdict JSON (schema error was: {schema_error})")
+        self._record_raw_output(content or "", usage or {}, parsed,
+                                kind="final-text", final_structured=False,
+                                error=self._final_error)
         return parsed, usage or {}, attempts
 
     def _final_chunked_calls(self, messages, hunks, final_deadline):
@@ -907,6 +980,7 @@ class Reviewer:
         tokens_in = tokens_out = 0
         attempts_total = 0
         gap_notes: list[str] = []
+        chunk_index = 0
         while remaining:
             if (final_deadline is not None
                     and time.monotonic() > final_deadline):
@@ -915,6 +989,8 @@ class Reviewer:
                     f"{len(remaining)} hunks not submitted")
                 break
             chunk = remaining[:size]
+            chunk_index += 1
+            log_before = len(self.raw_output_log)
             parsed, usage, attempts = self._final_structured_call(
                 messages, instruction=_chunk_instruction(chunk),
                 max_attempts=1)
@@ -922,6 +998,15 @@ class Reviewer:
             t_in, t_out = _usage_tokens(usage)
             tokens_in += t_in
             tokens_out += t_out
+            if len(self.raw_output_log) > log_before:
+                raw_entry = self.raw_output_log[-1]
+            else:
+                raw_entry = self._record_raw_output(
+                    getattr(self, "_final_unparsed", None) or "", usage,
+                    parsed, kind="final", final_structured=True,
+                    error=self._final_error)
+            self._annotate_raw_output(raw_entry, chunk, parsed,
+                                      chunk_index=chunk_index)
             if parsed is None:
                 if len(chunk) > 1:
                     size = max(1, len(chunk) // 2)

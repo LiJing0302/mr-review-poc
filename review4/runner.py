@@ -531,6 +531,12 @@ class Runner:
                 return [dict(x) for x in checks if isinstance(x, dict)]
         return []
 
+    def _reviewer_raw_outputs(self):
+        outputs = getattr(self.reviewer, "raw_output_log", None)
+        if isinstance(outputs, list):
+            return [dict(x) for x in outputs if isinstance(x, dict)]
+        return []
+
     def _check_budget(self, review):
         stats = review.get("stats", {}) if isinstance(review.get("stats"), dict) else {}
         exceeded = []
@@ -819,6 +825,15 @@ class Runner:
         progress.set_final(assembled, status="completed")
         runtime.write_json(output_dir / "report.json", report_dict)
         runtime.write_json(output_dir / "review.json", assembled)
+        raw_outputs = self._reviewer_raw_outputs()
+        if raw_outputs:
+            runtime.write_json(output_dir / "reviewer_raw_outputs.json",
+                               raw_outputs)
+            record.verification["reviewer_raw_outputs"] = {
+                "count": len(raw_outputs),
+                "zero_match_chunks": sum(
+                    1 for e in raw_outputs
+                    if e.get("chunk_hunks") and not e.get("matched_hunks"))}
         if revert_check is not None:
             runtime.write_json(output_dir / "revert_check.json", revert_check)
             record.verification["revert_check"] = {

@@ -923,6 +923,10 @@ class TestReviewer(unittest.TestCase):
             content = call["messages"][-1]["content"]
             self.assertNotIn("src/big.ts#1 ", content)
             self.assertNotIn("src/big.ts#2 ", content)
+        # The voluntary submission is recorded too, before chunk entries.
+        self.assertEqual(rev.raw_output_log[0]["kind"], "voluntary")
+        self.assertEqual(rev.raw_output_log[0]["matched_hunks"],
+                         ["src/big.ts#1", "src/big.ts#2"])
 
     def test_chunk_timeout_splits_and_recovers(self):
         diff = _many_hunks_diff(6)
@@ -961,6 +965,48 @@ class TestReviewer(unittest.TestCase):
         # The stray risk verdict for hunk 5 in early chunks is filtered;
         # hunk 5 keeps its own chunk's not_risk.
         self.assertEqual(by_hunk[5]["verdict"], "not_risk")
+
+    def test_raw_output_log_records_filtered_chunk(self):
+        # 2026-11-23 !5377 follow-up: a chunk can burn output tokens
+        # yet land zero verdicts. The raw final output must be kept
+        # with hit/filter/missing diagnostics so the cause (empty
+        # list vs wrong hunk vs bad fields) can be told apart later.
+        diff = _many_hunks_diff(5)
+
+        def vj(nums, start=1):
+            verdicts = []
+            for i, n in enumerate(nums):
+                verdicts.append({
+                    "id": f"V-{start + i:03d}",
+                    "hunk_ref": {"file": "src/big.ts", "hunk": n,
+                                 "header": "@@ x @@"},
+                    "report_item_refs": [], "verdict": "not_risk",
+                    "scope": "introduced", "reason": "raw log test",
+                    "missing": None})
+            return json.dumps({"verdicts": verdicts})
+
+        adapter = _ScriptAdapter([
+            ("reply", "garbage"),
+            ("reply", vj([999])),
+            ("reply", vj([3, 4], start=2)),
+            ("reply", vj([5], start=4)),
+        ])
+        rev = reviewer.Reviewer(adapter, final_chunk_size=2)
+        out = rev.review(diff, _report_for(diff))
+        by_hunk = {v["hunk_ref"]["hunk"]: v for v in out["verdicts"]}
+        self.assertEqual(by_hunk[1]["verdict"], "undetermined")
+        self.assertEqual(by_hunk[3]["verdict"], "not_risk")
+        self.assertEqual(len(rev.raw_output_log), 3)
+        first = rev.raw_output_log[0]
+        self.assertEqual(first["chunk_hunks"],
+                         ["src/big.ts#1", "src/big.ts#2"])
+        self.assertEqual(first["returned_hunks"], ["src/big.ts#999"])
+        self.assertEqual(first["matched_hunks"], [])
+        self.assertEqual(first["filtered_hunks"], ["src/big.ts#999"])
+        self.assertEqual(first["missing_hunks"],
+                         ["src/big.ts#1", "src/big.ts#2"])
+        self.assertEqual(first["parsed_count"], 1)
+        self.assertIn('"hunk": 999', first["raw_content"])
 
     def test_exploration_error_still_submits(self):
         diff = _many_hunks_diff(5)
