@@ -26,6 +26,7 @@ from .registry import default_runs_root
 from . import process_group
 
 ACTIVE = ('debouncing', 'waiting_snapshot', 'queued', 'preparing', 'running')
+MAX_CONCURRENT_REVIEWS = 2
 
 
 def now():
@@ -464,11 +465,15 @@ def dispatch(store, server, launcher, client_factory=GitLab):
     ts = now()
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
-        if db.execute("SELECT 1 FROM jobs WHERE status IN ('preparing','running','cancelling','unknown') LIMIT 1").fetchone(): return
+        occupied = db.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('preparing','running','cancelling','unknown')").fetchone()[0]
+        if occupied >= MAX_CONCURRENT_REVIEWS: return
         job = db.execute('''SELECT j.*,p.url AS project_url,p.repo,p.token_env,p.provider,p.model,p.interval_sec,p.debounce_sec,p.enabled,
           p.target_branch,p.include_draft,o.url AS mr_url FROM jobs j JOIN projects p ON p.id=j.project_id
           JOIN observations o ON o.project_id=j.project_id AND o.iid=j.iid
-          WHERE p.enabled=1 AND j.status IN ('debouncing','queued') AND j.ready_at<=? ORDER BY j.created_at LIMIT 1''',(ts,)).fetchone()
+          WHERE p.enabled=1 AND j.status IN ('debouncing','queued') AND j.ready_at<=?
+          AND NOT EXISTS (SELECT 1 FROM jobs active WHERE active.project_id=j.project_id AND active.iid=j.iid
+                          AND active.status IN ('preparing','running','cancelling','unknown'))
+          ORDER BY j.created_at,j.id LIMIT 1''',(ts,)).fetchone()
         if not job: return
         job = dict(job)
         db.execute("UPDATE jobs SET status='preparing',attempts=attempts+1,updated_at=? WHERE id=?",(ts,job['id']))

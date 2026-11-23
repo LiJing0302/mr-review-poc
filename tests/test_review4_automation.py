@@ -140,6 +140,50 @@ class AutomationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'MR 未打开、未合并或快照未就绪'):
             self.store.action('jobs', self.store.jobs()[0]['id'], 'rerun')
 
+    def test_two_parallel_reviews_and_same_mr_exclusion(self):
+        for iid in (1, 2, 3):
+            self.client.data[iid] = {**self.mr, 'iid': iid}
+        self.scan()
+        reg = RunRegistry(Path(self.tmp.name) / 'runs')
+        class Server: registry = reg
+        launched = []
+        def launch(server, **kw):
+            run_id = 'parallel' + str(len(launched) + 1)
+            launched.append((run_id, kw['worktree_parent']))
+            reg.create_run(run_id, status='running')
+            return {'run_id': run_id}
+        info = {'base_sha': BASE, 'head_sha': HEAD}
+        with mock.patch.object(a.mrcreate, 'load_gitlab_mr', return_value=info):
+            a.dispatch(self.store, Server(), launch, lambda _: self.client)
+            a.dispatch(self.store, Server(), launch, lambda _: self.client)
+            a.dispatch(self.store, Server(), launch, lambda _: self.client)
+            self.assertEqual(len(launched), 2)
+            self.assertNotEqual(launched[0][1], launched[1][1])
+            reg.set_status(launched[0][0], 'completed')
+            a.reconcile(self.store, reg)
+            a.dispatch(self.store, Server(), launch, lambda _: self.client)
+            self.assertEqual(len(launched), 3)
+
+    def test_same_mr_and_unknown_occupy_slots_without_blocking_other_mrs(self):
+        self.client.data[2] = {**self.mr, 'iid': 2}
+        self.scan()
+        with self.store.connect() as db:
+            first = db.execute('SELECT * FROM jobs WHERE iid=1').fetchone()
+            db.execute("UPDATE jobs SET status='unknown',run_id='old' WHERE id=?", (first['id'],))
+            db.execute("INSERT INTO jobs(project_id,iid,base_sha,head_sha,status,ready_at,created_at,updated_at) VALUES (?,1,?,?,'queued',0,0,0)", (self.pid, BASE, HEAD))
+        launches = []
+        def launch(server, **kw):
+            launches.append(kw['worktree_parent'])
+            return {'run_id': 'new'}
+        class Server: pass
+        with mock.patch.object(a.mrcreate, 'load_gitlab_mr', return_value={'base_sha':BASE, 'head_sha':HEAD}):
+            a.dispatch(self.store, Server(), launch, lambda _: self.client)
+            a.dispatch(self.store, Server(), launch, lambda _: self.client)
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(launches[0].name, '2')
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE iid=1 AND status='queued'").fetchone()[0], 1)
+
     def test_changed_snapshot_not_launched(self):
         self.scan(); self.mr['diff_refs']={**self.mr['diff_refs'],'head_sha':HEAD2}
         launch=mock.Mock(); a.dispatch(self.store,object(),launch,lambda p:self.client)
