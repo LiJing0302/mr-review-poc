@@ -43,6 +43,23 @@ from .hunk_evidence import (build_hunk_evidence, evidence_item_ids,
 from .model_adapter import ModelAdapterError, estimate_tokens
 
 VERDICTS = ("risk", "not_risk", "undetermined")
+# Deletion-only hunks (no added lines) may only carry risk verdicts for
+# these deletion-triggered categories; the model must tag the reason
+# with one of these prefixes, anything else is downgraded to
+# undetermined (2026-11-23 user decision: prompt checklist + program
+# category check, option C).
+DELETION_RISK_TAGS = ("[删除风险-守卫]", "[删除风险-初始化]", "[删除风险-清理]",
+                      "[删除风险-错误处理]", "[删除风险-副作用]")
+
+
+def _deletion_only_hunks(packet):
+    """(file, hunk) keys whose hunk has removed lines but no added lines."""
+    keys = set()
+    for f in packet.files:
+        for i, h in enumerate(f.hunks, start=1):
+            if h.removed_lines() and not h.added_lines():
+                keys.add((f.path, i))
+    return keys
 SCOPES = ("introduced", "triggered", "expanded", "preexisting_unaffected", "out_of_scope")
 
 DEFAULT_MAX_SPOT_CHECKS = 10
@@ -144,6 +161,15 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 3. 跨文件交互的语义：A 改动和 B 行为拼在一起是不是会坏。
 这三类是重点举例，不是白名单：三类之外的真实风险也要报。调用链、数据流枚举，都是报告里的事实，你只引用，不重新算。
 
+# 纯删除 hunk 的判定范围
+只有删除行、没有新增行的 hunk（纯删除 hunk），只判以下「删除引发」的风险，其余一律判无风险（列进 clean）：
+1. 守卫/校验被删：条件判断、权限校验、空值校验被删，后续代码失去保护。
+2. 初始化/默认行为被删：默认值、默认选中、初始状态设置被删且没有替代逻辑。
+3. 清理逻辑被删：removeEventListener、clearTimeout、unsubscribe、资源释放被删，可能泄漏或残留。
+4. 错误处理被删：try/catch、fallback、重试被删，异常失去兜底。
+5. 副作用被删：埋点、状态同步、通知被删，可能造成数据不一致。
+删除的风险如果有承接它的新代码 hunk（同一逻辑在别处重写或搬移），把结论报在新代码 hunk 上，不要在删除 hunk 上重复报；只有找不到承接的新代码时，才报在删除 hunk 上。报在删除 hunk 上时，reason 必须以类别标签开头，五选一：[删除风险-守卫]、[删除风险-初始化]、[删除风险-清理]、[删除风险-错误处理]、[删除风险-副作用]；没标或标错会被程序降级为待确认。有新增行的 hunk 不受此限制，按正常范围判。
+
 # verdict 定义
 - risk：本次变更引入/触发/扩大的真实风险。
 - not_risk：不是风险（行为符合意图、无实际影响、或已有防护）。
@@ -184,6 +210,7 @@ _FINAL_INSTRUCTION = (
     "每个 hunk 必须在 verdicts 或 clean 里出现恰好一次；同一问题只报一次；"
     "只引用报告里有的条目编号；"
     "undetermined 必须写 missing。"
+    "纯删除 hunk 只判系统提示里列的删除引发风险，其余进 clean；删除的风险有承接的新代码 hunk 时报在新代码 hunk 上，报在删除 hunk 上时 reason 必须以 [删除风险-<类别>] 标签开头。"
     "交卷前逐 hunk 自查有没有第二个独立问题。"
 )
 
@@ -433,7 +460,8 @@ class Reviewer:
         # with test-file sections removed (packet.review_diff_text).
         verdicts, limitations, stats, _gap = self._review_pass(
             packet.review_diff_text or diff, evidence, hunks, mr_description,
-            rules_text, self.max_requests, state, started)
+            rules_text, self.max_requests, state, started,
+            deletion_only=_deletion_only_hunks(packet))
         stats["context_window"] = context_window
         return self._build_review(snapshot_sha, packet.sha256, report_sha,
                                   verdicts, limitations, stats, hunks,
@@ -507,7 +535,8 @@ class Reviewer:
                 verdicts, limitations, stats, gap = self._review_pass(
                     bdiff, evidence, batch["hunk_refs"], mr_description,
                     rules_text, per_batch_max, state, started,
-                    extra_context=note)
+                    extra_context=note,
+                    deletion_only=_deletion_only_hunks(packet))
                 batch_result = {
                     "batch_id": bid,
                     "status": _batch_status(verdicts, batch["hunk_refs"]),
@@ -566,7 +595,7 @@ class Reviewer:
 
     def _review_pass(self, diff_text, evidence, hunks, mr_description,
                      rules_text, max_requests_per_pass, state, started,
-                     extra_context=""):
+                     extra_context="", deletion_only=None):
         """One model pass over a diff slice (whole MR or one batch).
 
         state: {"requests_used", "max_requests"} shared across passes
@@ -680,7 +709,7 @@ class Reviewer:
                 verdicts_raw or [], clean_raw, hunks)
             limitations.extend(clean_notes)
             early_verdicts, early_dropped = self._normalize_verdicts(
-                expanded, visible_ids, hunks)
+                expanded, visible_ids, hunks, deletion_only=deletion_only)
             limitations.extend(early_dropped)
             self._emit_verdicts(early_verdicts)
         covered_keys = {(v["hunk_ref"]["file"], v["hunk_ref"]["hunk"])
@@ -750,7 +779,8 @@ class Reviewer:
                         limitations.extend(clean_notes)
                         final_verdicts, final_dropped = \
                             self._normalize_verdicts(
-                                expanded, visible_ids, hunks)
+                                expanded, visible_ids, hunks,
+                                deletion_only=deletion_only)
                         limitations.extend(final_dropped)
                         # Chunked finals already emitted per chunk
                         # inside _final_chunked_calls; only the single
@@ -1315,11 +1345,15 @@ class Reviewer:
             })
         return raw, notes
 
-    def _normalize_verdicts(self, raw, visible_ids, hunks):
+    def _normalize_verdicts(self, raw, visible_ids, hunks,
+                            deletion_only=None):
         """Validate model verdicts; drop invalid ones. Returns (verdicts, dropped_notes).
 
         visible_ids: report item ids the model could see in this pass
         (the evidence slice) — a citation to anything else is dropped.
+        deletion_only: set of (file, hunk) with no added lines; a risk
+        verdict there must carry a DELETION_RISK_TAGS prefix in its
+        reason, otherwise it is downgraded to undetermined.
         """
         verdicts: list[dict] = []
         dropped: list[str] = []
@@ -1360,6 +1394,13 @@ class Reviewer:
             if not isinstance(reason, str) or not reason:
                 dropped.append(f"verdicts[{i}] has an empty reason, dropped")
                 continue
+            if verdict == "risk" and deletion_only and key in deletion_only \
+                    and not reason.lstrip().startswith(DELETION_RISK_TAGS):
+                verdict = "undetermined"
+                dropped.append(
+                    f"verdicts[{i}] deletion-only hunk risk without a "
+                    "valid deletion-risk category tag, downgraded to "
+                    "undetermined")
             issue = item.get("issue")
             if not isinstance(issue, str) or not issue.strip():
                 issue = _derive_issue(reason)

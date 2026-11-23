@@ -1527,6 +1527,48 @@ class TestMultiVerdict(unittest.TestCase):
         self.assertNotIn("AI 只做三类事", text)
         self.assertNotIn("其余一律不归你", text)
 
+    def test_prompt_deletion_only_hunk_checklist(self):
+        # 纯删除 hunk 只判指定删除风险（2026-11-23 用户定：先提示词清单）。
+        self.assertIn("纯删除 hunk 的判定范围", reviewer._SYSTEM_PROMPT)
+        for phrase in ("守卫/校验被删", "初始化/默认行为被删", "清理逻辑被删",
+                       "错误处理被删", "副作用被删", "承接它的新代码 hunk"):
+            self.assertIn(phrase, reviewer._SYSTEM_PROMPT)
+        self.assertIn("纯删除 hunk 只判系统提示里列的删除引发风险",
+                      reviewer._FINAL_INSTRUCTION)
+        self.assertIn("[删除风险-守卫]", reviewer._SYSTEM_PROMPT)
+
+    def test_deletion_only_risk_needs_category_tag(self):
+        # C 方案程序裁决（2026-11-23）：纯删除 hunk 的 risk 没标删除
+        # 风险类别标签 → 降级 undetermined 并记 limitations；标了的
+        # 保留；有新增行的 hunk 不受影响。
+        hunks = [{"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,3 +1,4 @@"},
+                 {"file": "src/chat.ts", "hunk": 2, "header": "@@ -10,2 +11,3 @@"}]
+        deletion_only = {("src/chat.ts", 2)}
+
+        def raw(hunk, reason):
+            return [{"id": "V-001",
+                     "hunk_ref": {"file": "src/chat.ts", "hunk": hunk,
+                                  "header": "@@ -1,3 +1,4 @@"},
+                     "report_item_refs": [], "verdict": "risk",
+                     "scope": "introduced", "reason": reason,
+                     "issue": "问题", "missing": None}]
+
+        rev = reviewer.Reviewer(model_adapter.MockAdapter([]))
+        out, notes = rev._normalize_verdicts(
+            raw(2, "删了默认选中逻辑"), [], hunks,
+            deletion_only=deletion_only)
+        self.assertEqual(out[0]["verdict"], "undetermined")
+        self.assertTrue(any("deletion-only hunk risk" in n for n in notes))
+
+        out, notes = rev._normalize_verdicts(
+            raw(2, "[删除风险-初始化] 删了默认选中逻辑"), [], hunks,
+            deletion_only=deletion_only)
+        self.assertEqual(out[0]["verdict"], "risk")
+
+        out, notes = rev._normalize_verdicts(
+            raw(1, "普通风险"), [], hunks, deletion_only=deletion_only)
+        self.assertEqual(out[0]["verdict"], "risk")
+
     def test_prompt_no_evidence_hunk_judged_from_diff(self):
         # 没证据的 hunk 也要凭 diff 本身判（2026-11-19）：提示词要求每条
         # 判断引用 R-xxx，没证据的 hunk 没法满足就容易被跳过。空数组合规：
