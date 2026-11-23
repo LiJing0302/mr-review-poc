@@ -928,6 +928,27 @@ class TestReviewer(unittest.TestCase):
         self.assertEqual(rev.raw_output_log[0]["matched_hunks"],
                          ["src/big.ts#1", "src/big.ts#2"])
 
+    def test_unparsed_voluntary_text_recorded_in_raw_log(self):
+        # 2026-11-23 !5377 run 5: the model ended exploration with a
+        # long text reply that did not parse as verdict JSON; chunked
+        # finals then covered everything and the unparsed text left
+        # no trace. It must be recorded in the raw output log.
+        diff = _many_hunks_diff(25)
+        adapter = _ChunkAdapter()  # exploration returns "garbage"
+        rev = reviewer.Reviewer(adapter, final_chunk_size=10)
+        out = rev.review(diff, _report_for(diff))
+        self.assertEqual(len(out["verdicts"]), 25)
+        self.assertTrue(all(v["verdict"] == "not_risk"
+                            for v in out["verdicts"]))
+        first = rev.raw_output_log[0]
+        self.assertEqual(first["kind"], "voluntary")
+        self.assertEqual(first["error"], "unparseable output")
+        self.assertEqual(first["raw_content"], "garbage")
+        self.assertIsNone(first["parsed_count"])
+        # Chunk entries follow the voluntary record.
+        self.assertTrue(all(e["kind"] == "final"
+                            for e in rev.raw_output_log[1:]))
+
     def test_chunk_timeout_splits_and_recovers(self):
         diff = _many_hunks_diff(6)
         adapter = _ChunkAdapter(fail_above=2)
@@ -996,8 +1017,13 @@ class TestReviewer(unittest.TestCase):
         by_hunk = {v["hunk_ref"]["hunk"]: v for v in out["verdicts"]}
         self.assertEqual(by_hunk[1]["verdict"], "undetermined")
         self.assertEqual(by_hunk[3]["verdict"], "not_risk")
-        self.assertEqual(len(rev.raw_output_log), 3)
-        first = rev.raw_output_log[0]
+        # The unparsed exploration reply ("garbage") is recorded as a
+        # voluntary entry before the three chunk entries.
+        self.assertEqual(len(rev.raw_output_log), 4)
+        self.assertEqual(rev.raw_output_log[0]["kind"], "voluntary")
+        self.assertEqual(rev.raw_output_log[0]["error"],
+                         "unparseable output")
+        first = rev.raw_output_log[1]
         self.assertEqual(first["chunk_hunks"],
                          ["src/big.ts#1", "src/big.ts#2"])
         self.assertEqual(first["returned_hunks"], ["src/big.ts#999"])

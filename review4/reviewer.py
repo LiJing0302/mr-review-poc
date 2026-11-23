@@ -628,8 +628,15 @@ class Reviewer:
                     self._annotate_raw_output(entry, hunks, verdicts_raw)
                     break
                 # Text reply but not verdict JSON: keep it for diagnosis,
-                # then one structured repair call.
+                # then one structured repair call. Record it in the raw
+                # output log too: when chunked finals later succeed, the
+                # unparsed text would otherwise vanish without a trace
+                # (MallApp !5377 run 5: a 9054-token voluntary attempt
+                # left no record of what the model actually returned).
                 unparsed_text = content or ""
+                self._record_raw_output(
+                    unparsed_text, usage or {}, None,
+                    kind="voluntary", final_structured=False)
                 break
             for tc in tool_calls:
                 result = self._execute_tool(tc, evidence, hunks)
