@@ -84,7 +84,7 @@ class SupersedeIntegrationTest(unittest.TestCase):
                     old=store.jobs()[0]
                     self.assertTrue(first_request.wait(30), (server.registry.read_status(old['run_id']),
                                     (server.registry.run_dir(old['run_id'])/'runner.log').read_text()))
-                    tree=automation.worktree_parent(store,old['project_id'],old['iid'])/'worktree'
+                    tree=Path(old['slot'])/'worktree'
                     inode=tree.stat().st_ino
                     mr['diff_refs']={'base_sha':base,'head_sha':head2,'start_sha':base}
                     automation.scan(store,store.projects()[0],client)

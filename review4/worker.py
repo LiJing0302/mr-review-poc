@@ -59,6 +59,17 @@ def main(argv=None):
     status = registry.read_status(args.run_id)
     if status and status.get('status') in ('starting', 'running', 'waiting_approval'):
         registry.set_status(args.run_id, 'failed', error='评审进程已退出但没有最终结果（详见 runner.log）')
+    # Overflow (temp) pool slots do not keep their worktree: drop it
+    # while the lease is still held so no new review can start inside
+    # a half-removed tree. Resident slots keep node_modules for reuse.
+    parent = os.environ.get('REVIEW4_AUTOMATION_WORKTREE_PARENT')
+    repo = os.environ.get('REVIEW4_AUTOMATION_REPO')
+    if parent and repo and os.environ.get('REVIEW4_SLOT_KIND') == 'temp':
+        try:
+            from . import pool
+            pool.cleanup_temp_slot(repo, parent)
+        except Exception:
+            pass
     if lease:
         lease.close()
     return returncode or 0

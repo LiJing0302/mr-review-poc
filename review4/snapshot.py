@@ -163,7 +163,11 @@ def create_snapshot(repo_path: str, head_sha: str | None = None,
             raise SnapshotError('自动评审 worktree 不属于当前仓库')
         registered = os.path.realpath(worktree) in {os.path.realpath(x) for x in entries}
         if registered:
-            for args in (('reset', '--hard', 'HEAD'), ('clean', '-ffdx'),
+            # -x wipes ignored junk (.codegraph included, rebuilt per
+            # head) but node_modules is kept: a resident pool slot
+            # reuses it when the lockfile hash is unchanged.
+            for args in (('reset', '--hard', 'HEAD'),
+                         ('clean', '-ffdx', '-e', 'node_modules'),
                          ('-c', 'core.hooksPath=/dev/null', 'checkout', '--detach', '--force', head_sha)):
                 r = _git(worktree, *args, timeout=timeout)
                 if r.returncode:
@@ -235,35 +239,92 @@ def _preflight(snap: Snapshot) -> None:
 
 
 
+def _write_install_log(log_path, text: str) -> None:
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as log:
+        log.write(text)
+
+
+def _validate_after_install(snap: Snapshot) -> None:
+    head = _git(snap.worktree_path, 'rev-parse', 'HEAD')
+    if head.returncode or head.stdout.strip() != snap.head_sha:
+        raise SnapshotError('npm ci 后 worktree HEAD 已变化，停止评审')
+    for args in (('diff', '--quiet', '--'), ('diff', '--cached', '--quiet', '--')):
+        if _git(snap.worktree_path, *args).returncode:
+            raise SnapshotError('npm ci 修改了受 Git 跟踪的文件，停止评审；详见 npm-ci.log')
+
+
 def install_npm_dependencies(snap: Snapshot, output_dir, timeout: int = 1200) -> dict:
     """Install a locked npm project in its fixed worktree and revalidate it.
 
     Project lifecycle scripts execute as part of npm ci. Failure stops the
     review; the output is retained in a private per-run log for diagnosis.
+
+    Resident pool slots keep node_modules between reviews: when the
+    lockfile hash (lockfile + package.json + node version) matches the
+    slot marker, installation is skipped (status=cached). When another
+    slot in the pool already built the same hash, node_modules is
+    cloned copy-on-write instead (status=cloned). Otherwise npm ci
+    runs, at most REVIEW4_INSTALL_SLOTS at a time across the pool.
     """
+    from . import pool
+
     wt = Path(snap.worktree_path)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     log_path = output_dir / 'npm-ci.log'
     if not (wt / 'package-lock.json').is_file() and not (wt / 'npm-shrinkwrap.json').is_file():
-        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, 'w', encoding='utf-8') as log:
-            log.write('未发现 npm 锁文件，已跳过 npm ci。\n')
+        _write_install_log(log_path, '未发现 npm 锁文件，已跳过 npm ci。\n')
         result = {'status': 'skipped', 'reason': '未发现 npm 锁文件', 'log': 'npm-ci.log'}
         snap.preflight['npm_install'] = result
         return result
     if not (wt / 'package.json').is_file():
         raise SnapshotError('存在 npm 锁文件但缺少 package.json，无法安装依赖')
+    slot_parent = wt.parent
+    digest = pool.deps_hash(wt)
+    if (digest and (wt / 'node_modules').is_dir()
+            and pool.read_deps_marker(slot_parent) == digest):
+        _write_install_log(log_path, '依赖未变化，复用已有 node_modules，已跳过 npm ci。\n')
+        _validate_after_install(snap)
+        _preflight(snap)
+        result = {'status': 'cached', 'log': 'npm-ci.log'}
+        snap.preflight['npm_install'] = result
+        return result
     npm = shutil.which('npm')
     if not npm:
         raise SnapshotError('找不到 npm，无法安装依赖')
+    pool_root = os.environ.get('REVIEW4_POOL_ROOT')
+    with pool.deps_lock(slot_parent):
+        if digest and pool_root:
+            source = pool.find_clone_source(pool_root, slot_parent, digest)
+            if source is not None and pool.clone_node_modules(source, wt):
+                _write_install_log(log_path, '已从同池槽位克隆相同依赖的 node_modules，已跳过 npm ci。\n')
+                _validate_after_install(snap)
+                pool.write_deps_marker(slot_parent, digest)
+                _preflight(snap)
+                result = {'status': 'cloned', 'log': 'npm-ci.log'}
+                snap.preflight['npm_install'] = result
+                return result
+        install_lease = pool.acquire_install_slot(pool_root) if pool_root else None
+        try:
+            return _run_npm_ci(snap, wt, log_path, npm, timeout,
+                               pool, slot_parent, digest)
+        finally:
+            if install_lease is not None:
+                install_lease.close()
+
+
+def _run_npm_ci(snap: Snapshot, wt: Path, log_path, npm: str, timeout: int,
+                pool, slot_parent, digest) -> dict:
     fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, 'wb') as log:
             isolated_review = bool(os.environ.get('REVIEW4_AUTOMATION_WORKTREE_PARENT'))
-            proc = subprocess.Popen([npm, 'ci'], cwd=wt, stdin=subprocess.DEVNULL,
-                                    stdout=log, stderr=subprocess.STDOUT,
-                                    start_new_session=not isolated_review)
+            proc = subprocess.Popen(
+                [npm, 'ci', '--prefer-offline', '--no-audit', '--no-fund'],
+                cwd=wt, stdin=subprocess.DEVNULL,
+                stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=not isolated_review)
             try:
                 code = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -289,12 +350,9 @@ def install_npm_dependencies(snap: Snapshot, output_dir, timeout: int = 1200) ->
         raise SnapshotError('无法启动 npm ci，详见 npm-ci.log') from exc
     if code:
         raise SnapshotError(f'npm ci 失败（退出码 {code}），详见 npm-ci.log')
-    head = _git(snap.worktree_path, 'rev-parse', 'HEAD')
-    if head.returncode or head.stdout.strip() != snap.head_sha:
-        raise SnapshotError('npm ci 后 worktree HEAD 已变化，停止评审')
-    for args in (('diff', '--quiet', '--'), ('diff', '--cached', '--quiet', '--')):
-        if _git(snap.worktree_path, *args).returncode:
-            raise SnapshotError('npm ci 修改了受 Git 跟踪的文件，停止评审；详见 npm-ci.log')
+    _validate_after_install(snap)
+    if digest:
+        pool.write_deps_marker(slot_parent, digest)
     _preflight(snap)
     result = {'status': 'completed', 'log': 'npm-ci.log'}
     snap.preflight['npm_install'] = result

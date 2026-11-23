@@ -10,7 +10,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def launch_review(server, *, repo_raw, base, head, provider, model, require_approval=False,
                   mr_info=None, merge_sha=None, body=None, created_via="dashboard",
-                  worktree_parent=None):
+                  worktree_parent=None, pool_root=None, slot_kind=None):
     body = body or {}
     # Model key check + merged config. This happens before the run
     # is registered, so a key error fails fast with 400 and leaves
@@ -32,6 +32,11 @@ def launch_review(server, *, repo_raw, base, head, provider, model, require_appr
     if worktree_parent is not None:
         models_env_extra = dict(models_env_extra or {})
         models_env_extra['REVIEW4_AUTOMATION_WORKTREE_PARENT'] = str(worktree_parent)
+        models_env_extra['REVIEW4_AUTOMATION_REPO'] = str(Path(str(repo_raw)).expanduser())
+        if pool_root is not None:
+            models_env_extra['REVIEW4_POOL_ROOT'] = str(pool_root)
+        if slot_kind is not None:
+            models_env_extra['REVIEW4_SLOT_KIND'] = str(slot_kind)
 
     repo = Path(str(repo_raw)).expanduser()
     run_id = secrets.token_hex(8)

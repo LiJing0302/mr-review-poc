@@ -751,6 +751,30 @@ class Runner:
                 # wrapping the reviewer's adapter (each call() is one
                 # real request, retries included); restored afterwards
                 # so the reviewer object is left as it was.
+                # Model-stage semaphore (pool runs only): at most
+                # REVIEW4_MODEL_SLOTS reviewers call the model at once;
+                # evidence collection above is bounded by the worktree
+                # slot count instead. Queue wait does not count against
+                # the run's duration budget.
+                model_lease = None
+                pool_root = os.environ.get('REVIEW4_POOL_ROOT')
+                if pool_root:
+                    from . import pool as pool_mod
+                    wait_started = time.monotonic()
+
+                    def _waiting_for_model_slot():
+                        try:
+                            progress.record_stage("reviewer",
+                                                  "waiting_model_slot")
+                        except Exception:
+                            pass
+                        self._registry_call(
+                            lambda r, rid: r.set_stage(
+                                rid, "reviewer", "waiting_model_slot"))
+
+                    model_lease = pool_mod.acquire_model_slot(
+                        pool_root, on_wait=_waiting_for_model_slot)
+                    started += time.monotonic() - wait_started
                 progress.record_stage("reviewer", "started")
                 orig_adapter = None
                 try:
@@ -772,6 +796,8 @@ class Runner:
                             self.reviewer.model_adapter = orig_adapter
                         except (AttributeError, TypeError):
                             pass
+                    if model_lease is not None:
+                        model_lease.close()
                 progress.record_stage("reviewer", "finished")
                 record.batches = list(getattr(self, "_last_batches", []) or [])
                 record.model_requests = self._reviewer_model_requests(review_dict)

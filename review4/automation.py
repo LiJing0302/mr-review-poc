@@ -23,10 +23,14 @@ from pathlib import Path
 
 from . import mrcreate
 from .registry import default_runs_root
-from . import process_group
+from . import pool, process_group
 
 ACTIVE = ('debouncing', 'waiting_snapshot', 'queued', 'preparing', 'running')
-MAX_CONCURRENT_REVIEWS = 2
+# Workers launched at once = worktree pool size (evidence stage cap).
+# The model stage has its own, smaller semaphore inside the runner
+# (review4.pool.acquire_model_slot), so this is no longer a whole-job
+# concurrency limit.
+MAX_CONCURRENT_WORKERS = pool.total_slots()
 
 
 def now():
@@ -82,6 +86,8 @@ class Store:
                 db.execute('ALTER TABLE projects ADD COLUMN managed INTEGER NOT NULL DEFAULT 0')
             if 'process_group' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
                 db.execute('ALTER TABLE jobs ADD COLUMN process_group INTEGER')
+            if 'slot' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
+                db.execute('ALTER TABLE jobs ADD COLUMN slot TEXT')
         try: os.chmod(self.path, 0o600)
         except OSError: pass
 
@@ -383,6 +389,7 @@ def reconcile(store, registry):
                 db.execute('UPDATE attempts SET status=?,ended_at=?,error=? WHERE job_id=? AND ended_at IS NULL',(result,now(),status.get('error'),job['id']))
             # Running children may outlive the orchestrator. Unknown is deliberate:
             # never automatically start a second model call after a crash.
+    cleanup_finished_temp_slots(store)
 
 
 def recover(store, registry):
@@ -402,17 +409,51 @@ def recover(store, registry):
             db.execute("UPDATE jobs SET status='unknown',error='编排器中断，无法确认运行状态；请检查运行记录后手动重试',updated_at=? WHERE id=?", (now(), job['id']))
 
 
-def worktree_parent(store, project_id, iid):
-    """Private, stable workspace per configured project and MR."""
-    path = store.path.parent
-    for part in ('automation-worktrees', str(int(project_id)), str(int(iid))):
-        path = path / part
-        if path.is_symlink():
+def pick_slot(db, store, project_id):
+    """First free pool slot for a project: residents before temps.
+
+    A slot is busy when an active job records it or a worker still
+    holds its lease flock (orphan from a previous orchestrator).
+    Returns (kind, slot_path, pool_root) or None when the pool is full.
+    """
+    root = pool.pool_root(store.path.parent, project_id)
+    busy = {r[0] for r in db.execute(
+        "SELECT slot FROM jobs WHERE slot IS NOT NULL AND status IN "
+        "('preparing','running','cancelling','unknown')")}
+    for kind, slot in pool.slot_dirs(root):
+        if str(slot) in busy:
+            continue
+        if slot.is_symlink():
             raise ValueError('自动评审 worktree 目录不能是符号链接')
-        path.mkdir(mode=0o700, exist_ok=True)
-        if not path.is_dir():
+        slot.mkdir(mode=0o700, exist_ok=True)
+        if not slot.is_dir():
             raise ValueError('自动评审 worktree 目录无效')
-    return path
+        if pool.slot_is_free(slot):
+            return kind, slot, root
+    return None
+
+
+def cleanup_finished_temp_slots(store):
+    """Drop temp-slot worktrees whose jobs ended without worker cleanup.
+
+    The worker cleans its own temp slot on exit; this covers workers
+    killed outright (supersede SIGKILL) whose slot would otherwise
+    keep a full node_modules until reuse.
+    """
+    with store.connect() as db:
+        rows = db.execute(
+            "SELECT j.slot, p.repo FROM jobs j JOIN projects p "
+            "ON p.id=j.project_id WHERE j.slot IS NOT NULL AND "
+            "j.status IN ('completed','failed','superseded','cancelled')"
+        ).fetchall()
+    for slot, repo in rows:
+        slot = Path(slot)
+        if not slot.name.startswith('temp-'):
+            continue
+        if not (slot / 'worktree').exists():
+            continue
+        if pool.slot_is_free(slot):
+            pool.cleanup_temp_slot(repo, slot)
 
 
 def cancel_superseded(store, server):
@@ -462,11 +503,12 @@ def cancel_superseded(store, server):
 
 
 def dispatch(store, server, launcher, client_factory=GitLab):
+    """Launch at most one queued job; True when a worker was started."""
     ts = now()
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         occupied = db.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('preparing','running','cancelling','unknown')").fetchone()[0]
-        if occupied >= MAX_CONCURRENT_REVIEWS: return
+        if occupied >= pool.total_slots(): return False
         job = db.execute('''SELECT j.*,p.url AS project_url,p.repo,p.token_env,p.provider,p.model,p.interval_sec,p.debounce_sec,p.enabled,
           p.target_branch,p.include_draft,o.url AS mr_url FROM jobs j JOIN projects p ON p.id=j.project_id
           JOIN observations o ON o.project_id=j.project_id AND o.iid=j.iid
@@ -474,9 +516,12 @@ def dispatch(store, server, launcher, client_factory=GitLab):
           AND NOT EXISTS (SELECT 1 FROM jobs active WHERE active.project_id=j.project_id AND active.iid=j.iid
                           AND active.status IN ('preparing','running','cancelling','unknown'))
           ORDER BY j.created_at,j.id LIMIT 1''',(ts,)).fetchone()
-        if not job: return
+        if not job: return False
         job = dict(job)
-        db.execute("UPDATE jobs SET status='preparing',attempts=attempts+1,updated_at=? WHERE id=?",(ts,job['id']))
+        picked = pick_slot(db, store, job['project_id'])
+        if picked is None: return False
+        slot_kind, slot_path, slot_root = picked
+        db.execute("UPDATE jobs SET status='preparing',attempts=attempts+1,slot=?,updated_at=? WHERE id=?",(str(slot_path),ts,job['id']))
         db.execute("INSERT INTO attempts(job_id,started_at,status) VALUES (?,?,'preparing')",(job['id'],ts))
     try:
         project = dict(job, url=job['project_url'])
@@ -493,7 +538,7 @@ def dispatch(store, server, launcher, client_factory=GitLab):
                 observe(db, dict(project, id=job['project_id']), latest, now())
                 db.execute("UPDATE jobs SET status='superseded',updated_at=? WHERE id=?",(now(),job['id']))
                 db.execute("UPDATE attempts SET status='superseded',ended_at=? WHERE job_id=? AND ended_at IS NULL",(now(),job['id']))
-            return
+            return False
         info = mrcreate.load_gitlab_mr(job['repo'], job['mr_url'], client.token)
         # Fetching objects can take minutes; recheck the MR before model launch.
         current = client.detail(job['iid'])
@@ -512,7 +557,7 @@ def dispatch(store, server, launcher, client_factory=GitLab):
                 observe(db, dict(project, id=job['project_id']), current, now())
                 db.execute("UPDATE jobs SET status='superseded',updated_at=? WHERE id=?", (now(),job['id']))
                 db.execute("UPDATE attempts SET status='superseded',ended_at=? WHERE job_id=? AND ended_at IS NULL", (now(),job['id']))
-            return
+            return False
         # The dashboard can update model configuration while this process runs.
         from .custom_models import CustomModelStore
         server.custom_models = CustomModelStore(server.runs_root) if hasattr(server, 'runs_root') else getattr(server, 'custom_models', None)
@@ -520,12 +565,14 @@ def dispatch(store, server, launcher, client_factory=GitLab):
             result = launcher(server, repo_raw=job['repo'], base=job['base_sha'], head=job['head_sha'],
                               provider=job['provider'], model=job['model'], mr_info=info,
                               require_approval=False, created_via='automation',
-                              worktree_parent=worktree_parent(store, job['project_id'], job['iid']))
+                              worktree_parent=slot_path, pool_root=slot_root,
+                              slot_kind=slot_kind)
         except ValueError as exc:
             raise GitLabError('模型配置不可用：' + str(exc), permanent=True) from exc
         with store.connect() as db:
             db.execute("UPDATE jobs SET status='running',run_id=?,process_group=?,updated_at=? WHERE id=?",(result['run_id'],result.get('process_group'),now(),job['id']))
             db.execute("UPDATE attempts SET status='running',run_id=? WHERE job_id=? AND ended_at IS NULL",(result['run_id'],job['id']))
+        return True
     except Exception as exc:
         # load_gitlab_mr and launcher deliberately suppress credential-bearing details.
         message = str(exc)[:300]
@@ -610,7 +657,11 @@ def main(argv=None):
                         except Exception as exc: record_scan_error(store, project, exc, ts)
                 reconcile(store, server.registry)
                 cancel_superseded(store, server)
-                dispatch(store, server, launch_review)
+                # Fill every free pool slot; each dispatch launches at
+                # most one worker and reports whether it did.
+                for _ in range(pool.total_slots()):
+                    if not dispatch(store, server, launch_review):
+                        break
                 time.sleep(2)
         except KeyboardInterrupt: pass
         finally:

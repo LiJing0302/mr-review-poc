@@ -140,7 +140,7 @@ class AutomationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'MR 未打开、未合并或快照未就绪'):
             self.store.action('jobs', self.store.jobs()[0]['id'], 'rerun')
 
-    def test_two_parallel_reviews_and_same_mr_exclusion(self):
+    def test_pool_slots_parallel_reviews_and_same_mr_exclusion(self):
         for iid in (1, 2, 3):
             self.client.data[iid] = {**self.mr, 'iid': iid}
         self.scan()
@@ -149,20 +149,55 @@ class AutomationTests(unittest.TestCase):
         launched = []
         def launch(server, **kw):
             run_id = 'parallel' + str(len(launched) + 1)
-            launched.append((run_id, kw['worktree_parent']))
+            launched.append((run_id, kw['worktree_parent'], kw['slot_kind']))
             reg.create_run(run_id, status='running')
             return {'run_id': run_id}
         info = {'base_sha': BASE, 'head_sha': HEAD}
         with mock.patch.object(a.mrcreate, 'load_gitlab_mr', return_value=info):
-            a.dispatch(self.store, Server(), launch, lambda _: self.client)
-            a.dispatch(self.store, Server(), launch, lambda _: self.client)
-            a.dispatch(self.store, Server(), launch, lambda _: self.client)
-            self.assertEqual(len(launched), 2)
-            self.assertNotEqual(launched[0][1], launched[1][1])
+            # Evidence stage cap is the pool size (10), so all three
+            # launch at once, each in its own resident slot.
+            for _ in range(4):
+                a.dispatch(self.store, Server(), launch, lambda _: self.client)
+            self.assertEqual(len(launched), 3)
+            parents = [x[1] for x in launched]
+            self.assertEqual(len(set(parents)), 3)
+            self.assertEqual([x[2] for x in launched], ['resident'] * 3)
+            self.assertEqual([p.name for p in parents],
+                             ['resident-0', 'resident-1', 'resident-2'])
+            # Slots are recorded on the job rows.
+            slots = {j['slot'] for j in self.store.jobs() if j['slot']}
+            self.assertEqual(slots, {str(p) for p in parents})
             reg.set_status(launched[0][0], 'completed')
             a.reconcile(self.store, reg)
             a.dispatch(self.store, Server(), launch, lambda _: self.client)
             self.assertEqual(len(launched), 3)
+
+    def test_pool_exhaustion_queues_until_slot_frees(self):
+        for iid in (1, 2, 3):
+            self.client.data[iid] = {**self.mr, 'iid': iid}
+        self.scan()
+        reg = RunRegistry(Path(self.tmp.name) / 'runs')
+        class Server: registry = reg
+        launched = []
+        def launch(server, **kw):
+            run_id = 'pool' + str(len(launched) + 1)
+            launched.append((run_id, kw['worktree_parent'].name, kw['slot_kind']))
+            reg.create_run(run_id, status='running')
+            return {'run_id': run_id}
+        info = {'base_sha': BASE, 'head_sha': HEAD}
+        env = {'REVIEW4_POOL_RESIDENT': '1', 'REVIEW4_POOL_TEMP': '1'}
+        with mock.patch.dict(os.environ, env), \
+             mock.patch.object(a.mrcreate, 'load_gitlab_mr', return_value=info):
+            for _ in range(3):
+                a.dispatch(self.store, Server(), launch, lambda _: self.client)
+            # One resident + one temp slot: the third MR waits.
+            self.assertEqual([(x[1], x[2]) for x in launched],
+                             [('resident-0', 'resident'), ('temp-0', 'temp')])
+            reg.set_status(launched[0][0], 'completed')
+            a.reconcile(self.store, reg)
+            a.dispatch(self.store, Server(), launch, lambda _: self.client)
+            self.assertEqual(len(launched), 3)
+            self.assertEqual(launched[2][1], 'resident-0')
 
     def test_same_mr_and_unknown_occupy_slots_without_blocking_other_mrs(self):
         self.client.data[2] = {**self.mr, 'iid': 2}
@@ -180,7 +215,7 @@ class AutomationTests(unittest.TestCase):
             a.dispatch(self.store, Server(), launch, lambda _: self.client)
             a.dispatch(self.store, Server(), launch, lambda _: self.client)
         self.assertEqual(len(launches), 1)
-        self.assertEqual(launches[0].name, '2')
+        self.assertEqual(launches[0].name, 'resident-0')
         with self.store.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE iid=1 AND status='queued'").fetchone()[0], 1)
 
