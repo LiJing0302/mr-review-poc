@@ -1107,10 +1107,11 @@ class TestReviewer(unittest.TestCase):
                             for lim in out["limitations"]))
         self.assertEqual(schemas.validate_review(out, _report_dict()), [])
 
-    def test_bad_citation_dropped_and_hunk_filled(self):
-        # Hunk 1's verdict cites only an unknown item -> dropped by
-        # validation -> hunk 1 counts as missing and is re-asked; the
-        # completion call yields nothing, so it is filled.
+    def test_bad_citation_refs_stripped_verdict_kept(self):
+        # 2026-11-23: hunk 1's verdict cites only an unknown item.
+        # The bogus ref is stripped but the verdict is kept (dropping
+        # the whole verdict for one mistyped id loses real findings);
+        # a risk left without surviving refs is noted in limitations.
         data = json.loads(_verdicts_json())
         data["verdicts"][0]["report_item_refs"] = ["R-999"]
         mock = model_adapter.MockAdapter(
@@ -1118,8 +1119,11 @@ class TestReviewer(unittest.TestCase):
         rev = reviewer.Reviewer(mock)
         out = rev.review(DIFF, _report_dict())
         h1 = [v for v in out["verdicts"] if v["hunk_ref"]["hunk"] == 1][0]
-        self.assertEqual(h1["verdict"], "undetermined")
+        self.assertEqual(h1["verdict"], "risk")
+        self.assertEqual(h1["report_item_refs"], [])
         self.assertTrue(any("R-999" in lim for lim in out["limitations"]))
+        self.assertTrue(any("without surviving evidence refs" in lim
+                            for lim in out["limitations"]))
         self.assertEqual(schemas.validate_review(out, _report_dict()), [])
 
     def test_try_parse_verdicts_variants(self):

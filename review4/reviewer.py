@@ -153,7 +153,7 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 规则：verdict=risk 时 scope 只能是 introduced/triggered/expanded；out_of_scope 或 preexisting_unaffected 不能是 risk。
 
 # 证据规则（硬性）
-- 每条判断必须引用报告条目编号（R-xxx）和 diff hunk（文件 + hunk 编号）。证据已按 hunk 附在 # 证据（按 hunk）里，直接引用。没有证据条目的 hunk 也要判：直接凭 diff 本身判，没有可引用的条目时 report_item_refs 写空数组，不要因此漏判。
+- 每条判断必须引用报告条目编号（R-xxx）和 diff hunk（文件 + hunk 编号）。证据已按 hunk 附在 # 证据（按 hunk）里，直接引用。没有证据条目的 hunk 也要判：直接凭 diff 本身判，没有可引用的条目时 report_item_refs 写空数组，不要因此漏判。判 risk 时要么引用证据条目，要么在 reason 里明说凭 diff 本身判断；不要为了凑引用随便填无关条目。
 - 只引用报告里有的条目编号；不许引用报告里没有的东西；不许凭空编造文件、行号、调用关系。
 - 报告条目 confidence=heuristic 的是启发式事实，引用它判 risk 要谨慎；判不了就写 undetermined + missing。
 - 未知清单（U-xxx）里的是程序算不出来的东西：不要假装它不存在；判断每个未知重不重要，重要的写进 verdict 的 reason 或 missing。
@@ -1198,19 +1198,27 @@ class Reviewer:
             else:
                 issue = issue.strip()[:80]
             refs = item.get("report_item_refs") or []
-            if not isinstance(refs, list) or not all(isinstance(r, str) for r in refs):
-                dropped.append(f"verdicts[{i}] has bad report_item_refs, dropped")
-                continue
+            if not isinstance(refs, list):
+                dropped.append(
+                    f"verdicts[{i}] report_item_refs is not a list, "
+                    "treated as empty")
+                refs = []
+            refs = [r for r in refs if isinstance(r, str)]
             kept_refs = [r for r in refs if r in report_ids]
             dropped_refs = [r for r in refs if r not in report_ids]
             if dropped_refs:
                 dropped.append(
                     f"verdicts[{i}] cites unknown report items {dropped_refs}, refs removed")
-            if refs and not kept_refs:
-                # Every citation was bogus: the verdict is ungrounded.
+            # A verdict whose citations are all bogus is kept with the
+            # refs stripped (2026-11-23: dropping the whole verdict
+            # for one mistyped id loses real findings, same failure
+            # class as !5391's scope=None wipeout). Risk verdicts
+            # left without any surviving ref are noted so a human
+            # can see they rest on the diff alone.
+            if verdict == "risk" and not kept_refs:
                 dropped.append(
-                    f"verdicts[{i}] cites only unknown report items, dropped")
-                continue
+                    f"verdicts[{i}] risk without surviving evidence "
+                    "refs, kept")
             missing = item.get("missing")
             if verdict == "undetermined":
                 if not isinstance(missing, str) or not missing:
