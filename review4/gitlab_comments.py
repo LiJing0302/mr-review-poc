@@ -160,6 +160,29 @@ def _fence(text):
     return '`' * max(3, longest + 1)
 
 
+def _summary_verdicts(review, items):
+    """Return risks that need a top-level MR note.
+
+    When a risk can be anchored to a changed line, its inline discussion is
+    the complete comment for that risk. Risks without a valid anchor stay in
+    the summary note so they are still visible to the reviewer. A review with
+    no risks keeps the normal empty-result note.
+    """
+    risks = [v for v in review.get('verdicts', []) if v.get('verdict') == 'risk']
+    if not risks:
+        return []
+    if not any(item.get('anchorable') for item in items):
+        return risks
+    inline_keys = {item.get('verdict_key') for item in items if item.get('anchorable')}
+    return [v for v in risks if _verdict_key(v) not in inline_keys]
+
+
+def _review_with_verdicts(review, verdicts):
+    copy = dict(review)
+    copy['verdicts'] = list(verdicts)
+    return copy
+
+
 def render_comment(run_id, head_sha, review, diff=None):
     risks = [v for v in review.get('verdicts', []) if v.get('verdict') == 'risk']
     hunks = _hunk_index(diff)
@@ -207,6 +230,7 @@ def preview(store, registry, run_id):
             WHERE j.run_id=? OR EXISTS (SELECT 1 FROM attempts a WHERE a.job_id=j.id AND a.run_id=?)
             ORDER BY j.id DESC LIMIT 1''', (run_id, run_id)).fetchone()
         record = db.execute('SELECT state,note_id,url,updated_at FROM gitlab_comments WHERE run_id=?', (run_id,)).fetchone()
+        auto_record = db.execute('SELECT state,error,updated_at FROM gitlab_comment_attempts WHERE run_id=?', (run_id,)).fetchone()
         inline_records = {r['verdict_key']: dict(r) for r in db.execute(
             'SELECT verdict_key,state,discussion_id,updated_at FROM gitlab_inline_comments WHERE run_id=?', (run_id,))}
     if not row or row['head_sha'] != status.get('head_sha') or row['base_sha'] != status.get('base_sha'):
@@ -224,8 +248,13 @@ def preview(store, registry, run_id):
                 diff = loaded
         except (OSError, ValueError):
             diff = None
-        body = render_comment(run_id, row['head_sha'], review, diff)
         items = inline_items(review, diff)
+        summary_verdicts = _summary_verdicts(review, items)
+        risk_count = sum(1 for v in review.get('verdicts', []) if v.get('verdict') == 'risk')
+        summary_required = risk_count == 0 or bool(summary_verdicts)
+        body = render_comment(run_id, row['head_sha'],
+                              _review_with_verdicts(review, summary_verdicts), diff) \
+            if summary_required else ''
     except (OSError, ValueError, TypeError, KeyError):
         return {'available': False}
     for item in items:
@@ -235,8 +264,10 @@ def preview(store, registry, run_id):
     url = row['project_url'].rstrip('/') + '/-/merge_requests/' + str(row['iid'])
     return {'available': True, 'mr_url': url, 'head_sha': row['head_sha'],
             'stale': bool(row['latest_head'] != row['head_sha'] or row['latest_base'] != row['base_sha']),
-            'body': body, 'digest': _comment_digest(body, items), 'inline': items,
-            'publication': dict(record) if record else None}
+            'summary_required': summary_required, 'body': body,
+            'digest': _comment_digest(body, items), 'inline': items,
+            'publication': dict(record) if record else None,
+            'auto_publication': dict(auto_record) if auto_record else None}
 
 
 class PublishError(Exception):
@@ -306,6 +337,7 @@ def publish(store, registry, run_id, digest):
     except automation.GitLabError as exc:
         raise PublishError(str(exc)) from None
     items = result.get('inline') or []
+    summary_required = bool(result.get('summary_required', True))
     pending = [i for i in items if i['anchorable']
                and (i.get('publication') or {}).get('state') not in ('sent', 'sending', 'unknown')]
     refs = None
@@ -324,13 +356,17 @@ def publish(store, registry, run_id, digest):
         if old and old['state'] in ('sending', 'unknown'):
             raise PublishError('该运行已发送或发送状态未确认，请先检查 GitLab 评论')
         summary_sent = bool(old and old['state'] == 'sent')
-        if summary_sent and not pending:
+        if summary_required and summary_sent and not pending:
             raise PublishError('该运行已发送或发送状态未确认，请先检查 GitLab 评论')
-        if not summary_sent:
+        if not summary_required and not pending and not summary_sent:
+            raise PublishError('该运行已发送或发送状态未确认，请先检查 GitLab 评论')
+        if summary_required and not summary_sent:
             db.execute('''INSERT INTO gitlab_comments(run_id,state,updated_at) VALUES(?, 'sending', ?)
                           ON CONFLICT(run_id) DO UPDATE SET state='sending',updated_at=excluded.updated_at''', (run_id, time.time()))
     if summary_sent:
         note_id, comment_url = old['note_id'], old['url']
+    elif not summary_required:
+        note_id, comment_url = None, result['mr_url']
     else:
         url = client.origin + '/api/v4/projects/' + client.path + '/merge_requests/' + str(int(row['iid'])) + '/notes'
         req = urllib.request.Request(url, data=json.dumps({'body': result['body']}).encode(),

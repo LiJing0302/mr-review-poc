@@ -31,6 +31,7 @@ ACTIVE = ('debouncing', 'waiting_snapshot', 'queued', 'preparing', 'running')
 # (review4.pool.acquire_model_slot), so this is no longer a whole-job
 # concurrency limit.
 MAX_CONCURRENT_WORKERS = pool.total_slots()
+USER_CANCEL_REQUEST = '用户请求中断评审'
 
 
 def now():
@@ -50,6 +51,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS gitlab_comments (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, note_id INTEGER, url TEXT, updated_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS gitlab_inline_comments (run_id TEXT NOT NULL, verdict_key TEXT NOT NULL, file TEXT, line INTEGER, line_kind TEXT, state TEXT NOT NULL, discussion_id TEXT, updated_at REAL NOT NULL, PRIMARY KEY(run_id, verdict_key));
+            CREATE TABLE IF NOT EXISTS gitlab_comment_attempts (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, error TEXT, updated_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS projects (
               id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, repo TEXT NOT NULL,
               token_env TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
@@ -116,7 +118,7 @@ class Store:
                 project['repo_ready'] = Path(project['repo']).is_dir()
             return projects
 
-    def save_project(self, data, project_id=None):
+    def save_project(self, data, project_id=None, *, single_project=False):
         fields = ('url', 'repo', 'token_env', 'provider', 'model', 'interval_sec',
                   'debounce_sec', 'target_branch', 'include_draft', 'enabled')
         defaults = dict(interval_sec=60, debounce_sec=0, target_branch='', include_draft=False, enabled=True)
@@ -145,7 +147,10 @@ class Store:
             if not isinstance(values[k], (bool, int)) or values[k] not in (0, 1): raise ValueError(f'{k} 必须是布尔值')
             values[k] = int(values[k])
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             try:
+                if single_project and not project_id and db.execute('SELECT 1 FROM projects LIMIT 1').fetchone():
+                    raise ValueError('已配置项目，此工作台仅支持一个项目')
                 if project_id:
                     old = db.execute('SELECT url,repo,managed FROM projects WHERE id=?', (project_id,)).fetchone()
                     if not old: raise ValueError('项目不存在')
@@ -163,21 +168,82 @@ class Store:
             rows = db.execute('''SELECT j.*, o.title,o.url,o.state AS mr_state,o.head_sha AS latest_head,
                     o.base_sha AS latest_base,p.url AS project_url FROM jobs j
                     JOIN observations o ON o.project_id=j.project_id AND o.iid=j.iid
-                    JOIN projects p ON p.id=j.project_id ORDER BY j.id DESC LIMIT 200''')
+                    JOIN projects p ON p.id=j.project_id WHERE j.id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY id DESC) AS n FROM jobs) WHERE n<=200) OR j.status IN ('preparing','running','cancelling') ORDER BY j.id DESC''')
             return [dict(x) for x in rows]
+
+    def jobs_page(self, page, page_size=10):
+        with self.connect() as db:
+            project = db.execute('SELECT id FROM projects ORDER BY id LIMIT 1').fetchone()
+            if project is None:
+                return {'groups': [], 'total': 0, 'page': 1, 'page_size': page_size}
+            project_id = project['id']
+            total = db.execute('''SELECT COUNT(DISTINCT j.iid) FROM jobs j JOIN observations o
+                                  ON o.project_id=j.project_id AND o.iid=j.iid
+                                  WHERE j.project_id=?''', (project_id,)).fetchone()[0]
+            page = min(page, max(1, (total + page_size - 1) // page_size))
+            selected = db.execute('''SELECT j.iid, MAX(j.created_at) AS latest_time, MAX(j.id) AS latest_id FROM jobs j
+                JOIN observations o ON o.project_id=j.project_id AND o.iid=j.iid
+                WHERE j.project_id=? GROUP BY j.iid ORDER BY latest_time DESC, latest_id DESC LIMIT ? OFFSET ?''',
+                (project_id, page_size, (page-1)*page_size)).fetchall()
+            groups = []
+            for item in selected:
+                rows = db.execute('''SELECT j.*, o.title,o.url,o.state AS mr_state,o.head_sha AS latest_head,
+                    o.base_sha AS latest_base,p.url AS project_url FROM jobs j
+                    JOIN observations o ON o.project_id=j.project_id AND o.iid=j.iid
+                    JOIN projects p ON p.id=j.project_id WHERE j.project_id=? AND j.iid=?
+                    ORDER BY j.created_at DESC, j.id DESC''', (project_id, item['iid']))
+                groups.append({'iid': item['iid'], 'jobs': [dict(row) for row in rows]})
+            return {'groups': groups, 'total': total, 'page': page, 'page_size': page_size}
+
+    def mr_jobs(self, iid):
+        with self.connect() as db:
+            rows = db.execute('''SELECT j.*, o.title,o.url,o.state AS mr_state,o.head_sha AS latest_head,
+                    o.base_sha AS latest_base,p.url AS project_url FROM jobs j
+                    JOIN observations o ON o.project_id=j.project_id AND o.iid=j.iid
+                    JOIN projects p ON p.id=j.project_id
+                    WHERE j.project_id=(SELECT MIN(id) FROM projects) AND j.iid=?
+                    ORDER BY j.created_at DESC,j.id DESC''', (iid,))
+            return [dict(row) for row in rows]
+
+    def project_run_ids(self):
+        with self.connect() as db:
+            rows = db.execute('SELECT project_id, run_id FROM jobs WHERE run_id IS NOT NULL')
+            result = {}
+            for row in rows:
+                result.setdefault(row['project_id'], []).append(row['run_id'])
+            return result
 
     def action(self, kind, ident, action):
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             if kind == 'projects':
                 if action not in ('pause', 'resume', 'scan'): raise ValueError('未知操作')
                 if action == 'scan': cur = db.execute('UPDATE projects SET next_poll=0 WHERE id=?', (ident,))
                 else: cur = db.execute('UPDATE projects SET enabled=?,next_poll=0,error=NULL,failures=0 WHERE id=?', (action == 'resume', ident))
+            elif kind == 'jobs' and action == 'cancel':
+                job = db.execute('SELECT project_id,iid FROM jobs WHERE id=?', (ident,)).fetchone()
+                if not job: raise ValueError('任务不存在')
+                active = db.execute("""SELECT status FROM jobs WHERE project_id=? AND iid=? AND status IN
+                    ('waiting_snapshot','debouncing','queued','preparing','running','cancelling','unknown')""", (job['project_id'],job['iid'])).fetchall()
+                if any(row['status'] == 'unknown' for row in active):
+                    raise ValueError('存在状态未知的评审，请先确认进程状态')
+                if not active: raise ValueError('当前没有进行中的评审')
+                ts = now()
+                db.execute("""UPDATE jobs SET status=CASE WHEN status IN ('waiting_snapshot','debouncing','queued')
+                    THEN 'cancelled' ELSE 'cancelling' END, error=?,updated_at=?
+                    WHERE project_id=? AND iid=? AND status IN
+                    ('waiting_snapshot','debouncing','queued','preparing','running','cancelling')""", (USER_CANCEL_REQUEST,ts,job['project_id'],job['iid']))
+                return
             elif kind == 'jobs' and action in ('retry', 'rerun'):
                 old = db.execute('SELECT * FROM jobs WHERE id=?', (ident,)).fetchone()
                 if not old: raise ValueError('任务不存在')
                 obs = db.execute('SELECT * FROM observations WHERE project_id=? AND iid=?', (old['project_id'], old['iid'])).fetchone()
                 if not obs or obs['state'] not in ('opened', 'merged') or not obs['base_sha'] or not obs['head_sha']: raise ValueError('MR 未打开、未合并或快照未就绪')
                 if action == 'retry' and old['status'] not in ('failed', 'unknown'): raise ValueError('只能重试失败或状态未知的任务')
+                other_active = db.execute("""SELECT 1 FROM jobs WHERE project_id=? AND iid=? AND id!=? AND status IN
+                    ('waiting_snapshot','debouncing','queued','preparing','running','cancelling','unknown') LIMIT 1""", (old['project_id'],old['iid'],ident)).fetchone()
+                if other_active or old['status'] in ('waiting_snapshot','debouncing','queued','preparing','running','cancelling'):
+                    raise ValueError('该 MR 已有进行中的评审')
                 if old['status'] == 'unknown':
                     if old['process_group'] and process_group.members(old['process_group']) != []:
                         raise ValueError('旧评审进程组仍在运行或无法确认，请先处理旧进程')
@@ -197,8 +263,8 @@ class GitLabError(Exception):
 class GitLab:
     def __init__(self, project):
         self.project = project
-        self.token = os.environ.get(project['token_env'], '')
-        if not self.token or '\n' in self.token or '\r' in self.token: raise GitLabError('GitLab Token 环境变量未设置', True)
+        self.token = gitlab_token()
+        if not self.token or '\n' in self.token or '\r' in self.token: raise GitLabError('请在 .env 中设置 GITLAB_TOKEN', True)
         parts = urllib.parse.urlsplit(project['url'])
         self.origin = urllib.parse.urlunsplit((parts.scheme, parts.netloc, '', '', ''))
         self.path = urllib.parse.quote(urllib.parse.unquote(parts.path.lstrip('/')), safe='')
@@ -267,7 +333,6 @@ def observe(db, project, mr, ts):
         # older worker now, but never launch a mismatched snapshot.
         base = head = start = None
     state = mr.get('state', 'closed')
-    if project['target_branch'] and mr.get('target_branch') != project['target_branch']: state = 'excluded'
     if not project['include_draft'] and (mr.get('draft') or mr.get('work_in_progress')): state = 'excluded'
     url = project['url'] + '/-/merge_requests/' + str(iid)
     old = db.execute('SELECT * FROM observations WHERE project_id=? AND iid=?', (project['id'],iid)).fetchone()
@@ -316,7 +381,7 @@ def ensure_managed_repository(project, token):
             raise GitLabError('无法检出托管仓库 master，请检查本地仓库和文件权限', True) from exc
         return
     if not token or any(c in token for c in '\r\n'):
-        raise GitLabError('GitLab Token 环境变量未设置', True)
+        raise GitLabError('请在 .env 中设置 GITLAB_TOKEN', True)
     repo.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Use a temporary sibling so interrupted clones are never considered ready.
     with tempfile.TemporaryDirectory(prefix='.clone-', dir=repo.parent) as temp:
@@ -379,13 +444,52 @@ def record_scan_error(store, project, exc, ts):
     delay = max(getattr(exc, 'retry_after', None) or 0, min(3600, 30 * 2 ** min(failures-1, 7)) * random.uniform(0.8, 1.2))
     permanent = permanent or failures >= 8
     message = str(exc)[:300]
-    token = os.environ.get(project['token_env'], '')
+    try: token = gitlab_token()
+    except GitLabError: token = ''
     if token: message = message.replace(token, '[REDACTED]')
     with store.connect() as db:
         db.execute('UPDATE projects SET error=?,failures=?,enabled=CASE WHEN ? THEN 0 ELSE enabled END,next_poll=? WHERE id=?', (message,failures,permanent,ts+delay,project['id']))
 
 
+def _claim_automatic_comment(store, run_id):
+    """Claim one automatic comment publication for a completed run."""
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT state FROM gitlab_comment_attempts WHERE run_id=?', (run_id,)).fetchone()
+        if row:
+            return False
+        db.execute("INSERT INTO gitlab_comment_attempts(run_id,state,updated_at) VALUES(?, 'sending', ?)",
+                   (run_id, now()))
+    return True
+
+
+def publish_automatic_comment(store, registry, run_id):
+    """Publish a completed automatic review without a dashboard confirmation.
+
+    The claim table makes the handoff at-most-once from the orchestrator's
+    perspective. GitLab publication itself remains idempotent and records
+    unknown outcomes so a restart never silently sends a duplicate comment.
+    """
+    if not _claim_automatic_comment(store, run_id):
+        return None
+    from . import gitlab_comments
+    try:
+        preview = gitlab_comments.preview(store, registry, run_id)
+        if not preview.get('available'):
+            raise gitlab_comments.PublishError('评审结果尚不可发布')
+        result = gitlab_comments.publish(store, registry, run_id, preview['digest'])
+        state, error = 'sent', None
+    except Exception as exc:  # publication must not stop MR polling
+        state, error = 'failed', str(exc)[:300]
+        result = None
+    with store.connect() as db:
+        db.execute('UPDATE gitlab_comment_attempts SET state=?,error=?,updated_at=? WHERE run_id=?',
+                   (state, error, now(), run_id))
+    return result
+
+
 def reconcile(store, registry):
+    completed_auto_runs = []
     with store.connect() as db:
         for job in db.execute("SELECT * FROM jobs WHERE status IN ('preparing','running','unknown')").fetchall():
             status = registry.read_status(job['run_id']) if job['run_id'] else None
@@ -402,8 +506,12 @@ def reconcile(store, registry):
                 result = 'completed' if status['status'] == 'completed' else 'failed'
                 db.execute('UPDATE jobs SET status=?,error=?,updated_at=? WHERE id=?', (result,status.get('error'),now(),job['id']))
                 db.execute('UPDATE attempts SET status=?,ended_at=?,error=? WHERE job_id=? AND ended_at IS NULL',(result,now(),status.get('error'),job['id']))
+                if result == 'completed' and not job['manual'] and job['run_id']:
+                    completed_auto_runs.append(job['run_id'])
             # Running children may outlive the orchestrator. Unknown is deliberate:
             # never automatically start a second model call after a crash.
+    for run_id in completed_auto_runs:
+        publish_automatic_comment(store, registry, run_id)
     cleanup_finished_temp_slots(store)
 
 
@@ -483,6 +591,7 @@ def cancel_superseded(store, server):
                  OR (o.base_sha IS NOT NULL AND o.head_sha IS NOT NULL
                      AND (j.base_sha != o.base_sha OR j.head_sha != o.head_sha))))''').fetchall()
     for job in rows:
+        manual = job['error'] == USER_CANCEL_REQUEST
         group = job['process_group']
         if not group:
             with store.connect() as db:
@@ -498,23 +607,42 @@ def cancel_superseded(store, server):
                 # collecting children; retry without signalling unknown PIDs.
                 continue
             with store.connect() as db:
-                db.execute("UPDATE jobs SET status='cancelling',error=?,updated_at=? WHERE id=?",
-                           ('发现新快照，正在停止旧评审', now(), job['id']))
+                db.execute("UPDATE jobs SET status='cancelling',error=CASE WHEN error=? THEN error ELSE ? END,updated_at=? WHERE id=?",
+                           (USER_CANCEL_REQUEST, '发现新快照，正在停止旧评审', now(), job['id']))
             if not process_group.kill_and_wait(group):
                 continue
         else:
             with store.connect() as db:
-                db.execute("UPDATE jobs SET status='cancelling',error=?,updated_at=? WHERE id=?",
-                           ('发现新快照，正在确认旧评审退出', now(), job['id']))
+                db.execute("UPDATE jobs SET status='cancelling',error=CASE WHEN error=? THEN error ELSE ? END,updated_at=? WHERE id=?",
+                           (USER_CANCEL_REQUEST, '发现新快照，正在确认旧评审退出', now(), job['id']))
         # Wait for our child watcher to finish its last status write.
         if job['run_id'] in getattr(server, '_children', {}):
             continue
-        server.registry.set_status(job['run_id'], 'superseded', error='发现新快照，旧评审已停止')
         with store.connect() as db:
-            db.execute("UPDATE jobs SET status='superseded',error=?,updated_at=? WHERE id=?",
-                       ('发现新快照，旧评审已停止', now(), job['id']))
-            db.execute("UPDATE attempts SET status='superseded',error=?,ended_at=? WHERE job_id=? AND ended_at IS NULL",
-                       ('发现新快照，旧评审已停止', now(), job['id']))
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute('SELECT error FROM jobs WHERE id=?', (job['id'],)).fetchone()
+            manual = bool(current and current['error'] == USER_CANCEL_REQUEST)
+            status = 'cancelled' if manual else 'superseded'
+            message = '用户已中断评审' if manual else '发现新快照，旧评审已停止'
+            server.registry.set_status(job['run_id'], status, error=message)
+            db.execute('UPDATE jobs SET status=?,error=?,updated_at=? WHERE id=?',
+                       (status, message, now(), job['id']))
+            db.execute('UPDATE attempts SET status=?,error=?,ended_at=? WHERE job_id=? AND ended_at IS NULL',
+                       (status, message, now(), job['id']))
+
+
+def finish_unstarted_cancellation(store, job_id, *, launch_uncertain=False):
+    with store.connect() as db:
+        db.execute('BEGIN IMMEDIATE')
+        job = db.execute('SELECT status,error,run_id FROM jobs WHERE id=?', (job_id,)).fetchone()
+        if not job or job['status'] != 'cancelling' or job['error'] != USER_CANCEL_REQUEST or job['run_id']:
+            return False
+        status = 'unknown' if launch_uncertain else 'cancelled'
+        message = '启动时中断，无法确认评审进程状态，请检查后重试' if launch_uncertain else '用户已中断评审'
+        db.execute('UPDATE jobs SET status=?,error=?,updated_at=? WHERE id=?', (status,message,now(),job_id))
+        db.execute('UPDATE attempts SET status=?,error=?,ended_at=? WHERE job_id=? AND ended_at IS NULL',
+                   (status,message,now(),job_id))
+        return True
 
 
 def dispatch(store, server, launcher, client_factory=GitLab):
@@ -527,7 +655,7 @@ def dispatch(store, server, launcher, client_factory=GitLab):
         job = db.execute('''SELECT j.*,p.url AS project_url,p.repo,p.token_env,p.provider,p.model,p.interval_sec,p.debounce_sec,p.enabled,
           p.target_branch,p.include_draft,o.url AS mr_url FROM jobs j JOIN projects p ON p.id=j.project_id
           JOIN observations o ON o.project_id=j.project_id AND o.iid=j.iid
-          WHERE p.enabled=1 AND j.status IN ('debouncing','queued') AND j.ready_at<=?
+          WHERE p.enabled=1 AND p.id=(SELECT MIN(id) FROM projects) AND j.status IN ('debouncing','queued') AND j.ready_at<=?
           AND NOT EXISTS (SELECT 1 FROM jobs active WHERE active.project_id=j.project_id AND active.iid=j.iid
                           AND active.status IN ('preparing','running','cancelling','unknown'))
           ORDER BY j.created_at,j.id LIMIT 1''',(ts,)).fetchone()
@@ -538,21 +666,22 @@ def dispatch(store, server, launcher, client_factory=GitLab):
         slot_kind, slot_path, slot_root = picked
         db.execute("UPDATE jobs SET status='preparing',attempts=attempts+1,slot=?,updated_at=? WHERE id=?",(str(slot_path),ts,job['id']))
         db.execute("INSERT INTO attempts(job_id,started_at,status) VALUES (?,?,'preparing')",(job['id'],ts))
+    launch_started = False
+    launch_returned = False
     try:
         project = dict(job, url=job['project_url'])
         client = client_factory(project)
         latest = client.detail(job['iid']); refs = latest.get('diff_refs') or {}
         if not isinstance(refs, dict): refs = {}
         eligible = (latest.get('state') in (('opened', 'merged') if job['manual'] else ('opened',)) and
-                    (not job['target_branch'] or latest.get('target_branch') == job['target_branch']) and
                     (job['include_draft'] or not (latest.get('draft') or latest.get('work_in_progress'))))
         if (not eligible or _sha(refs.get('base_sha')) != job['base_sha'] or
                 _sha(refs.get('head_sha')) != job['head_sha'] or
                 (_sha(latest.get('sha')) and _sha(latest.get('sha')) != job['head_sha'])):
             with store.connect() as db:
                 observe(db, dict(project, id=job['project_id']), latest, now())
-                db.execute("UPDATE jobs SET status='superseded',updated_at=? WHERE id=?",(now(),job['id']))
-                db.execute("UPDATE attempts SET status='superseded',ended_at=? WHERE job_id=? AND ended_at IS NULL",(now(),job['id']))
+                db.execute("UPDATE jobs SET status='superseded',updated_at=? WHERE id=? AND status='preparing'",(now(),job['id']))
+                db.execute("UPDATE attempts SET status='superseded',ended_at=? WHERE job_id=? AND ended_at IS NULL AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='superseded')",(now(),job['id'],job['id']))
             return False
         info = mrcreate.load_gitlab_mr(job['repo'], job['mr_url'], client.token)
         # Fetching objects can take minutes; recheck the MR before model launch.
@@ -560,7 +689,6 @@ def dispatch(store, server, launcher, client_factory=GitLab):
         current_refs = current.get('diff_refs') or {}
         if not isinstance(current_refs, dict): current_refs = {}
         current_eligible = (current.get('state') in (('opened', 'merged') if job['manual'] else ('opened',)) and
-                            (not job['target_branch'] or current.get('target_branch') == job['target_branch']) and
                             (job['include_draft'] or not (current.get('draft') or current.get('work_in_progress'))))
         current_matches = (_sha(current_refs.get('base_sha')) == job['base_sha'] and
                            _sha(current_refs.get('head_sha')) == job['head_sha'] and
@@ -570,13 +698,16 @@ def dispatch(store, server, launcher, client_factory=GitLab):
         if not current_eligible or not current_matches:
             with store.connect() as db:
                 observe(db, dict(project, id=job['project_id']), current, now())
-                db.execute("UPDATE jobs SET status='superseded',updated_at=? WHERE id=?", (now(),job['id']))
-                db.execute("UPDATE attempts SET status='superseded',ended_at=? WHERE job_id=? AND ended_at IS NULL", (now(),job['id']))
+                db.execute("UPDATE jobs SET status='superseded',updated_at=? WHERE id=? AND status='preparing'", (now(),job['id']))
+                db.execute("UPDATE attempts SET status='superseded',ended_at=? WHERE job_id=? AND ended_at IS NULL AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND status='superseded')", (now(),job['id'],job['id']))
             return False
         # The dashboard can update model configuration while this process runs.
         from .custom_models import CustomModelStore
         server.custom_models = CustomModelStore(server.runs_root) if hasattr(server, 'runs_root') else getattr(server, 'custom_models', None)
+        if finish_unstarted_cancellation(store, job['id']):
+            return False
         try:
+            launch_started = True
             result = launcher(server, repo_raw=job['repo'], base=job['base_sha'], head=job['head_sha'],
                               provider=job['provider'], model=job['model'], mr_info=info,
                               require_approval=False, created_via='automation',
@@ -584,38 +715,47 @@ def dispatch(store, server, launcher, client_factory=GitLab):
                               slot_kind=slot_kind)
         except ValueError as exc:
             raise GitLabError('模型配置不可用：' + str(exc), permanent=True) from exc
+        launch_returned = True
         with store.connect() as db:
-            db.execute("UPDATE jobs SET status='running',run_id=?,process_group=?,updated_at=? WHERE id=?",(result['run_id'],result.get('process_group'),now(),job['id']))
+            db.execute("UPDATE jobs SET status=CASE WHEN status='cancelling' THEN 'cancelling' ELSE 'running' END,run_id=?,process_group=?,updated_at=? WHERE id=?",(result['run_id'],result.get('process_group'),now(),job['id']))
             db.execute("UPDATE attempts SET status='running',run_id=? WHERE job_id=? AND ended_at IS NULL",(result['run_id'],job['id']))
         return True
     except Exception as exc:
         # load_gitlab_mr and launcher deliberately suppress credential-bearing details.
         message = str(exc)[:300]
-        token = os.environ.get(job['token_env'], '')
+        try: token = gitlab_token()
+        except GitLabError: token = ''
         if token: message = message.replace(token, '[REDACTED]')
         retryable = isinstance(exc, GitLabError) and not exc.permanent
         retryable = retryable or (isinstance(exc, ValueError) and ('无法获取 GitLab 固定提交' in message or '无法读取 GitLab MR' in message))
         retry = retryable and job['attempts'] + 1 < 3
         state = 'queued' if retry else 'failed'
         with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute('SELECT status FROM jobs WHERE id=?', (job['id'],)).fetchone()
+            if current and current['status'] == 'cancelling':
+                return False
             if isinstance(exc, GitLabError) and exc.permanent:
                 db.execute('UPDATE projects SET enabled=0,error=? WHERE id=?', (message,job['project_id']))
             db.execute("UPDATE jobs SET status=?,error=?,ready_at=?,updated_at=? WHERE id=?",(state,message,now()+30 * 2**job['attempts'],now(),job['id']))
             db.execute("UPDATE attempts SET status='failed',error=?,ended_at=? WHERE job_id=? AND ended_at IS NULL",(message,now(),job['id']))
+    finally:
+        if not launch_returned:
+            finish_unstarted_cancellation(store, job['id'], launch_uncertain=launch_started)
 
 
-def load_env_file(path, *, required=False):
+def read_env_file(path, *, required=False):
     """Read simple KEY=value entries without executing shell code or expanding values.
 
-    Existing process environment variables take precedence. Parse the entire
-    file before making changes so a malformed line cannot partially load it.
+    Parse the entire file before returning entries so malformed input cannot
+    partially load it.
     """
     path = Path(path).expanduser()
     try:
         text = path.read_text(encoding='utf-8')
     except FileNotFoundError:
         if not required:
-            return
+            return {}
         raise ValueError('指定的环境变量文件不存在') from None
     except (OSError, UnicodeError):
         raise ValueError('无法读取环境变量文件') from None
@@ -640,8 +780,22 @@ def load_env_file(path, *, required=False):
         if len(words) > 1:
             raise ValueError(f'环境变量文件第 {line_number} 行包含未加引号的空格')
         entries[key] = words[0] if words else ''
-    for key, value in entries.items():
+    return entries
+
+
+def load_env_file(path, *, required=False):
+    for key, value in read_env_file(path, required=required).items():
         os.environ.setdefault(key, value)
+
+
+GITLAB_ENV_FILE = Path(__file__).resolve().parent.parent / '.env'
+
+
+def gitlab_token():
+    try:
+        return read_env_file(GITLAB_ENV_FILE).get('GITLAB_TOKEN', '')
+    except ValueError:
+        raise GitLabError('无法读取 .env 中的 GITLAB_TOKEN', True) from None
 
 
 def main(argv=None):
@@ -649,8 +803,10 @@ def main(argv=None):
     parser.add_argument('--runs-dir')
     parser.add_argument('--env-file', default=None, help='环境变量文件（默认读取项目根目录的 .env）')
     args = parser.parse_args(argv)
+    global GITLAB_ENV_FILE
+    GITLAB_ENV_FILE = Path(args.env_file).expanduser() if args.env_file else Path(__file__).resolve().parent.parent / '.env'
     try:
-        load_env_file(args.env_file or Path(__file__).resolve().parent.parent / '.env', required=bool(args.env_file))
+        load_env_file(GITLAB_ENV_FILE, required=bool(args.env_file))
     except ValueError as exc:
         parser.error(str(exc))
     from .serve import create_server
@@ -666,7 +822,7 @@ def main(argv=None):
             while True:
                 ts = now()
                 store.heartbeat()
-                for project in store.projects():
+                for project in store.projects()[:1]:
                     if project['enabled'] and project['next_poll'] <= ts:
                         try: scan(store, project, ts=ts)
                         except Exception as exc: record_scan_error(store, project, exc, ts)

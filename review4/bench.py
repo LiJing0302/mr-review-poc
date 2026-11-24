@@ -367,6 +367,26 @@ class BenchRunner:
 
     # -- read API ---------------------------------------------------------
 
+    def detail(self, n: int, provider=None, model=None) -> dict:
+        """Read one case and its current model's artifacts without changing them."""
+        listing = self.list_prs(provider, model)
+        row = next((item for item in listing["prs"] if item["pr"] == n), None)
+        if row is None:
+            raise ValueError("基准案例不存在")
+        key, provider, model = resolve_model(provider, model)
+        work = runs_dir_for(self.qodo, key) / f"cal-{n}"
+        review = _read_json(work / "review.json") or {}
+        issues = _read_json_list(work / "gt.json")
+        if issues is None:
+            entries = _read_json_list(self.qodo / "ts_subset.json") or []
+            entry = next((x for x in entries if isinstance(x, dict) and x.get("pr_url_to_review") == row["pr_url"]), {})
+            issues = entry.get("issues") if isinstance(entry.get("issues"), list) else []
+        return {"case": row, "model": {"provider": provider, "model": model},
+                "meta": _read_json(work / "meta.json") or {},
+                "issues": issues, "review": review,
+                "judge": _read_json(work / "judge.json")}
+
+
     def list_prs(self, provider=None, model=None) -> dict:
         """The GET /api/bench payload for one model: per-PR rows +
         summary + running job + the viewed model and all models that

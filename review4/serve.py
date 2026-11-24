@@ -352,12 +352,48 @@ class _Handler(BaseHTTPRequestHandler):
             for job in jobs:
                 job["review_counts"] = (review_counts_for_run(self._registry, job["run_id"])
                                         if job.get("run_id") else None)
-            return self._send_json(200, {"projects": self.server.automation.projects(), "jobs": jobs, "health": self.server.automation.health()})
+            return self._send_json(200, {"projects": self.server.automation.projects(), "jobs": jobs, "project_run_ids": self.server.automation.project_run_ids(), "health": self.server.automation.health()})
+        if path == "/api/automation/jobs":
+            try:
+                params = parse_qs(parsed.query)
+                page = int(params.get('page', ['1'])[0])
+                if page < 1:
+                    raise ValueError()
+            except (ValueError, IndexError):
+                return self._send_json(400, {"error": "页码无效"})
+            result = self.server.automation.jobs_page(page)
+            for group in result['groups']:
+                for job in group['jobs']:
+                    job['review_counts'] = (review_counts_for_run(self._registry, job['run_id'])
+                                            if job.get('run_id') else None)
+            return self._send_json(200, result)
+        mr_parts = [part for part in path.split('/') if part]
+        if len(mr_parts) == 4 and mr_parts[:3] == ['api', 'automation', 'mrs']:
+            try:
+                iid = int(mr_parts[3])
+                if iid < 1:
+                    raise ValueError()
+            except ValueError:
+                return self._send_json(400, {'error': 'MR 编号无效'})
+            jobs = self.server.automation.mr_jobs(iid)
+            if not jobs:
+                return self._send_json(404, {'error': 'MR 评审记录不存在'})
+            for job in jobs:
+                job['review_counts'] = (review_counts_for_run(self._registry, job['run_id'])
+                                        if job.get('run_id') else None)
+            return self._send_json(200, {'iid': iid, 'jobs': jobs})
         if path == "/api/models":
             return self._serve_models()
         if path == "/api/bench":
             return self._serve_bench_list(parse_qs(parsed.query))
         parts = [p for p in path.split("/") if p]
+        if len(parts) == 3 and parts[:2] == ["api", "bench"]:
+            try:
+                n = int(parts[2])
+                provider, model = self._bench_view_fields(parse_qs(parsed.query))
+                return self._send_json(200, self.server.bench.detail(n, provider, model))
+            except ValueError:
+                return self._send_json(404, {"error": "基准案例不存在"})
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "runs":
             return self._serve_run_detail(parts[2])
         if len(parts) == 4 and parts[:2] == ["api", "runs"] and parts[3] == "gitlab-comment":
@@ -389,7 +425,9 @@ class _Handler(BaseHTTPRequestHandler):
         if parts[:2] == ["api", "automation"]:
             try:
                 if parts == ["api", "automation", "projects"]:
-                    ident = self.server.automation.save_project(self._read_json_body())
+                    data = self._read_json_body()
+                    data.update(repo="", target_branch="", token_env="GITLAB_TOKEN")
+                    ident = self.server.automation.save_project(data, single_project=True)
                     return self._send_json(201, {"id": ident})
                 if len(parts) == 5 and parts[2] in ("projects", "jobs"):
                     self.server.automation.action(parts[2], int(parts[3]), parts[4])
@@ -430,7 +468,13 @@ class _Handler(BaseHTTPRequestHandler):
         parts = [p for p in parsed.path.split("/") if p]
         if len(parts) == 4 and parts[:3] == ["api", "automation", "projects"]:
             try:
-                ident = self.server.automation.save_project(self._read_json_body(), int(parts[3]))
+                project_id = int(parts[3])
+                project = next((p for p in self.server.automation.projects() if p["id"] == project_id), None)
+                if project is None:
+                    raise ValueError("项目不存在")
+                data = self._read_json_body()
+                data.update(repo=project["repo"], target_branch="", token_env="GITLAB_TOKEN")
+                ident = self.server.automation.save_project(data, project_id)
                 return self._send_json(200, {"id": ident})
             except (ValueError, RuntimeError) as exc:
                 return self._send_json(400, {"error": str(exc)})
@@ -978,8 +1022,9 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    automation.GITLAB_ENV_FILE = Path(args.env_file).expanduser() if args.env_file else _REPO_ROOT / ".env"
     try:
-        automation.load_env_file(args.env_file or _REPO_ROOT / ".env",
+        automation.load_env_file(automation.GITLAB_ENV_FILE,
                                  required=bool(args.env_file))
     except ValueError as exc:
         parser.error(str(exc))

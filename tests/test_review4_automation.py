@@ -26,6 +26,8 @@ class Client:
 class AutomationTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        env_file=Path(self.tmp.name)/'.env'; env_file.write_text('GITLAB_TOKEN=secret\n')
+        env_patch=mock.patch.object(a, 'GITLAB_ENV_FILE', env_file); env_patch.start(); self.addCleanup(env_patch.stop)
         self.repo=Path(self.tmp.name)/'repo'; self.repo.mkdir()
         subprocess.run(['git','init','-q',str(self.repo)],check=True)
         subprocess.run(['git','-C',str(self.repo),'remote','add','origin','https://git.example/g/repo.git'],check=True)
@@ -88,6 +90,20 @@ class AutomationTests(unittest.TestCase):
             def detail(self,iid): raise a.GitLabError('temporary')
         with self.assertRaises(a.GitLabError): a.scan(self.store,self.project(),Bad({1:self.mr}))
         self.assertIsNone(self.project()['cursor'])
+    def test_automatic_comment_is_claimed_and_published_once(self):
+        reg = RunRegistry(Path(self.tmp.name) / 'runs')
+        reg.create_run('auto-comment', status='completed')
+        preview = {'available': True, 'digest': 'digest-1'}
+        with mock.patch('review4.gitlab_comments.preview', return_value=preview) as preview_mock, \
+             mock.patch('review4.gitlab_comments.publish', return_value={'state': 'sent'}) as publish_mock:
+            self.assertEqual(a.publish_automatic_comment(self.store, reg, 'auto-comment'), {'state': 'sent'})
+            self.assertIsNone(a.publish_automatic_comment(self.store, reg, 'auto-comment'))
+        preview_mock.assert_called_once_with(self.store, reg, 'auto-comment')
+        publish_mock.assert_called_once_with(self.store, reg, 'auto-comment', 'digest-1')
+        with self.store.connect() as db:
+            row = db.execute('SELECT state FROM gitlab_comment_attempts WHERE run_id=?', ('auto-comment',)).fetchone()
+        self.assertEqual(row['state'], 'sent')
+
     def test_dispatch_pins_and_reconciles(self):
         self.scan(); reg=RunRegistry(Path(self.tmp.name)/'runs')
         class Server: registry=reg
@@ -287,6 +303,14 @@ class AutomationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'进程组仍在运行'):
                 self.store.action('jobs',self.store.jobs()[0]['id'],'retry')
 
+    def test_gitlab_token_uses_env_file_only(self):
+        a.GITLAB_ENV_FILE.write_text('GITLAB_TOKEN=file-secret\n')
+        with mock.patch.dict(os.environ, {'GITLAB_TOKEN':'process-secret'}):
+            self.assertEqual(a.GitLab(self.project()).token, 'file-secret')
+            a.GITLAB_ENV_FILE.write_text('')
+            with self.assertRaisesRegex(a.GitLabError, 'GITLAB_TOKEN'):
+                a.GitLab(self.project())
+
     def test_gitlab_pagination(self):
         with mock.patch.dict(os.environ, {'GITLAB_TOKEN':'secret'}): client=a.GitLab(self.project())
         with mock.patch.object(client, 'get', side_effect=[([{'iid':1}], {'X-Next-Page':'2'}), ([{'iid':2}], {'X-Next-Page':''})]) as get:
@@ -303,6 +327,12 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(job['status'],'queued')
         self.assertGreater(job['ready_at'],a.now())
         self.assertEqual(job['attempts'],1)
+
+    def test_legacy_target_branch_does_not_filter_mrs(self):
+        with self.store.connect() as db:
+            db.execute('UPDATE projects SET target_branch=? WHERE id=?', ('other', self.pid))
+        self.scan()
+        self.assertEqual(self.store.jobs()[0]['status'], 'debouncing')
 
     def test_workspace_snapshot_matches_fixed_head(self):
         from review4.snapshot import create_snapshot, remove_snapshot
@@ -328,6 +358,116 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual((self.repo/'file').read_text(),'head')
         self.assertEqual(self.store.jobs()[0]['run_id'],'test')
 
+    def test_jobs_page_groups_all_reviews_by_mr(self):
+        self.scan()
+        with self.store.connect() as db:
+            db.executemany('''INSERT INTO jobs(project_id,iid,base_sha,head_sha,status,ready_at,created_at,updated_at)
+                              VALUES (?,1,?,?,'completed',0,0,0)''', [(self.pid, BASE, HEAD)] * 205)
+            project = self.project()
+            for iid in range(2, 12):
+                a.observe(db, project, dict(self.mr, iid=iid), a.now())
+        first = self.store.jobs_page(1)
+        second = self.store.jobs_page(2)
+        self.assertEqual(first['total'], 11)
+        self.assertEqual(len(first['groups']), 10)
+        self.assertEqual(second['groups'][0]['iid'], 1)
+        self.assertEqual(len(second['groups'][0]['jobs']), 206)
+        self.assertEqual(self.store.jobs_page(99)['page'], 2)
+
+    def test_jobs_page_sorts_mrs_and_reviews_by_creation_time(self):
+        self.scan()
+        with self.store.connect() as db:
+            db.execute('UPDATE jobs SET created_at=300 WHERE project_id=? AND iid=1', (self.pid,))
+            a.observe(db, self.project(), dict(self.mr, iid=2), 200)
+            db.execute('''INSERT INTO jobs(project_id,iid,base_sha,head_sha,status,ready_at,created_at,updated_at)
+                          VALUES (?,1,?,?,'completed',0,100,0)''', (self.pid, BASE, HEAD))
+        groups = self.store.jobs_page(1)['groups']
+        self.assertEqual([group['iid'] for group in groups], [1, 2])
+        self.assertEqual([job['created_at'] for job in groups[0]['jobs']], [300, 100])
+
+    def test_user_cancel_running_and_queued_reviews(self):
+        self.scan()
+        reg=RunRegistry(self.store.path.parent)
+        reg.create_run('run-cancel', status='running')
+        with self.store.connect() as db:
+            db.execute("UPDATE jobs SET status='running',run_id='run-cancel',process_group=123")
+            db.execute("""INSERT INTO jobs(project_id,iid,base_sha,head_sha,status,ready_at,created_at,updated_at)
+                          VALUES (?,1,?,?,'queued',0,0,0)""", (self.pid, BASE, HEAD))
+        jobs = self.store.jobs()
+        self.store.action('jobs', jobs[0]['id'], 'cancel')
+        states = {j['status'] for j in self.store.jobs()}
+        self.assertEqual(states, {'cancelling', 'cancelled'})
+        class Server: registry=reg; _children={}
+        with mock.patch.object(a.process_group, 'members', return_value=[123]), \
+             mock.patch.object(a.process_group, 'identifies_worker', return_value=True), \
+             mock.patch.object(a.process_group, 'kill_and_wait', return_value=True) as stop:
+            a.cancel_superseded(self.store, Server())
+        stop.assert_called_once_with(123)
+        self.assertTrue(all(j['status']=='cancelled' for j in self.store.jobs()))
+        self.assertEqual(reg.read_status('run-cancel')['status'], 'cancelled')
+        self.store.action('jobs', jobs[0]['id'], 'rerun')
+        self.assertEqual(self.store.jobs()[0]['status'], 'queued')
+        with self.assertRaisesRegex(ValueError, '进行中的评审'):
+            self.store.action('jobs', jobs[0]['id'], 'rerun')
+
+    def test_user_cancel_stops_real_worker_process_group(self):
+        self.scan()
+        reg = RunRegistry(self.store.path.parent)
+        reg.create_run('manual-stop', status='running')
+        ready = Path(self.tmp.name)/'cancel-ready'
+        script = Path(self.tmp.name)/'cancel-wait.py'
+        script.write_text('from pathlib import Path\nimport sys,time\nPath(sys.argv[1]).write_text("ready")\ntime.sleep(60)\n')
+        proc = subprocess.Popen([sys.executable, '-m', 'review4.worker', '--run-id', 'manual-stop',
+                                 '--runs-dir', str(self.store.path.parent), '--', sys.executable, str(script), str(ready)],
+                                start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline=time.monotonic()+10
+            while not ready.exists() and time.monotonic()<deadline: time.sleep(.05)
+            self.assertTrue(ready.exists())
+            with self.store.connect() as db:
+                db.execute("UPDATE jobs SET status='running',run_id='manual-stop',process_group=?", (proc.pid,))
+            self.store.action('jobs', self.store.jobs()[0]['id'], 'cancel')
+            class Server: registry=reg; _children={}
+            a.cancel_superseded(self.store, Server())
+            self.assertEqual(self.store.jobs()[0]['status'], 'cancelled')
+            self.assertEqual(reg.read_status('manual-stop')['status'], 'cancelled')
+            self.assertEqual(a.process_group.members(proc.pid), [])
+            proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                a.process_group.kill_and_wait(proc.pid)
+                proc.wait(timeout=5)
+
+    def test_cancel_during_preparation_does_not_start_review(self):
+        self.scan()
+        job_id = self.store.jobs()[0]['id']
+        class CancelDuringLookup(Client):
+            def detail(inner, iid):
+                self.store.action('jobs', job_id, 'cancel')
+                return super(CancelDuringLookup, inner).detail(iid)
+        info={'url':'https://git.example/g/repo/-/merge_requests/1','base_sha':BASE,'head_sha':HEAD,'description':'d','title':'test'}
+        launcher=mock.Mock()
+        class Server: pass
+        with mock.patch.object(a.mrcreate,'load_gitlab_mr',return_value=info):
+            a.dispatch(self.store,Server(),launcher,lambda p:CancelDuringLookup({1:self.mr}))
+        launcher.assert_not_called()
+        self.assertEqual(self.store.jobs()[0]['status'], 'cancelled')
+
+    def test_cancel_during_launch_preserves_stop_request(self):
+        self.scan()
+        job_id = self.store.jobs()[0]['id']
+        info={'url':'https://git.example/g/repo/-/merge_requests/1','base_sha':BASE,'head_sha':HEAD,'description':'d','title':'test'}
+        def launch(server, **kw):
+            self.store.action('jobs', job_id, 'cancel')
+            return {'run_id':'run-cancel', 'process_group':123}
+        class Server: pass
+        with mock.patch.object(a.mrcreate,'load_gitlab_mr',return_value=info):
+            a.dispatch(self.store,Server(),launch,lambda p:self.client)
+        job = self.store.jobs()[0]
+        self.assertEqual(job['status'], 'cancelling')
+        self.assertEqual(job['error'], a.USER_CANCEL_REQUEST)
+        self.assertEqual(job['run_id'], 'run-cancel')
+
     def test_dashboard_api_create_pause_and_scan(self):
         from review4.serve import create_server
         self.scan()
@@ -343,12 +483,34 @@ class AutomationTests(unittest.TestCase):
                 con.request(method,path,body=json.dumps(data) if data is not None else None,headers={'Content-Type':'application/json'})
                 r=con.getresponse(); value=json.loads(r.read()); status=r.status; con.close(); return status,value
             status,value=request('GET','/api/automation'); self.assertEqual(status,200)
+            status, page = request('GET','/api/automation/jobs?page=1')
+            self.assertEqual(status, 200)
+            self.assertEqual(page['total'], 1)
+            self.assertEqual(page['groups'][0]['jobs'][0]['iid'], 1)
+            self.assertEqual(request('GET','/api/automation/jobs?page=0')[0], 400)
+            status, mr = request('GET','/api/automation/mrs/1')
+            self.assertEqual(status, 200)
+            self.assertEqual(mr['iid'], 1)
+            self.assertEqual(len(mr['jobs']), 1)
+            self.assertEqual(request('GET','/api/automation/mrs/9999')[0], 404)
             self.assertEqual(value['projects'][0]['id'],self.pid)
+            created = {'url':'https://git.example/g/managed', 'repo':'/tmp/ignored',
+                       'target_branch':'ignored', 'token_env':'OTHER_TOKEN', 'provider':'p', 'model':'m'}
+            status, result = request('POST','/api/automation/projects',created)
+            self.assertEqual(status, 400)
+            self.assertIn('仅支持一个项目', result['error'])
+            existing = self.project()
+            status, _ = request('PUT',f'/api/automation/projects/{self.pid}',dict(existing, repo='/tmp/ignored', target_branch='ignored', token_env='OTHER_TOKEN'))
+            self.assertEqual(status, 200)
+            self.assertEqual(self.project()['repo'], str(self.repo))
+            self.assertEqual(self.project()['target_branch'], '')
+            self.assertEqual(self.project()['token_env'], 'GITLAB_TOKEN')
             self.assertEqual(value['jobs'][0]['url'], 'https://git.example/g/repo/-/merge_requests/1')
             self.assertIsNone(value['jobs'][0]['review_counts'])
             with self.store.connect() as db:
                 db.execute("UPDATE jobs SET run_id='reviewed'")
             _,value=request('GET','/api/automation')
+            self.assertEqual(value['project_run_ids'][str(self.pid)], ['reviewed'])
             self.assertEqual(value['jobs'][0]['review_counts'],
                              {'risk':1, 'not_risk':1, 'undetermined':1, 'total':3})
             self.assertFalse(value['health']['online'])

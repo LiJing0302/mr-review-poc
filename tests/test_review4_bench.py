@@ -472,6 +472,23 @@ class TestBenchEndpoint(unittest.TestCase):
         conn.close()
         return resp.status, json.loads(raw.decode("utf-8"))
 
+    def test_case_detail_returns_artifacts_and_handles_missing(self):
+        work = self.qodo / "runs" / "cal-3"
+        (work / "gt.json").write_text(json.dumps([{"title": "issue"}]))
+        (work / "review.json").write_text(json.dumps({"verdicts": [{"id": "V-1", "verdict": "risk"}]}))
+        (work / "judge.json").write_text(json.dumps({"pairs": [{"verdict_id": "V-1", "issue_idx": 0, "judgement": "YES"}]}))
+        status, data = self._request("GET", "/api/bench/3")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["issues"][0]["title"], "issue")
+        self.assertEqual(data["judge"]["pairs"][0]["issue_idx"], 0)
+        self.assertEqual(data["review"]["verdicts"][0]["id"], "V-1")
+        status, data = self._request("GET", "/api/bench/4")
+        self.assertEqual(status, 200)
+        self.assertIsNone(data["judge"])
+        self.assertEqual(data["review"], {})
+        self.assertEqual(self._request("GET", "/api/bench/99")[0], 404)
+        self.assertEqual(self._request("GET", "/api/bench/abc")[0], 404)
+
     def test_list_endpoint(self):
         status, data = self._request("GET", "/api/bench")
         self.assertEqual(status, 200, data)

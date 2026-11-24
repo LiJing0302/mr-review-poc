@@ -78,7 +78,9 @@ class GitLabCommentsTests(unittest.TestCase):
         with self.store.connect() as db:
             db.execute("INSERT INTO jobs(project_id,iid,base_sha,head_sha,status,ready_at,created_at,updated_at,run_id) VALUES (?,1,?,?,'completed',0,0,0,'run1')", (self.pid, BASE, HEAD))
             db.execute("INSERT INTO observations(project_id,iid,url,title,description,state,base_sha,head_sha) VALUES (?,1,'https://git.example/g/repo/-/merge_requests/1','title','','opened',?,?)", (self.pid,BASE,HEAD))
-        self.env = mock.patch.dict(os.environ, {'TEST_GITLAB_TOKEN': 'top-secret'})
+        self.env_file = root / '.env'
+        self.env_file.write_text('GITLAB_TOKEN=top-secret\n')
+        self.env = mock.patch.object(automation, 'GITLAB_ENV_FILE', self.env_file)
         self.env.start(); self.addCleanup(self.env.stop)
 
     def test_preview_is_read_only_and_sanitized(self):
@@ -136,8 +138,8 @@ class GitLabCommentsTests(unittest.TestCase):
     def test_preview_digest_guards_changes_and_missing_token(self):
         p = comments.preview(self.store, self.registry, 'run1')
         with self.assertRaisesRegex(comments.PublishError, '重新预览'): comments.publish(self.store, self.registry, 'run1', 'bad')
-        with mock.patch.dict(os.environ, {'TEST_GITLAB_TOKEN': ''}):
-            with self.assertRaisesRegex(comments.PublishError, '未设置'): comments.publish(self.store, self.registry, 'run1', p['digest'])
+        self.env_file.write_text('')
+        with self.assertRaisesRegex(comments.PublishError, 'GITLAB_TOKEN'): comments.publish(self.store, self.registry, 'run1', p['digest'])
         self.assertIsNone(comments.preview(self.store, self.registry, 'run1')['publication'])
         with self.store.connect() as db: db.execute('UPDATE observations SET head_sha=?', ('c'*40,))
         self.assertTrue(comments.preview(self.store, self.registry, 'run1')['stale'])
@@ -172,6 +174,37 @@ class GitLabCommentsTests(unittest.TestCase):
         (self.registry.run_dir('run1') / 'diff.json').write_text(json.dumps(changed))
         p2 = comments.preview(self.store, self.registry, 'run1')
         self.assertNotEqual(p['digest'], p2['digest'])
+
+    def test_inline_only_does_not_send_summary_note(self):
+        self._write_diff_and_review(two_risk_review())
+        p = comments.preview(self.store, self.registry, 'run1')
+        self.assertFalse(p['summary_required'])
+        self.assertEqual(p['body'], '')
+        opener, calls = fake_gitlab()
+        with mock.patch('urllib.request.OpenerDirector.open', side_effect=opener):
+            sent = comments.publish(self.store, self.registry, 'run1', p['digest'])
+        self.assertIsNone(sent['note_id'])
+        self.assertEqual([u for u, _ in calls['posts'] if u.endswith('/notes')], [])
+        self.assertEqual(len([u for u, _ in calls['posts'] if u.endswith('/discussions')]), 2)
+
+    def test_mixed_inline_and_summary_sends_only_unanchored_risks_in_note(self):
+        review = {'verdicts': [
+            {'verdict': 'risk', 'issue': '可定位风险', 'reason': '行内', 'hunk_ref': {'file': 'src/test.ts', 'hunk': 1}},
+            {'verdict': 'risk', 'issue': '无法定位风险', 'reason': '普通评论', 'hunk_ref': {'file': 'missing.ts', 'hunk': 9}},
+        ]}
+        self._write_diff_and_review(review)
+        p = comments.preview(self.store, self.registry, 'run1')
+        self.assertTrue(p['summary_required'])
+        self.assertIn('无法定位风险', p['body'])
+        self.assertNotIn('可定位风险', p['body'])
+        opener, calls = fake_gitlab()
+        with mock.patch('urllib.request.OpenerDirector.open', side_effect=opener):
+            comments.publish(self.store, self.registry, 'run1', p['digest'])
+        notes = [payload for url, payload in calls['posts'] if url.endswith('/notes')]
+        self.assertEqual(len(notes), 1)
+        self.assertIn('无法定位风险', notes[0]['body'])
+        self.assertNotIn('可定位风险', notes[0]['body'])
+        self.assertEqual(len([u for u, _ in calls['posts'] if u.endswith('/discussions')]), 1)
 
     def test_publish_inline_success_and_position(self):
         self._write_diff_and_review(two_risk_review())

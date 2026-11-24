@@ -55,9 +55,9 @@ from . import diffparse  # noqa: E402
 #: Env var overriding the runs root (absolute or ~-expanded path).
 RUNS_ENV_VAR = "REVIEW4_RUNS_DIR"
 
-RUN_STATUSES = ("starting", "running", "waiting_approval", "completed", "failed", "rejected", "superseded")
+RUN_STATUSES = ("starting", "running", "waiting_approval", "completed", "failed", "rejected", "superseded", "cancelled")
 UNIT_STATUSES = ("pending", "waiting_approval", "approved", "rejected", "done")
-TERMINAL_STATUSES = ("completed", "failed", "rejected", "superseded")
+TERMINAL_STATUSES = ("completed", "failed", "rejected", "superseded", "cancelled")
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
