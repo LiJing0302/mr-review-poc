@@ -1580,6 +1580,14 @@ class TestMultiVerdict(unittest.TestCase):
             deletion_only=deletion_only)
         self.assertEqual(out[0]["verdict"], "risk")
 
+        # 第六类（2026-11-24）：布局结构被删，[删除风险-布局] 标签保留 risk。
+        out, notes = rev._normalize_verdicts(
+            raw(2, "[删除风险-布局] 删了 width/height 100% 与 flex-end，"
+                   "内容不再贴底撑满"), [], hunks,
+            deletion_only=deletion_only)
+        self.assertEqual(out[0]["verdict"], "risk")
+        self.assertIn("[删除风险-布局]", reviewer._SYSTEM_PROMPT)
+
         out, notes = rev._normalize_verdicts(
             raw(1, "普通风险"), [], hunks, deletion_only=deletion_only)
         self.assertEqual(out[0]["verdict"], "risk")
