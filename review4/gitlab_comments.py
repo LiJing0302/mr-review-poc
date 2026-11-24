@@ -233,6 +233,9 @@ def preview(store, registry, run_id):
         auto_record = db.execute('SELECT state,error,updated_at FROM gitlab_comment_attempts WHERE run_id=?', (run_id,)).fetchone()
         inline_records = {r['verdict_key']: dict(r) for r in db.execute(
             'SELECT verdict_key,state,discussion_id,updated_at FROM gitlab_inline_comments WHERE run_id=?', (run_id,))}
+        cleanup_records = [dict(r) for r in db.execute(
+            'SELECT prev_run_id,verdict_key,action,state,updated_at FROM gitlab_discussion_cleanup WHERE run_id=?',
+            (run_id,))]
     if not row or row['head_sha'] != status.get('head_sha') or row['base_sha'] != status.get('base_sha'):
         return {'available': False}
     try:
@@ -266,12 +269,156 @@ def preview(store, registry, run_id):
             'stale': bool(row['latest_head'] != row['head_sha'] or row['latest_base'] != row['base_sha']),
             'summary_required': summary_required, 'body': body,
             'digest': _comment_digest(body, items), 'inline': items,
+            'carryover': (review.get('stats') or {}).get('carryover') or [],
+            'cleanup': cleanup_records,
             'publication': dict(record) if record else None,
             'auto_publication': dict(auto_record) if auto_record else None}
 
 
 class PublishError(Exception):
     pass
+
+
+CLEANUP_REPLY_FIXED = "检测到已解决，评论标记已处理"
+CLEANUP_REPLY_FALSE_POSITIVE = "复核后判定为误报，评论标记已处理"
+SUPERSEDED_BANNER = "⚠️ 已被新版本评审取代"
+
+
+def _norm_issue(text):
+    return " ".join(str(text or "").split()).lower()
+
+
+def _load_run_review(registry, run_id):
+    try:
+        with (registry.run_dir(run_id) / "review.json").open(encoding="utf-8") as f:
+            review = json.load(f)
+        return review if isinstance(review, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _cleanup_previous(store, registry, client, run_id, iid):
+    """Resolve+reply old inline discussions this round closed.
+
+    For the latest previous run of the same MR, each sent inline
+    discussion whose issue the current review rechecked as fixed or
+    false_positive gets a reply first, then resolve. Previous summary
+    notes get a superseded banner prepended. Best-effort: failures
+    are recorded, never raised, so cleanup cannot block publishing.
+    Returns counts.
+    """
+    counts = {"resolved": 0, "failed": 0, "superseded": 0, "skipped": 0}
+    try:
+        review = _load_run_review(registry, run_id)
+        outcomes = {}
+        for entry in ((review or {}).get("stats") or {}).get("carryover") or []:
+            if isinstance(entry, dict):
+                outcomes[((entry.get("file") or ""), _norm_issue(entry.get("issue")))] = \
+                    entry.get("outcome")
+        if not outcomes:
+            return counts
+        with store.connect() as db:
+            job = db.execute(
+                "SELECT id, project_id FROM jobs WHERE run_id=? "
+                "ORDER BY id DESC LIMIT 1", (run_id,)).fetchone()
+            if not job:
+                return counts
+            prev_runs = db.execute(
+                """SELECT run_id FROM jobs WHERE project_id=? AND iid=?
+                   AND run_id IS NOT NULL AND id < ? ORDER BY id DESC LIMIT 5""",
+                (job["project_id"], iid, job["id"])).fetchall()
+            prev_run_ids = [r["run_id"] for r in prev_runs]
+            done = {r["verdict_key"] for r in db.execute(
+                "SELECT verdict_key FROM gitlab_discussion_cleanup "
+                "WHERE run_id=? AND state='done'", (run_id,))}
+            if not prev_run_ids:
+                return counts
+            placeholders = ",".join("?" * len(prev_run_ids))
+            sent = db.execute(
+                f"""SELECT run_id, verdict_key, discussion_id FROM gitlab_inline_comments
+                    WHERE run_id IN ({placeholders}) AND state='sent'
+                    AND discussion_id IS NOT NULL""",
+                tuple(prev_run_ids)).fetchall()
+            prev_notes = db.execute(
+                f"""SELECT run_id, note_id FROM gitlab_comments
+                    WHERE run_id IN ({placeholders}) AND state='sent'
+                    AND note_id IS NOT NULL""",
+                tuple(prev_run_ids)).fetchall()
+        for row in sent:
+            if row["verdict_key"] in done:
+                counts["skipped"] += 1
+                continue
+            prev_review = _load_run_review(registry, row["run_id"])
+            verdict = next(
+                (v for v in (prev_review or {}).get("verdicts") or []
+                 if v.get("id") == row["verdict_key"]), None)
+            if verdict is None:
+                counts["skipped"] += 1
+                continue
+            ref = verdict.get("hunk_ref") or {}
+            outcome = outcomes.get(
+                ((ref.get("file") or ""), _norm_issue(verdict.get("issue"))))
+            if outcome not in ("fixed", "false_positive"):
+                counts["skipped"] += 1
+                continue
+            reply = (CLEANUP_REPLY_FIXED if outcome == "fixed"
+                     else CLEANUP_REPLY_FALSE_POSITIVE)
+            base = f"/merge_requests/{int(iid)}/discussions/{row['discussion_id']}"
+            try:
+                client.post(base + "/notes", {"body": reply})
+                client.put(base, {"resolved": True})
+            except automation.GitLabError:
+                counts["failed"] += 1
+                with store.connect() as db:
+                    db.execute(
+                        """INSERT INTO gitlab_discussion_cleanup(run_id,prev_run_id,verdict_key,
+                             discussion_id,action,state,updated_at) VALUES(?,?,?,?,?,'failed',?)
+                           ON CONFLICT(run_id,verdict_key) DO UPDATE SET state='failed',
+                             updated_at=excluded.updated_at""",
+                        (run_id, row["run_id"], row["verdict_key"],
+                         row["discussion_id"], "resolve_discussion", time.time()))
+                continue
+            counts["resolved"] += 1
+            with store.connect() as db:
+                db.execute(
+                    """INSERT INTO gitlab_discussion_cleanup(run_id,prev_run_id,verdict_key,
+                         discussion_id,action,state,updated_at) VALUES(?,?,?,?,?,'done',?)
+                       ON CONFLICT(run_id,verdict_key) DO UPDATE SET state='done',
+                         updated_at=excluded.updated_at""",
+                    (run_id, row["run_id"], row["verdict_key"],
+                     row["discussion_id"], "resolve_discussion", time.time()))
+        head_short = str(((review or {}).get("header") or {}).get("snapshot_sha") or "")[:8]
+        for note in prev_notes:
+            key = f"__summary__:{note['run_id']}"
+            if key in done:
+                counts["skipped"] += 1
+                continue
+            try:
+                current, _headers = client.get(
+                    f"/merge_requests/{int(iid)}/notes/{int(note['note_id'])}")
+                body = (current or {}).get("body") or ""
+                if body.startswith(SUPERSEDED_BANNER):
+                    counts["skipped"] += 1
+                    continue
+                banner = (f"{SUPERSEDED_BANNER}（新评审快照 `{head_short}`，"
+                          f"运行编号 `{run_id}`）。\n\n")
+                client.put(f"/merge_requests/{int(iid)}/notes/{int(note['note_id'])}",
+                           {"body": banner + body})
+            except automation.GitLabError:
+                counts["failed"] += 1
+                continue
+            counts["superseded"] += 1
+            with store.connect() as db:
+                db.execute(
+                    """INSERT INTO gitlab_discussion_cleanup(run_id,prev_run_id,verdict_key,
+                         discussion_id,action,state,updated_at) VALUES(?,?,?,?,?,'done',?)
+                       ON CONFLICT(run_id,verdict_key) DO UPDATE SET state='done',
+                         updated_at=excluded.updated_at""",
+                    (run_id, note["run_id"], key, None,
+                     "supersede_summary", time.time()))
+    except Exception:  # noqa: BLE001 - cleanup must never block publishing
+        counts["failed"] += 1
+    return counts
 
 
 def _publish_inline(store, client, run_id, iid, refs, items):
@@ -396,4 +543,6 @@ def publish(store, registry, run_id, digest):
         'sent': 0, 'failed': 0, 'unknown': 0,
         'already_sent': sum(1 for i in items if (i.get('publication') or {}).get('state') == 'sent'),
         'skipped': sum(1 for i in items if not i['anchorable'])}
-    return {'state': 'sent', 'note_id': note_id, 'url': comment_url, 'inline': inline_counts}
+    cleanup_counts = _cleanup_previous(store, registry, client, run_id, row['iid'])
+    return {'state': 'sent', 'note_id': note_id, 'url': comment_url,
+            'inline': inline_counts, 'cleanup': cleanup_counts}

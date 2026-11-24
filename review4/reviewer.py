@@ -51,6 +51,19 @@ VERDICTS = ("risk", "not_risk", "undetermined")
 DELETION_RISK_TAGS = ("[删除风险-守卫]", "[删除风险-初始化]", "[删除风险-清理]",
                       "[删除风险-错误处理]", "[删除风险-副作用]", "[删除风险-布局]")
 
+CARRYOVER_OUTCOMES = ("still_present", "fixed", "false_positive")
+# 上一轮结论复核：每轮最多带入的条数（risk 优先）。
+CARRYOVER_MAX_ITEMS = 20
+
+
+def _norm_issue(text):
+    """Normalize an issue label so the same problem matches across pushes."""
+    return " ".join(str(text or "").split()).lower()
+
+
+def _carryover_key(file, issue):
+    return (file or "", _norm_issue(issue))
+
 
 def _deletion_only_hunks(packet):
     """(file, hunk) keys whose hunk has removed lines but no added lines."""
@@ -132,8 +145,22 @@ VERDICT_JSON_SCHEMA = {
         # them back into not_risk verdicts. Always present (possibly
         # empty) so the strict schema shape holds.
         "clean": {"type": "array", "items": {"type": "string"}},
+        # Recheck outcomes for the previous round's conclusions
+        # (still_present / fixed / false_positive), one entry per
+        # carried item. Always present (possibly empty).
+        "carryover": {"type": "array",
+                      "items": {"type": "object",
+                                "properties": {
+                                    "file": {"type": "string"},
+                                    "issue": {"type": "string"},
+                                    "outcome": {"type": "string",
+                                                "enum": list(CARRYOVER_OUTCOMES)},
+                                    "note": {"type": "string"},
+                                },
+                                "required": ["file", "issue", "outcome", "note"],
+                                "additionalProperties": False}},
     },
-    "required": ["verdicts", "clean"],
+    "required": ["verdicts", "clean", "carryover"],
     "additionalProperties": False,
 }
 
@@ -181,6 +208,9 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 6. 布局结构被删：决定内容位置、尺寸、是否可见的布局属性被删（宽高、对齐方式、flex 方向、overflow 等），可能导致内容错位、塌陷或不可见。颜色、字号、间距、圆角等纯视觉样式被删不属于此类，进 clean。
 删除的风险如果有承接它的新代码 hunk（同一逻辑在别处重写或搬移），把结论报在新代码 hunk 上，不要在删除 hunk 上重复报；只有找不到承接的新代码时，才报在删除 hunk 上。报在删除 hunk 上时，reason 必须以类别标签开头，六选一：[删除风险-守卫]、[删除风险-初始化]、[删除风险-清理]、[删除风险-错误处理]、[删除风险-副作用]、[删除风险-布局]；没标或标错会被程序降级为待确认。有新增行的 hunk 不受此限制，按正常范围判。
 
+# 上一轮结论复核
+用户消息里如有「上一轮结论」一节，那是同一 MR 上一轮评审留下的 risk 与待确认，每条只给文件、问题、结论依据和旧评审快照，不给旧行号（行号会随推送变化）。对每条必须在新 diff 或新快照上核对（可走 spot_check）：还在，就按新 hunk 位置重新报 risk，并在交卷的 carryover 里记 still_present；已修好记 fixed；核对后发现上一轮判错了记 false_positive；没把握的不要猜，记到 carryover 的 note 里、也不要重报。上一轮结论不是证据：重报的问题必须有本轮的新证据（新报告条目引用或 spot_check 核对），凭记忆照抄会被程序丢弃。没有上一轮结论时本节为空，不用管。
+
 # verdict 定义
 - risk：本次变更引入/触发/扩大的真实风险。
 - not_risk：不是风险（行为符合意图、无实际影响、或已有防护）。
@@ -216,12 +246,13 @@ _SYSTEM_PROMPT = """你是 MR 代码评审员。你评审的是一个 GitLab 合
 """
 
 _FINAL_INSTRUCTION = (
-    "只输出最终判断清单的 JSON（{\"verdicts\": [...], \"clean\": [...]})，不要任何解释、不要 markdown 围栏。"
+    "只输出最终判断清单的 JSON（{\"verdicts\": [...], \"clean\": [...], \"carryover\": [...]})，不要任何解释、不要 markdown 围栏。"
     "按问题出判决；没有问题的 hunk 把「文件#编号」列进 clean，不要逐条出 not_risk；"
     "每个 hunk 必须在 verdicts 或 clean 里出现恰好一次；同一问题只报一次；"
     "只引用报告里有的条目编号；"
     "undetermined 必须写 missing。"
     "纯删除 hunk 只判系统提示里列的删除引发风险，其余进 clean；删除的风险有承接的新代码 hunk 时报在新代码 hunk 上，报在删除 hunk 上时 reason 必须以 [删除风险-<类别>] 标签开头。"
+    "carryover 必须列出上一轮的每一条结论（没有上一轮结论时为空数组），每条写 outcome（still_present/fixed/false_positive）和一句话 note；"
     "交卷前逐 hunk 自查有没有第二个独立问题。"
 )
 
@@ -422,7 +453,7 @@ class Reviewer:
     # -- prompt ---------------------------------------------------------
 
     def build_prompt(self, diff, evidence, mr_description="", rules_text="",
-                     extra_context=""):
+                     extra_context="", carryover_text=""):
         """Build OpenAI-style messages: [system, user].
 
         evidence: {"hunks": [...], "global_items": [...], "unknown": [...]}
@@ -431,6 +462,7 @@ class Reviewer:
         extra_context: extra instructions for this pass (e.g. which
         hunks of the original diff this batch covers, with their
         original numbers — a batch slice alone does not show them).
+        carryover_text: rendered previous-round conclusions to recheck.
         """
         # NOTE: .replace, not .format — the prompt contains a literal JSON
         # example whose braces must not be treated as placeholders.
@@ -440,6 +472,7 @@ class Reviewer:
             "# MR 描述\n" + (mr_description or "（无）") + "\n\n"
             "# 仓库规则（判断上下文，不是工具）\n" + (rules_text or "（无）") + "\n\n"
             + (f"# 本批范围\n{extra_context}\n\n" if extra_context else "")
+            + (f"{carryover_text}\n\n" if carryover_text else "")
             + "# Diff（本次变更）\n```diff\n" + diff + "\n```\n\n"
             + _render_evidence(evidence) + "\n\n"
             "# 未知清单（程序算不出来的东西）\n"
@@ -450,8 +483,15 @@ class Reviewer:
 
     # -- main entry -----------------------------------------------------
 
-    def review(self, diff, report, mr_description="", rules_text=""):
-        """Run one review. Returns a Review dict (schemas.Review.to_dict())."""
+    def review(self, diff, report, mr_description="", rules_text="",
+               carryover=None):
+        """Run one review. Returns a Review dict (schemas.Review.to_dict()).
+
+        carryover: previous round's conclusions to recheck, each
+        {file, issue, reason, prev_verdict, head_sha}; capped at
+        CARRYOVER_MAX_ITEMS, risk first (callers build the list).
+        Outcomes land in stats["carryover"].
+        """
         started = time.monotonic()
         packet = diffparse.parse_diff(diff)
         hunks = packet.hunk_refs()
@@ -463,6 +503,9 @@ class Reviewer:
         self.spot_check_log = []
         self.model_request_log = []
         self.raw_output_log = []
+        self._voluntary_carryover = []
+        self._final_carryover = {}
+        carryover_items = list(carryover or [])[:CARRYOVER_MAX_ITEMS]
         state = {"requests_used": 0, "max_requests": self.max_requests}
         context_window, _reserve = _adapter_context(self.model_adapter)
         evidence = build_hunk_evidence(packet, report.get("items") or [],
@@ -473,8 +516,10 @@ class Reviewer:
             packet.review_diff_text or diff, evidence, hunks, mr_description,
             rules_text, self.max_requests, state, started,
             deletion_only=_deletion_only_hunks(packet),
-            no_hunk_files=_no_hunk_files(packet))
+            no_hunk_files=_no_hunk_files(packet),
+            carryover=carryover_items)
         stats["context_window"] = context_window
+        stats["carryover"] = self._carryover_report(carryover_items)
         return self._build_review(snapshot_sha, packet.sha256, report_sha,
                                   verdicts, limitations, stats, hunks,
                                   header, report)
@@ -608,7 +653,8 @@ class Reviewer:
 
     def _review_pass(self, diff_text, evidence, hunks, mr_description,
                      rules_text, max_requests_per_pass, state, started,
-                     extra_context="", deletion_only=None, no_hunk_files=None):
+                     extra_context="", deletion_only=None, no_hunk_files=None,
+                     carryover=None):
         """One model pass over a diff slice (whole MR or one batch).
 
         state: {"requests_used", "max_requests"} shared across passes
@@ -619,8 +665,13 @@ class Reviewer:
         a batch slice); hunks are the hunks this pass must judge.
         """
         limitations: list[str] = []
-        messages = self.build_prompt(diff_text, evidence, mr_description, rules_text,
-                                     extra_context=extra_context)
+        carryover_items = list(carryover or [])
+        carryover_keys = {_carryover_key(i.get("file"), i.get("issue"))
+                          for i in carryover_items}
+        messages = self.build_prompt(
+            diff_text, evidence, mr_description, rules_text,
+            extra_context=extra_context,
+            carryover_text=self._render_carryover(carryover_items))
         tokens_in = tokens_out = 0
         tokens_in_estimated = 0
         requests = 0
@@ -679,7 +730,8 @@ class Reviewer:
             if not tool_calls:
                 submission = self._try_parse_submission(content or "")
                 if submission is not None:
-                    verdicts_raw, clean_raw = submission
+                    verdicts_raw, clean_raw, carry_raw = submission
+                    self._voluntary_carryover = list(carry_raw or [])
                     entry = self._record_raw_output(
                         content or "", usage or {}, verdicts_raw,
                         kind="voluntary", final_structured=False)
@@ -723,7 +775,8 @@ class Reviewer:
                 no_hunk_files=no_hunk_files)
             limitations.extend(clean_notes)
             early_verdicts, early_dropped = self._normalize_verdicts(
-                expanded, visible_ids, hunks, deletion_only=deletion_only)
+                expanded, visible_ids, hunks, deletion_only=deletion_only,
+                carryover_keys=carryover_keys)
             limitations.extend(early_dropped)
             self._emit_verdicts(early_verdicts)
         covered_keys = {(v["hunk_ref"]["file"], v["hunk_ref"]["hunk"])
@@ -796,7 +849,8 @@ class Reviewer:
                         final_verdicts, final_dropped = \
                             self._normalize_verdicts(
                                 expanded, visible_ids, hunks,
-                                deletion_only=deletion_only)
+                                deletion_only=deletion_only,
+                                carryover_keys=carryover_keys)
                         limitations.extend(final_dropped)
                         # Chunked finals already emitted per chunk
                         # inside _final_chunked_calls; only the single
@@ -1048,6 +1102,8 @@ class Reviewer:
         submission = self._try_parse_submission(content or "")
         parsed = submission[0] if submission is not None else None
         self._final_clean = submission[1] if submission is not None else []
+        self._merge_carryover_outcomes(
+            submission[2] if submission is not None else [])
         if parsed is None:
             self._final_unparsed = content or ""
         self._record_raw_output(content or "", usage or {}, parsed,
@@ -1081,6 +1137,8 @@ class Reviewer:
         submission = self._try_parse_submission(content or "")
         parsed = submission[0] if submission is not None else None
         self._final_clean = submission[1] if submission is not None else []
+        self._merge_carryover_outcomes(
+            submission[2] if submission is not None else [])
         if parsed is None:
             self._final_unparsed = content or ""
             self._final_error = (
@@ -1263,12 +1321,15 @@ class Reviewer:
 
     @staticmethod
     def _try_parse_submission(text):
-        """Extract (verdicts, clean) from model text, or None.
+        """Extract (verdicts, clean, carryover) from model text, or None.
 
         clean is the list of "file#n" strings for hunks judged
         not_risk (possibly empty; submissions without a clean key
         parse as before). A dict carrying only clean (all hunks
-        clean) is a valid submission with zero verdicts.
+        clean) is a valid submission with zero verdicts. carryover
+        is the list of recheck outcomes for the previous round's
+        conclusions (possibly empty; entries not in
+        CARRYOVER_OUTCOMES are dropped).
         """
         if not isinstance(text, str) or not text.strip():
             return None
@@ -1290,11 +1351,26 @@ class Reviewer:
                         or isinstance(parsed.get("clean"), list)):
                     verdicts = parsed.get("verdicts")
                     clean = parsed.get("clean")
+                    carry = parsed.get("carryover")
+                    outcomes = []
+                    if isinstance(carry, list):
+                        for entry in carry:
+                            if not isinstance(entry, dict):
+                                continue
+                            if entry.get("outcome") not in CARRYOVER_OUTCOMES:
+                                continue
+                            outcomes.append({
+                                "file": entry.get("file") or "",
+                                "issue": entry.get("issue") or "",
+                                "outcome": entry.get("outcome"),
+                                "note": entry.get("note") or "",
+                            })
                     return (verdicts if isinstance(verdicts, list) else [],
                             [c for c in clean if isinstance(c, str)]
-                            if isinstance(clean, list) else [])
+                            if isinstance(clean, list) else [],
+                            outcomes)
                 if isinstance(parsed, list):
-                    return parsed, []
+                    return parsed, [], []
         return None
 
     @staticmethod
@@ -1302,6 +1378,51 @@ class Reviewer:
         """Extract a verdict list from model text, or None when unparseable."""
         submission = Reviewer._try_parse_submission(text)
         return submission[0] if submission is not None else None
+
+    def _merge_carryover_outcomes(self, outcomes):
+        """Accumulate carryover outcomes; later submissions win per item."""
+        merged = dict(getattr(self, "_final_carryover", {}) or {})
+        for entry in outcomes or []:
+            if isinstance(entry, dict):
+                merged[_carryover_key(entry.get("file"), entry.get("issue"))] = entry
+        self._final_carryover = merged
+
+    def _carryover_report(self, items):
+        """Final per-item outcomes for stats: reported, else unchecked."""
+        reported = {}
+        for entry in (getattr(self, "_voluntary_carryover", []) or []):
+            if isinstance(entry, dict):
+                reported[_carryover_key(entry.get("file"), entry.get("issue"))] = entry
+        for key, entry in (getattr(self, "_final_carryover", {}) or {}).items():
+            reported[key] = entry
+        out = []
+        for item in items or []:
+            key = _carryover_key(item.get("file"), item.get("issue"))
+            entry = reported.get(key)
+            out.append({
+                "file": item.get("file") or "",
+                "issue": item.get("issue") or "",
+                "prev_verdict": item.get("prev_verdict") or "",
+                "prev_head_sha": item.get("head_sha") or "",
+                "outcome": (entry or {}).get("outcome") or "unchecked",
+                "note": (entry or {}).get("note") or "",
+            })
+        return out
+
+    @staticmethod
+    def _render_carryover(items):
+        """Render the previous round's conclusions for the prompt."""
+        if not items:
+            return ""
+        lines = ["# 上一轮结论（需复核）",
+                 "以下是同一 MR 上一轮评审留下的结论，逐条在新 diff 或新快照上核对后交卷："]
+        for item in items:
+            lines.append(
+                f"- {item.get('file') or '位置未知'} · {item.get('issue') or '问题'}"
+                f"（上一轮：{item.get('prev_verdict') or 'risk'}，"
+                f"快照 {str(item.get('head_sha') or '')[:8]}）"
+                f"—— {item.get('reason') or ''}")
+        return "\n".join(lines)
 
     @staticmethod
     def _parse_clean_key(entry):
@@ -1372,7 +1493,7 @@ class Reviewer:
         return raw, notes
 
     def _normalize_verdicts(self, raw, visible_ids, hunks,
-                            deletion_only=None):
+                            deletion_only=None, carryover_keys=None):
         """Validate model verdicts; drop invalid ones. Returns (verdicts, dropped_notes).
 
         visible_ids: report item ids the model could see in this pass
@@ -1380,6 +1501,10 @@ class Reviewer:
         deletion_only: set of (file, hunk) with no added lines; a risk
         verdict there must carry a DELETION_RISK_TAGS prefix in its
         reason, otherwise it is downgraded to undetermined.
+        carryover_keys: set of (file, normalized issue) from the
+        previous round; a risk re-reporting one needs fresh evidence
+        (a surviving report ref or a spot check on its hunk), else it
+        is dropped as a memory copy.
         """
         verdicts: list[dict] = []
         dropped: list[str] = []
@@ -1457,6 +1582,22 @@ class Reviewer:
                 dropped.append(
                     f"verdicts[{i}] risk without surviving evidence "
                     "refs, kept")
+            # A carried-over risk re-reported without fresh evidence
+            # (no surviving ref, no spot check on its hunk) is a
+            # memory copy, not a recheck: drop it.
+            if verdict == "risk" and carryover_keys and (
+                    _carryover_key(hunk_ref.get("file"), issue)
+                    in carryover_keys) and not kept_refs:
+                checked = any(
+                    (e.get("anchor") or "").startswith("hunk:")
+                    and hunk_ref.get("file") in (e.get("anchor") or "")
+                    and (e.get("anchor") or "").endswith(f":{key[1]}")
+                    for e in self.spot_check_log)
+                if not checked:
+                    dropped.append(
+                        f"verdicts[{i}] carried-over risk re-reported "
+                        "without new evidence, dropped")
+                    continue
             missing = item.get("missing")
             if verdict == "undetermined":
                 if not isinstance(missing, str) or not missing:

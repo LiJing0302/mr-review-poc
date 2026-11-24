@@ -52,6 +52,7 @@ class Store:
             CREATE TABLE IF NOT EXISTS gitlab_comments (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, note_id INTEGER, url TEXT, updated_at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS gitlab_inline_comments (run_id TEXT NOT NULL, verdict_key TEXT NOT NULL, file TEXT, line INTEGER, line_kind TEXT, state TEXT NOT NULL, discussion_id TEXT, updated_at REAL NOT NULL, PRIMARY KEY(run_id, verdict_key));
             CREATE TABLE IF NOT EXISTS gitlab_comment_attempts (run_id TEXT PRIMARY KEY, state TEXT NOT NULL, error TEXT, updated_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS gitlab_discussion_cleanup (run_id TEXT NOT NULL, prev_run_id TEXT NOT NULL, verdict_key TEXT NOT NULL, discussion_id TEXT, action TEXT NOT NULL, state TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(run_id, verdict_key));
             CREATE TABLE IF NOT EXISTS projects (
               id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, repo TEXT NOT NULL,
               token_env TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
@@ -318,6 +319,19 @@ class GitLab:
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             raise GitLabError('GitLab 网络错误或响应无效') from None
 
+    def put(self, path, payload):
+        url = self.origin + '/api/v4/projects/' + self.path + path
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+            headers={'PRIVATE-TOKEN': self.token, 'Content-Type': 'application/json', 'Accept': 'application/json'}, method='PUT')
+        try:
+            with self.opener.open(req, timeout=20) as res:
+                return json.load(res)
+        except urllib.error.HTTPError as e:
+            definite = 400 <= e.code < 500 and e.code not in (408, 409)
+            raise GitLabError(f'GitLab HTTP {e.code}', definite) from None
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            raise GitLabError('GitLab 网络错误或响应无效') from None
+
 
 def _sha(value):
     return value.lower() if isinstance(value, str) and re.fullmatch('[0-9a-fA-F]{40}', value) else None
@@ -449,6 +463,64 @@ def record_scan_error(store, project, exc, ts):
     if token: message = message.replace(token, '[REDACTED]')
     with store.connect() as db:
         db.execute('UPDATE projects SET error=?,failures=?,enabled=CASE WHEN ? THEN 0 ELSE enabled END,next_poll=? WHERE id=?', (message,failures,permanent,ts+delay,project['id']))
+
+
+CARRYOVER_MAX_ITEMS = 20
+
+
+def build_carryover(store, registry, project_id, iid, exclude_job_id=None):
+    """Previous round's risk/undetermined conclusions for one MR.
+
+    Returns [{file, issue, reason, prev_verdict, head_sha}] (risk
+    first, capped at CARRYOVER_MAX_ITEMS), or []. The previous run
+    is the latest job for the same MR with a review.json on disk;
+    system-filled undetermined verdicts (never judged by the model)
+    are not carried — only model-declared ones. Best-effort: any
+    failure returns [] instead of blocking the new review.
+    """
+    if registry is None:
+        return []
+    try:
+        with store.connect() as db:
+            if exclude_job_id is not None:
+                row = db.execute(
+                    """SELECT run_id, head_sha FROM jobs
+                       WHERE project_id=? AND iid=? AND run_id IS NOT NULL
+                       AND id < ? ORDER BY id DESC LIMIT 1""",
+                    (project_id, iid, exclude_job_id)).fetchone()
+            else:
+                row = db.execute(
+                    """SELECT run_id, head_sha FROM jobs
+                       WHERE project_id=? AND iid=? AND run_id IS NOT NULL
+                       ORDER BY id DESC LIMIT 1""",
+                    (project_id, iid)).fetchone()
+        if not row or not row["run_id"]:
+            return []
+        review_path = Path(registry.run_dir(row["run_id"])) / "review.json"
+        if not review_path.is_file():
+            return []
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+        items = []
+        for v in review.get("verdicts") or []:
+            if v.get("verdict") == "risk":
+                items.append((0, v))
+            elif v.get("verdict") == "undetermined" and \
+                    (v.get("undetermined_kind") or "") in ("model", ""):
+                items.append((1, v))
+        items.sort(key=lambda pair: pair[0])
+        out = []
+        for _, v in items[:CARRYOVER_MAX_ITEMS]:
+            ref = v.get("hunk_ref") or {}
+            out.append({
+                "file": ref.get("file") or "",
+                "issue": (v.get("issue") or "")[:80],
+                "reason": (v.get("reason") or "")[:500],
+                "prev_verdict": v.get("verdict") or "",
+                "head_sha": row["head_sha"] or "",
+            })
+        return out
+    except Exception:  # noqa: BLE001 - carryover must never block a review
+        return []
 
 
 def _claim_automatic_comment(store, run_id):
@@ -708,11 +780,14 @@ def dispatch(store, server, launcher, client_factory=GitLab):
             return False
         try:
             launch_started = True
+            carryover = build_carryover(store, getattr(server, 'registry', None),
+                                        job['project_id'], job['iid'],
+                                        exclude_job_id=job['id'])
             result = launcher(server, repo_raw=job['repo'], base=job['base_sha'], head=job['head_sha'],
                               provider=job['provider'], model=job['model'], mr_info=info,
                               require_approval=False, created_via='automation',
                               worktree_parent=slot_path, pool_root=slot_root,
-                              slot_kind=slot_kind)
+                              slot_kind=slot_kind, carryover=carryover)
         except ValueError as exc:
             raise GitLabError('模型配置不可用：' + str(exc), permanent=True) from exc
         launch_returned = True

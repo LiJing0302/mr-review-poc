@@ -10,7 +10,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def launch_review(server, *, repo_raw, base, head, provider, model, require_approval=False,
                   mr_info=None, merge_sha=None, body=None, created_via="dashboard",
-                  worktree_parent=None, pool_root=None, slot_kind=None):
+                  worktree_parent=None, pool_root=None, slot_kind=None,
+                  carryover=None):
     body = body or {}
     # Model key check + merged config. This happens before the run
     # is registered, so a key error fails fast with 400 and leaves
@@ -68,6 +69,11 @@ def launch_review(server, *, repo_raw, base, head, provider, model, require_appr
         description_path.write_text(mr_info["description"], encoding="utf-8")
         description_path.chmod(0o600)
         argv += ["--mr-description", str(description_path)]
+    if carryover:
+        carryover_path = run_dir / "carryover.json"
+        runtime.write_json(carryover_path, list(carryover))
+        carryover_path.chmod(0o600)
+        argv += ["--carryover", str(carryover_path)]
     if require_approval:
         argv.append("--require-approval")
     if worktree_parent is not None:

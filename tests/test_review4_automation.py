@@ -235,6 +235,29 @@ class AutomationTests(unittest.TestCase):
         with self.store.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs WHERE iid=1 AND status='queued'").fetchone()[0], 1)
 
+    def test_build_carryover_from_previous_run(self):
+        reg = RunRegistry(Path(self.tmp.name) / 'runs')
+        reg.create_run('prev1', {'base_sha': BASE, 'head_sha': HEAD}, status='completed')
+        review = {'verdicts': [
+            {'verdict': 'risk', 'issue': '问题一', 'reason': '原因一',
+             'hunk_ref': {'file': 'a.ts', 'hunk': 1}},
+            {'verdict': 'undetermined', 'undetermined_kind': 'model',
+             'issue': '问题二', 'reason': '原因二', 'missing': '缺',
+             'hunk_ref': {'file': 'b.ts', 'hunk': 2}},
+            {'verdict': 'undetermined', 'undetermined_kind': 'not_executed',
+             'issue': '问题三', 'reason': '原因三',
+             'hunk_ref': {'file': 'c.ts', 'hunk': 3}},
+        ]}
+        (reg.run_dir('prev1') / 'review.json').write_text(json.dumps(review))
+        with self.store.connect() as db:
+            db.execute("INSERT INTO jobs(project_id,iid,base_sha,head_sha,status,ready_at,created_at,updated_at,run_id) VALUES (?,1,?,?,'completed',0,0,0,'prev1')", (self.pid, BASE, HEAD))
+            db.execute("INSERT INTO jobs(project_id,iid,base_sha,head_sha,status,ready_at,created_at,updated_at) VALUES (?,1,?,?,'queued',0,0,0)", (self.pid, BASE, HEAD))
+            job2 = db.execute("SELECT id FROM jobs ORDER BY id DESC LIMIT 1").fetchone()
+        items = a.build_carryover(self.store, reg, self.pid, 1, exclude_job_id=job2['id'])
+        self.assertEqual([i['issue'] for i in items], ['问题一', '问题二'])
+        self.assertEqual(items[0]['prev_verdict'], 'risk')
+        self.assertEqual(items[1]['prev_verdict'], 'undetermined')
+
     def test_changed_snapshot_not_launched(self):
         self.scan(); self.mr['diff_refs']={**self.mr['diff_refs'],'head_sha':HEAD2}
         launch=mock.Mock(); a.dispatch(self.store,object(),launch,lambda p:self.client)

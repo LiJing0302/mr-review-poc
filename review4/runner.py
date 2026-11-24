@@ -246,7 +246,8 @@ def run_spot_check(snapshot_dir, request, items_by_id=None) -> dict:
 
 
 def review_with_batches(reviewer, *, diff_text, report, packet,
-                        mr_description=None, batches_dir=None):
+                        mr_description=None, batches_dir=None,
+                        carryover=None):
     """Single reviewer entry point shared by Runner and retry_reviewer_only.
 
     NOTE (2026-11-15, user decision): batching is DISABLED for now — this
@@ -270,7 +271,11 @@ def review_with_batches(reviewer, *, diff_text, report, packet,
     # (they may fail fast on the input guard or time out — the
     # pre-batch behaviour).
     if True:  # was: if len(batches) <= 1:
-        result = reviewer.review(diff_text, report, mr_description)
+        if carryover:
+            result = reviewer.review(diff_text, report, mr_description,
+                                     carryover=carryover)
+        else:
+            result = reviewer.review(diff_text, report, mr_description)
         review = result.to_dict() if hasattr(result, "to_dict") else dict(result)
         summary = []
         if batches:
@@ -457,23 +462,30 @@ class Runner:
         return out
 
     def _run_reviewer(self, diff_text, report, mr_description, packet=None,
-                      output_dir=None):
+                      output_dir=None, carryover=None):
         if packet is not None:
             review, summary = review_with_batches(
                 self.reviewer, diff_text=diff_text, report=report,
                 packet=packet, mr_description=mr_description,
                 batches_dir=(Path(output_dir) / "batches"
-                             if output_dir else None))
+                             if output_dir else None),
+                carryover=carryover)
             self._last_batches = summary
             return review
-        result = self.reviewer.review(diff_text, report, mr_description)
+        if carryover:
+            result = self.reviewer.review(diff_text, report, mr_description,
+                                          carryover=carryover)
+        else:
+            result = self.reviewer.review(diff_text, report, mr_description)
         return result.to_dict() if hasattr(result, "to_dict") else dict(result)
 
     def _run_reviewer_dispatch(self, diff_text, report, mr_description, packet,
-                               output_dir, revert_check, revert_keep):
+                               output_dir, revert_check, revert_keep,
+                               carryover=None):
         if revert_check is None:
             return self._run_reviewer(diff_text, report, mr_description,
-                                      packet=packet, output_dir=output_dir)
+                                      packet=packet, output_dir=output_dir,
+                                      carryover=carryover)
         return self._run_reviewer_revert(diff_text, report, mr_description,
                                          packet, revert_check, revert_keep)
 
@@ -594,7 +606,7 @@ class Runner:
     # ------------------------------------------------------------ entry point
 
     def run(self, *, repo, base, head, diff_text, mr_description=None,
-            output_dir, run_id=None, model_info=None):
+            output_dir, run_id=None, model_info=None, carryover=None):
         """Run one review. Returns (review_dict, run_record_dict).
 
         Writes report.json, review.json and run.json into output_dir
@@ -647,7 +659,8 @@ class Runner:
             return self._run_inner(
                 repo=repo, base=base, head=head, diff_text=diff_text,
                 mr_description=mr_description, output_dir=output_dir,
-                run_id=run_id, record=record, started=started)
+                run_id=run_id, record=record, started=started,
+                carryover=carryover)
         finally:
             if prev_tmpdir is None:
                 os.environ.pop("TMPDIR", None)
@@ -655,7 +668,7 @@ class Runner:
                 os.environ["TMPDIR"] = prev_tmpdir
 
     def _run_inner(self, *, repo, base, head, diff_text, mr_description,
-                   output_dir, run_id, record, started):
+                   output_dir, run_id, record, started, carryover=None):
         """The run body (split out so run() can own TMPDIR/scratch setup)."""
         snapshot_holder: dict = {}
         cleaned = {"done": False}
@@ -820,7 +833,8 @@ class Runner:
                         record, "reviewer",
                         lambda: self._run_reviewer_dispatch(
                             diff_text, report_dict, mr_description,
-                            packet, output_dir, revert_check, revert_keep))
+                            packet, output_dir, revert_check, revert_keep,
+                            carryover=carryover))
                 finally:
                     if orig_adapter is not None:
                         try:

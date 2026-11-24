@@ -266,6 +266,43 @@ class GitLabCommentsTests(unittest.TestCase):
                 comments.publish(self.store, self.registry, 'run1', p['digest'])
         self.assertEqual(calls2['posts'], [])
 
+    def test_publish_resolves_fixed_previous_discussion(self):
+        # Previous run: one sent inline discussion + one sent summary.
+        prev_review = {'verdicts': [{'id': 'V-001', 'verdict': 'risk',
+                                      'issue': '问题一', 'reason': '原因一',
+                                      'hunk_ref': {'file': 'src/test.ts', 'hunk': 1}}]}
+        (self.registry.run_dir('run1') / 'review.json').write_text(
+            json.dumps(prev_review))
+        with self.store.connect() as db:
+            db.execute("INSERT INTO gitlab_inline_comments(run_id,verdict_key,file,line,line_kind,state,discussion_id,updated_at) VALUES ('run1','V-001','src/test.ts',11,'new','sent','disc1',0)")
+            db.execute("INSERT INTO gitlab_comments(run_id,state,note_id,url,updated_at) VALUES ('run1','sent',7,'https://git.example/g/repo/-/merge_requests/1#note_7',0)")
+        # Current run: no risks, but carryover says the old issue is fixed.
+        self.registry.create_run('run2', {'base_sha': BASE, 'head_sha': HEAD}, status='completed')
+        cur_review = {'verdicts': [], 'stats': {'carryover': [
+            {'file': 'src/test.ts', 'issue': '问题一', 'prev_verdict': 'risk',
+             'prev_head_sha': HEAD, 'outcome': 'fixed', 'note': '已修'}]}}
+        (self.registry.run_dir('run2') / 'review.json').write_text(json.dumps(cur_review))
+        with self.store.connect() as db:
+            db.execute("INSERT INTO jobs(project_id,iid,base_sha,head_sha,status,ready_at,created_at,updated_at,run_id) VALUES (?,1,?,?,'completed',0,0,0,'run2')", (self.pid, BASE, HEAD))
+        p = comments.preview(self.store, self.registry, 'run2')
+        self.assertTrue(p['available'])
+        self.assertEqual(p['carryover'][0]['outcome'], 'fixed')
+        opener, calls = fake_gitlab()
+        with mock.patch('urllib.request.OpenerDirector.open', side_effect=opener):
+            sent = comments.publish(self.store, self.registry, 'run2', p['digest'])
+        self.assertEqual(sent['cleanup']['resolved'], 1)
+        self.assertEqual(sent['cleanup']['superseded'], 1)
+        replies = [(u, b) for u, b in calls['posts']
+                   if u.endswith('/discussions/disc1/notes')]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0][1]['body'], comments.CLEANUP_REPLY_FIXED)
+        resolves = [(u, b) for u, b in calls['posts']
+                    if u.endswith('/discussions/disc1')]
+        self.assertEqual(resolves[0][1], {'resolved': True})
+        with self.store.connect() as db:
+            row = db.execute("SELECT state FROM gitlab_discussion_cleanup WHERE run_id='run2' AND verdict_key='V-001'").fetchone()
+        self.assertEqual(row['state'], 'done')
+
     def test_http_preview_confirmation_and_persistent_status(self):
         import http.client
         import threading

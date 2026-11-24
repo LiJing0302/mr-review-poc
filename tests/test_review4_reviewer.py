@@ -1687,6 +1687,61 @@ class TestMultiVerdict(unittest.TestCase):
         self.assertEqual(reviewer._derive_issue(""), "")
         self.assertEqual(reviewer._derive_issue(None), "")
 
+    def test_carryover_prompt_and_outcomes(self):
+        item = {"file": "src/chat.ts", "issue": "retry default flips behaviour",
+                "reason": "retry 默认值改了行为", "prev_verdict": "risk",
+                "head_sha": "e" * 40}
+        payload = json.loads(_verdicts_json())
+        payload["clean"] = []
+        payload["carryover"] = [
+            {"file": "src/chat.ts", "issue": "retry default flips behaviour",
+             "outcome": "still_present", "note": "新快照里还在"}]
+        mock = model_adapter.MockAdapter(
+            [{"content": json.dumps(payload, ensure_ascii=False)}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict(), "fix retry", carryover=[item])
+        user_text = mock.calls[0]["messages"][1]["content"]
+        self.assertIn("上一轮结论", user_text)
+        self.assertIn("retry default flips behaviour", user_text)
+        self.assertEqual(len(out["stats"]["carryover"]), 1)
+        self.assertEqual(out["stats"]["carryover"][0]["outcome"],
+                         "still_present")
+        self.assertEqual(out["stats"]["carryover"][0]["prev_verdict"], "risk")
+
+    def test_carryover_risk_without_evidence_dropped(self):
+        item = {"file": "src/chat.ts", "issue": "retry default flips behaviour",
+                "reason": "retry 默认值改了行为", "prev_verdict": "risk",
+                "head_sha": "e" * 40}
+        v1 = json.loads(_verdicts_json())["verdicts"][0]
+        v1["report_item_refs"] = []
+        payload = {"verdicts": [v1], "clean": ["src/chat.ts#2"],
+                   "carryover": [
+                       {"file": "src/chat.ts",
+                        "issue": "retry default flips behaviour",
+                        "outcome": "still_present", "note": ""}]}
+        # The dropped risk leaves hunk 1 uncovered, so the gap fill
+        # asks once more; the second reply judges it clean.
+        gap_reply = {"verdicts": [], "clean": ["src/chat.ts#1"],
+                     "carryover": []}
+        mock = model_adapter.MockAdapter(
+            [{"content": json.dumps(payload, ensure_ascii=False)},
+             {"content": json.dumps(gap_reply, ensure_ascii=False)}])
+        rev = reviewer.Reviewer(mock)
+        out = rev.review(DIFF, _report_dict(), carryover=[item])
+        self.assertFalse(any(v["verdict"] == "risk"
+                             for v in out["verdicts"]))
+        self.assertTrue(any("carried-over" in lim
+                            for lim in out["limitations"]))
+
+    def test_try_parse_submission_carryover(self):
+        text = json.dumps({"verdicts": [], "clean": [], "carryover": [
+            {"file": "a.ts", "issue": "x", "outcome": "fixed", "note": "gone"},
+            {"file": "b.ts", "issue": "y", "outcome": "bogus", "note": ""}]})
+        verdicts, clean, carry = reviewer.Reviewer._try_parse_submission(text)
+        self.assertEqual(verdicts, [])
+        self.assertEqual(carry, [{"file": "a.ts", "issue": "x",
+                                  "outcome": "fixed", "note": "gone"}])
+
     def test_batch_status_aggregates(self):
         hunks = [{"file": "a.ts", "hunk": 1}]
         verdicts = [

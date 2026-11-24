@@ -63,6 +63,9 @@ def build_parser():
                      help="diff file to use directly (no git diff)")
     run.add_argument("--mr-description", default=None,
                      help="file with the MR description text")
+    run.add_argument("--carryover", default=None,
+                     help="JSON file with previous-round conclusions to "
+                          "recheck (list of file/issue/reason items)")
     run.add_argument("--provider", required=True, help="model provider id")
     run.add_argument("--model", required=True, help="model id")
     run.add_argument("--models-config", default=None,
@@ -106,11 +109,21 @@ def load_mr_description(path):
     return Path(path).read_text(encoding="utf-8")
 
 
+def load_carryover(path):
+    """Load previous-round conclusions from a JSON file, or None."""
+    if path is None:
+        return None
+    import json
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return data if isinstance(data, list) else None
+
+
 def run_review(*, repo, base, head, diff=None, mr_description=None,
                provider, model, output_dir,
                engine=None, reviewer=None, assembler=None, snapshot_fn=None,
                models_config=None, rules_dir=None,
-               require_approval=False, runs_dir=None, run_id=None):
+               require_approval=False, runs_dir=None, run_id=None,
+               carryover=None):
     """Run one review. Returns (review_dict, run_record_dict).
 
     engine/reviewer/assembler are the pipeline components (interfaces in
@@ -144,13 +157,15 @@ def run_review(*, repo, base, head, diff=None, mr_description=None,
         raise ValueError("provider and model must be non-empty strings")
     diff_text = resolve_diff(repo=repo, base=base, head=head, diff_file=diff)
     description = load_mr_description(mr_description)
+    if isinstance(carryover, str):
+        carryover = load_carryover(carryover)
     runner = Runner(engine, reviewer, assembler, snapshot_fn=snapshot_fn,
                     runs_dir=runs_dir, require_approval=require_approval,
                     install_dependencies=True)
     return runner.run(repo=repo, base=base, head=head, diff_text=diff_text,
                       mr_description=description, output_dir=output_dir,
                       model_info=model_info,
-                      run_id=run_id)
+                      run_id=run_id, carryover=carryover)
 
 
 def main(argv=None):
@@ -163,7 +178,7 @@ def main(argv=None):
             models_config=args.models_config, rules_dir=args.rules_dir,
             output_dir=args.output_dir,
             require_approval=args.require_approval, runs_dir=args.runs_dir,
-            run_id=args.run_id)
+            run_id=args.run_id, carryover=args.carryover)
         if review is None:
             print("本次评审在人工审批关卡被拒绝，未调用模型。")
         return 0
