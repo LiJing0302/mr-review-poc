@@ -1230,6 +1230,18 @@ class TestReviewer(unittest.TestCase):
         self.assertEqual(len(notes), 3)
         self.assertEqual(schemas.validate_review(out, _report_dict()), [])
 
+    def test_clean_no_hunk_file_dropped_silently(self):
+        # 2026-11-23 !5397: binary asset files are in the diff with no
+        # hunks; a clean entry for one is not a limitation.
+        hunks = [{"file": "src/chat.ts", "hunk": 1, "header": "@@ -1,1 +1,1 @@",
+                  "lines": []}]
+        raw, notes = reviewer.Reviewer._expand_clean(
+            [], ["img/a.png#1", "src/nope.ts#1"], hunks,
+            no_hunk_files={"img/a.png"})
+        self.assertEqual(raw, [])
+        self.assertEqual(len(notes), 1)
+        self.assertIn("src/nope.ts#1", notes[0])
+
     def test_chunked_clean_covers_and_matches(self):
         # Chunked finals answering with clean only: hunks count as
         # matched in the raw log and coverage is complete.

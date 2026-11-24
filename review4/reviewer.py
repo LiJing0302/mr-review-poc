@@ -60,6 +60,16 @@ def _deletion_only_hunks(packet):
             if h.removed_lines() and not h.added_lines():
                 keys.add((f.path, i))
     return keys
+
+
+def _no_hunk_files(packet):
+    """Files present in the diff with no hunks (binary assets etc).
+
+    git emits no hunks for binary files, so the model sees the file
+    header in the diff text and may list it in clean as file#1; that
+    is not an error, just a file with nothing to judge.
+    """
+    return {f.path for f in packet.files if not f.hunks}
 SCOPES = ("introduced", "triggered", "expanded", "preexisting_unaffected", "out_of_scope")
 
 DEFAULT_MAX_SPOT_CHECKS = 10
@@ -461,7 +471,8 @@ class Reviewer:
         verdicts, limitations, stats, _gap = self._review_pass(
             packet.review_diff_text or diff, evidence, hunks, mr_description,
             rules_text, self.max_requests, state, started,
-            deletion_only=_deletion_only_hunks(packet))
+            deletion_only=_deletion_only_hunks(packet),
+            no_hunk_files=_no_hunk_files(packet))
         stats["context_window"] = context_window
         return self._build_review(snapshot_sha, packet.sha256, report_sha,
                                   verdicts, limitations, stats, hunks,
@@ -536,7 +547,8 @@ class Reviewer:
                     bdiff, evidence, batch["hunk_refs"], mr_description,
                     rules_text, per_batch_max, state, started,
                     extra_context=note,
-                    deletion_only=_deletion_only_hunks(packet))
+                    deletion_only=_deletion_only_hunks(packet),
+                    no_hunk_files=_no_hunk_files(packet))
                 batch_result = {
                     "batch_id": bid,
                     "status": _batch_status(verdicts, batch["hunk_refs"]),
@@ -595,7 +607,7 @@ class Reviewer:
 
     def _review_pass(self, diff_text, evidence, hunks, mr_description,
                      rules_text, max_requests_per_pass, state, started,
-                     extra_context="", deletion_only=None):
+                     extra_context="", deletion_only=None, no_hunk_files=None):
         """One model pass over a diff slice (whole MR or one batch).
 
         state: {"requests_used", "max_requests"} shared across passes
@@ -706,7 +718,8 @@ class Reviewer:
         early_verdicts: list[dict] = []
         if verdicts_raw or clean_raw:
             expanded, clean_notes = self._expand_clean(
-                verdicts_raw or [], clean_raw, hunks)
+                verdicts_raw or [], clean_raw, hunks,
+                no_hunk_files=no_hunk_files)
             limitations.extend(clean_notes)
             early_verdicts, early_dropped = self._normalize_verdicts(
                 expanded, visible_ids, hunks, deletion_only=deletion_only)
@@ -763,7 +776,8 @@ class Reviewer:
                         chunked_used = True
                         merged, (c_in, c_out), c_attempts, c_notes = \
                             self._final_chunked_calls(
-                                messages, missing_hunks, final_deadline)
+                                messages, missing_hunks, final_deadline,
+                                no_hunk_files=no_hunk_files)
                         requests += c_attempts
                         state["requests_used"] += c_attempts
                         tokens_in += c_in
@@ -775,7 +789,8 @@ class Reviewer:
                     # still needs expansion here.
                     if final_raw or final_clean:
                         expanded, clean_notes = self._expand_clean(
-                            final_raw or [], final_clean, hunks)
+                            final_raw or [], final_clean, hunks,
+                            no_hunk_files=no_hunk_files)
                         limitations.extend(clean_notes)
                         final_verdicts, final_dropped = \
                             self._normalize_verdicts(
@@ -1075,7 +1090,8 @@ class Reviewer:
                                 error=self._final_error)
         return parsed, usage or {}, attempts
 
-    def _final_chunked_calls(self, messages, hunks, final_deadline):
+    def _final_chunked_calls(self, messages, hunks, final_deadline,
+                             no_hunk_files=None):
         """Submit verdicts in chunks of hunks; split a chunk on failure.
 
         Each chunk gets its own _final_structured_call scoped by
@@ -1145,7 +1161,8 @@ class Reviewer:
                 c for c in chunk_clean
                 if self._parse_clean_key(c) in keys]
             expanded, clean_notes = self._expand_clean(
-                chunk_raw, in_chunk_clean, chunk)
+                chunk_raw, in_chunk_clean, chunk,
+                no_hunk_files=no_hunk_files)
             gap_notes.extend(clean_notes)
             merged.extend(expanded)
             self._emit_verdicts(expanded)
@@ -1299,12 +1316,15 @@ class Reviewer:
             return None
 
     @classmethod
-    def _expand_clean(cls, raw, clean, hunks):
+    def _expand_clean(cls, raw, clean, hunks, no_hunk_files=None):
         """Expand clean entries into raw not_risk verdicts.
 
         Returns (raw + synthetic, notes). A clean entry naming a
         hunk that already has a verdict loses to the verdict; an
         entry naming no diff hunk is dropped; both are noted.
+        Exception: an entry naming a file that is in the diff but
+        has no hunks (binary assets) is dropped silently — the file
+        has nothing to judge, so there is no limitation to record.
         Synthetic verdicts carry the hunk's real header so they
         survive _normalize_verdicts and count as the model's own
         verdict for coverage.
@@ -1322,6 +1342,8 @@ class Reviewer:
         for entry in clean:
             key = cls._parse_clean_key(entry)
             if key is None or key not in hunk_map:
+                if key is not None and key[0] in (no_hunk_files or set()):
+                    continue
                 notes.append(
                     f"clean entry {entry!r} does not match any diff "
                     "hunk, dropped")
